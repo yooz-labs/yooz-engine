@@ -23,7 +23,7 @@ echo ""
 LIB_NAME="libyooz_text_cleanup"
 FRAMEWORK_NAME="YoozTextCleanup"
 OUTPUT_DIR="./build"
-SWIFT_OUTPUT="./generated"
+SWIFT_OUTPUT="${YOOZ_TEXT_CLEANUP_SWIFT_OUTPUT:-./generated}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -48,14 +48,8 @@ check_prereqs() {
     if [ -d "$RUSTUP_TOOLCHAIN/bin" ]; then
         echo "Found rustup toolchain at $RUSTUP_TOOLCHAIN"
         USE_RUSTUP=true
-
-        # Check if x86_64 target is installed
-        if [ ! -d "$RUSTUP_TOOLCHAIN/lib/rustlib/x86_64-apple-darwin" ]; then
-            echo -e "${YELLOW}Adding x86_64-apple-darwin target...${NC}"
-            rustup target add x86_64-apple-darwin
-        fi
     elif command -v cargo &> /dev/null; then
-        echo "Using system cargo (arm64 only)"
+        echo "Using system cargo (both macOS targets required)"
         USE_RUSTUP=false
     else
         echo -e "${RED}Error: Neither rustup nor cargo found. Install Rust first.${NC}"
@@ -72,9 +66,10 @@ add_targets() {
     echo "Adding Rust targets for Apple platforms..."
 
     if [ "$USE_RUSTUP" = true ]; then
-        # Use rustup to add targets
-        rustup target add aarch64-apple-darwin 2>/dev/null || true
-        rustup target add x86_64-apple-darwin 2>/dev/null || true
+        if [ ! -d "$RUSTUP_TOOLCHAIN/lib/rustlib/x86_64-apple-darwin/lib" ]; then
+            echo -e "${YELLOW}Adding x86_64-apple-darwin target...${NC}"
+            rustup target add --toolchain stable-aarch64-apple-darwin x86_64-apple-darwin || exit 1
+        fi
     fi
 
     echo -e "${GREEN}Targets configured${NC}"
@@ -95,7 +90,10 @@ run_cargo() {
 build_target() {
     local target=$1
     echo "  Building for $target..."
-    run_cargo build --release --target "$target" 2>&1 | grep -E "(Compiling|Finished|error)" || true
+    if ! run_cargo build --release --target "$target"; then
+        echo -e "${RED}Error: Rust build failed for $target.${NC}" >&2
+        exit 1
+    fi
 }
 
 # Build all platforms
@@ -103,15 +101,8 @@ build_all() {
     echo ""
     echo "Building Rust library for macOS (universal binary)..."
 
-    # macOS arm64 (Apple Silicon)
     build_target "aarch64-apple-darwin"
-
-    # macOS x86_64 (Intel) - only if rustup is available
-    if [ "$USE_RUSTUP" = true ]; then
-        build_target "x86_64-apple-darwin"
-    else
-        echo -e "${YELLOW}Skipping x86_64 build (rustup not available)${NC}"
-    fi
+    build_target "x86_64-apple-darwin"
 
     echo -e "${GREEN}Build complete${NC}"
 }
@@ -123,46 +114,51 @@ create_fat_binaries() {
 
     mkdir -p "$OUTPUT_DIR/macos"
 
-    # macOS Universal (arm64 + x86_64) or arm64-only
-    if [ "$USE_RUSTUP" = true ] && [ -f "target/x86_64-apple-darwin/release/${LIB_NAME}.a" ]; then
-        echo "Creating universal binary (arm64 + x86_64)..."
-        lipo -create \
-            "target/aarch64-apple-darwin/release/${LIB_NAME}.a" \
-            "target/x86_64-apple-darwin/release/${LIB_NAME}.a" \
-            -output "$OUTPUT_DIR/macos/${LIB_NAME}.a"
-    else
-        echo "Creating arm64-only binary..."
-        cp "target/aarch64-apple-darwin/release/${LIB_NAME}.a" \
-            "$OUTPUT_DIR/macos/${LIB_NAME}.a"
+    local arm64="target/aarch64-apple-darwin/release/${LIB_NAME}.a"
+    local x86_64="target/x86_64-apple-darwin/release/${LIB_NAME}.a"
+    local universal="$OUTPUT_DIR/macos/${LIB_NAME}.a"
+    if ! lipo "$arm64" -verify_arch arm64 || ! lipo "$x86_64" -verify_arch x86_64; then
+        echo -e "${RED}Error: Rust libraries must contain arm64 and x86_64 slices.${NC}" >&2
+        exit 1
     fi
 
-    # Show architecture info
-    lipo -info "$OUTPUT_DIR/macos/${LIB_NAME}.a"
+    lipo -create "$arm64" "$x86_64" -output "$universal"
+    lipo "$universal" -verify_arch arm64 || exit 1
+    lipo "$universal" -verify_arch x86_64 || exit 1
+    lipo -info "$universal"
 
     echo -e "${GREEN}Binary created${NC}"
 }
 
 # Generate Swift bindings using UniFFI
-generate_bindings() {
+generate_bindings() (
     echo ""
     echo "Generating Swift bindings..."
 
-    mkdir -p "$SWIFT_OUTPUT"
+    local bindings
+    bindings=$(mktemp -d "$OUTPUT_DIR/.bindings.XXXXXX")
+    trap 'rm -rf "$bindings"' EXIT
 
-    # Generate Swift bindings using the built dylib
-    run_cargo run --bin uniffi-bindgen generate \
+    # All exported types live in this crate, so generation only needs its metadata.
+    if ! run_cargo run --release --bin uniffi-bindgen -- generate \
         --library "target/aarch64-apple-darwin/release/${LIB_NAME}.dylib" \
+        --metadata-no-deps \
         --language swift \
-        --out-dir "$SWIFT_OUTPUT" 2>/dev/null || {
-
-        echo -e "${YELLOW}Warning: Could not generate Swift bindings automatically.${NC}"
-        echo "  This may require running: cargo run --bin uniffi-bindgen generate ..."
-    }
-
-    if [ -f "$SWIFT_OUTPUT/yooz_text_cleanup.swift" ]; then
-        echo -e "${GREEN}Swift bindings generated in $SWIFT_OUTPUT${NC}"
+        --out-dir "$bindings"; then
+        echo -e "${RED}Error: uniffi-bindgen failed to generate Swift bindings.${NC}" >&2
+        exit 1
     fi
-}
+    if [ ! -s "$bindings/yooz_text_cleanup.swift" ] || \
+        [ ! -s "$bindings/yooz_text_cleanupFFI.h" ] || \
+        [ ! -s "$bindings/yooz_text_cleanupFFI.modulemap" ]; then
+        echo -e "${RED}Error: uniffi-bindgen produced incomplete Swift bindings.${NC}" >&2
+        exit 1
+    fi
+
+    mkdir -p "$SWIFT_OUTPUT"
+    cp "$bindings"/yooz_text_cleanup{.swift,FFI.h,FFI.modulemap} "$SWIFT_OUTPUT/"
+    echo -e "${GREEN}Swift bindings generated in $SWIFT_OUTPUT${NC}"
+)
 
 # Create headers for XCFramework
 create_headers() {
@@ -171,10 +167,7 @@ create_headers() {
 
     mkdir -p "$OUTPUT_DIR/macos/Headers"
 
-    # Copy generated header if exists
-    if [ -f "$SWIFT_OUTPUT/yooz_text_cleanupFFI.h" ]; then
-        cp "$SWIFT_OUTPUT/yooz_text_cleanupFFI.h" "$OUTPUT_DIR/macos/Headers/"
-    fi
+    cp "$SWIFT_OUTPUT/yooz_text_cleanupFFI.h" "$OUTPUT_DIR/macos/Headers/"
 
     # Create module.modulemap
     cat > "$OUTPUT_DIR/macos/Headers/module.modulemap" << EOF
@@ -246,6 +239,8 @@ case "${1:-all}" in
         check_prereqs
         ;;
     build)
+        check_prereqs
+        add_targets
         build_all
         ;;
     all)

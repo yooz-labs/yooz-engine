@@ -183,8 +183,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "YoozTextCleanup",
-            url: "https://huggingface.co/YoozLabs/YoozTextCleanup/resolve/main/YoozTextCleanup-0.6.6-07ff96f.xcframework.zip",
-            checksum: "c859400999a7af479303316440032f6323dcfc56ad15a9295f92f9b3bec843a5"
+            url: "https://huggingface.co/YoozLabs/YoozTextCleanup/resolve/main/YoozTextCleanup-0.6.6-b6c5982.xcframework.zip",
+            checksum: "169fd7001ef4ce4136a7590c68692d4dc26500c3ab4d0cb9d09eff53196d5fc9"
         ),
         // STTModule is the whole YoozEngine/STT EXCEPT Models/Qwen3ASR, which
         // stays its own SPM target so the 606 MB parity tests can run headlessly
@@ -270,6 +270,11 @@ let package = Package(
             name: "YoozEngineClientTests",
             dependencies: ["YoozEngineClient"],
             path: "Tests/YoozEngineClientTests"
+        ),
+        .testTarget(
+            name: "GrammarModuleTests",
+            dependencies: ["EngineCore", "GrammarModule", "YoozEngineClient"],
+            path: "Tests/GrammarModuleTests"
         ),
         .testTarget(
             name: "XPCHarnessSupportTests",
