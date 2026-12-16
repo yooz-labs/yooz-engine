@@ -33,6 +33,32 @@ final class XPCSTTStreamSession: STTStreamSession, @unchecked Sendable {
         try await channel.receive()
     }
 
+    func resetSession(context: STTContext?) async throws {
+        let contextData = try context.map { try JSONEncoder().encode($0) }
+        let state = SendState<Void>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard state.register(continuation) else { return }
+                let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                    state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
+                }
+                guard let service = proxy as? YoozEngineXPCProtocol else {
+                    state.resume(.failure(YoozEngineError.engineNotReachable))
+                    return
+                }
+                service.resetStream(streamID: streamID, contextData: contextData) { error in
+                    if let error {
+                        state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
+                    } else {
+                        state.resume(.success(()))
+                    }
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
+
     func close() {
         // Ask the service to finalize; it delivers the final result and then a
         // finish callback. The router routes both here and unregisters this

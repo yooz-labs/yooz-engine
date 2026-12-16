@@ -153,10 +153,8 @@ struct LegacyLLMGenerateRequest: Decodable {
 // transport has no socket to serve (see `InProcessTransport`'s
 // `openSTTStream`). Out of scope for the REST DTO families #225 names.
 
-struct WSSTTConfig: Decodable {
-    let type: String  // "config"
-    let language: String?
-    let mode: String?
+struct WSSTTFrameType: Decodable {
+    let type: String
 }
 
 struct WSSTTResult: Encodable {
@@ -172,7 +170,8 @@ struct WSSTTResult: Encodable {
 /// catches typos at the emit-site — a free-form `String` like
 /// `"session_error"` would silently break client branching.
 enum WSSTTErrorCode: String, Encodable, Sendable, CaseIterable {
-    /// Inbound text frame failed JSON decode (`WSSTTConfig`).
+    /// Inbound text frame failed JSON decode (`STTStreamStartRequest` /
+    /// `STTStreamResetRequest`).
     case invalidMessageFormat = "invalid_message_format"
     /// `config.language` does not map to a known `STTLanguage`.
     case unknownLanguage = "unknown_language"
@@ -195,6 +194,9 @@ enum WSSTTErrorCode: String, Encodable, Sendable, CaseIterable {
     /// `finalize()` threw — the model produced no transcript or
     /// the post-processing path failed mid-stream.
     case finalizeFailed = "finalize_failed"
+    /// A stream `"config"` or `"reset"` frame carried a stale, duplicate, or
+    /// missing `sessionGeneration` on a generation-tracked stream (ENG-202).
+    case staleSessionGeneration = "stale_session_generation"
 }
 
 struct WSSTTError: Encodable {
@@ -216,6 +218,69 @@ struct WSSTTError: Encodable {
 struct WSSTTReady: Encodable {
     let type: String  // "ready"
     let language: String
+}
+
+/// Control ack emitted by `/v1/stt/stream` after a `"reset"` frame clears
+/// buffered session state and binds fresh optional `STTContext` (ENG-202).
+struct WSSTTResetAck: Encodable {
+    let type: String  // "reset_ack"
+    let sessionGeneration: UInt64?
+
+    init(sessionGeneration: UInt64?) {
+        self.type = "reset_ack"
+        self.sessionGeneration = sessionGeneration
+    }
+}
+
+/// Server-side error raised when a WebSocket `"config"` or `"reset"` frame
+/// carries a stale or missing `sessionGeneration`. Never contains hotwords.
+enum WSSTTContextBindError: Error, Sendable {
+    case staleSessionGeneration(String)
+
+    var message: String {
+        switch self {
+        case .staleSessionGeneration(let detail):
+            return detail
+        }
+    }
+}
+
+/// Server-side per-connection `STTContext` binder for `/v1/stt/stream`
+/// (ENG-202). Mirrors `YoozEngineClient.STTStreamContextBinder` so loopback
+/// WebSocket streams enforce identical monotonic `sessionGeneration` and
+/// zero-bleed clear semantics as in-process and XPC streams.
+struct WSSTTContextState: Sendable, Equatable {
+    private(set) var boundContext: STTContext?
+    private(set) var lastAcceptedGeneration: UInt64?
+
+    @discardableResult
+    mutating func bind(_ context: STTContext?) throws -> STTContext? {
+        guard let context else {
+            boundContext = nil
+            return nil
+        }
+
+        let sanitized = context.validated()
+        if let incoming = sanitized.sessionGeneration {
+            if let previous = lastAcceptedGeneration, incoming <= previous {
+                throw WSSTTContextBindError.staleSessionGeneration(
+                    "Rejected stale STT session generation \(incoming) (current: \(previous))"
+                )
+            }
+            lastAcceptedGeneration = incoming
+        } else if let previous = lastAcceptedGeneration {
+            throw WSSTTContextBindError.staleSessionGeneration(
+                "Rejected unversioned STT context on generation-tracked stream (current: \(previous))"
+            )
+        }
+
+        boundContext = sanitized
+        return sanitized
+    }
+
+    mutating func clearBoundContext() {
+        boundContext = nil
+    }
 }
 
 /// Stable wire-level warning codes the engine emits over WS. The

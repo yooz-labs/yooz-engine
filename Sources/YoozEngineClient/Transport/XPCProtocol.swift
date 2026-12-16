@@ -42,6 +42,26 @@ import Foundation
         withReply reply: @escaping (Error?) -> Void
     )
 
+    /// Open a streaming STT session with optional JSON-encoded `STTContext`
+    /// (engine#320, ENG-202).
+    func openSTTStream(
+        streamID: String,
+        language: String,
+        mode: String,
+        contextData: Data?,
+        withReply reply: @escaping (Error?) -> Void
+    )
+
+    /// Reset a live/prewarmed streaming STT session and bind fresh optional
+    /// JSON-encoded `STTContext` (`nil` clears any previously bound context).
+    /// Replies once the reset completes (or with a bridged error such as
+    /// `409 stale_session_generation`).
+    func resetStream(
+        streamID: String,
+        contextData: Data?,
+        withReply reply: @escaping (Error?) -> Void
+    )
+
     /// Feed Float32-at-16kHz PCM (little-endian bytes) into the stream.
     /// Fire-and-forget; results arrive via the client callback.
     func sendAudio(streamID: String, data: Data)

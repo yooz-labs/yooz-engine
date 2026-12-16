@@ -76,14 +76,29 @@ public final class XPCTransport: EngineTransport, @unchecked Sendable {
 
     @available(macOS 14.0, iOS 17.0, *)
     public func openSTTStream(language: String, mode: String) async throws -> any STTStreamSession {
+        try await openSTTStream(language: language, mode: mode, context: nil)
+    }
+
+    @available(macOS 14.0, iOS 17.0, *)
+    public func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext?
+    ) async throws -> any STTStreamSession {
         // Generate the id and register the receiving session BEFORE telling the
         // service to open, so an immediate partial from a fast backend routes
         // even if it arrives before this call returns.
         let streamID = UUID().uuidString
+        let contextData = try context.map { try JSONEncoder().encode($0) }
         let session = XPCSTTStreamSession(streamID: streamID, connection: connection)
         streamClient.register(session, for: streamID)
         do {
-            try await openStream(streamID: streamID, language: language, mode: mode)
+            try await openStream(
+                streamID: streamID,
+                language: language,
+                mode: mode,
+                contextData: contextData
+            )
         } catch {
             streamClient.unregister(streamID)
             throw error
@@ -127,7 +142,12 @@ public final class XPCTransport: EngineTransport, @unchecked Sendable {
         return stream
     }
 
-    private func openStream(streamID: String, language: String, mode: String) async throws {
+    private func openStream(
+        streamID: String,
+        language: String,
+        mode: String,
+        contextData: Data?
+    ) async throws {
         let state = SendState<Void>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -139,7 +159,12 @@ public final class XPCTransport: EngineTransport, @unchecked Sendable {
                     state.resume(.failure(YoozEngineError.engineNotReachable))
                     return
                 }
-                service.openSTTStream(streamID: streamID, language: language, mode: mode) { error in
+                service.openSTTStream(
+                    streamID: streamID,
+                    language: language,
+                    mode: mode,
+                    contextData: contextData
+                ) { error in
                     if let error {
                         state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
                     } else {
@@ -215,7 +240,7 @@ public final class XPCTransport: EngineTransport, @unchecked Sendable {
 
 /// Resolves a single XPC request's continuation exactly once, whether the
 /// outcome arrives from XPC (reply / error handler) or from task cancellation.
-private final class SendState<Value>: @unchecked Sendable {
+final class SendState<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Error>?
     private var resumed = false

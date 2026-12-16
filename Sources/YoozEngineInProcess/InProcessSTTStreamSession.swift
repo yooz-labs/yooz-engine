@@ -1,6 +1,7 @@
 import AppleSTTModule
 import EngineCore
 import Foundation
+import OSLog
 import STTModule
 import YoozEngineClient
 
@@ -22,12 +23,24 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
         case parakeet(StreamingTranscriber)
         /// Apple STT: buffer audio, transcribe on finalize.
         case apple(AppleSTTEngine)
+        /// Headless test seam (no GPU / model weights required) used to verify
+        /// prewarm-reset context binding, multi-session isolation, and active
+        /// context delivery across InProcess and XPC transports.
+        case custom(
+            onAudio: @Sendable ([Float], STTContext?) -> StreamingSTTResult,
+            onReset: @Sendable (STTContext?) -> Void,
+            onFinalize: @Sendable (STTContext?) async throws -> StreamingSTTResult
+        )
     }
 
-    private let backend: Backend
+    private static let logger = Logger(subsystem: "live.yooz.engine", category: "xpc")
 
-    // Single-consumer async channel. All fields guarded by `lock`.
+    private let backend: Backend
+    private let logSink: (@Sendable (String) -> Void)?
+
+    // Single-consumer async channel and bound context state. All fields guarded by `lock`.
     private let lock = NSLock()
+    private var contextBinder: STTStreamContextBinder
     private var queue: [StreamingSTTResult] = []
     private var finished = false
     private var failure: Error?
@@ -50,8 +63,14 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     /// `deinit` backstop can never both fire it. Guarded by `lock`.
     private var interactiveEndFired = false
 
-    init(backend: Backend) {
+    init(
+        backend: Backend,
+        initialContext: STTContext? = nil,
+        logSink: (@Sendable (String) -> Void)? = nil
+    ) {
         self.backend = backend
+        self.logSink = logSink
+        self.contextBinder = STTStreamContextBinder(initialContext: initialContext)
         // GPU admission (engine#228): an in-process streaming STT session is
         // just as latency-sensitive as the loopback WS path — signal
         // interactive load so a concurrently running background MLX
@@ -60,6 +79,28 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
         // (from `finalizeAndFinish()`, or the `deinit` backstop when a
         // consumer drops the session without ever calling `close()`).
         interactiveBeginTask = Task { await MLXAdmissionGate.shared.beginInteractive() }
+        let redacted = contextBinder.boundContext?.description ?? "none"
+        emitLog("stt.stream.open context=\(redacted)")
+    }
+
+    /// Currently active sanitized per-recording context, or `nil` when
+    /// prewarmed / cleared. Exposed internally for Epic 3 backends and tests.
+    var activeContext: STTContext? {
+        lock.lock()
+        defer { lock.unlock() }
+        return contextBinder.boundContext
+    }
+
+    /// Monotonic high-water `sessionGeneration` accepted on this stream.
+    var lastAcceptedGeneration: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return contextBinder.lastAcceptedGeneration
+    }
+
+    private func emitLog(_ message: String) {
+        Self.logger.log("\(message, privacy: .public)")
+        logSink?(message)
     }
 
     deinit {
@@ -88,6 +129,7 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     }
 
     func sendAudio(_ samples: [Float]) async throws {
+        let boundContext = activeContext
         switch backend {
         case .parakeet(let transcriber):
             // addAudio is synchronous and returns the running partial.
@@ -107,7 +149,40 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
             // Apple has no intermediate inference — emit an empty heartbeat,
             // matching the loopback WS handler.
             deliver(StreamingSTTResult(type: "partial", text: "", finalized: "", draft: ""))
+        case .custom(let onAudio, _, _):
+            deliver(onAudio(samples, boundContext))
         }
+    }
+
+    func resetSession(context: STTContext?) async throws {
+        let bound: STTContext? = try lock.withLock {
+            guard !finished && !closeTriggered else {
+                throw YoozEngineError.serverError(
+                    statusCode: 409,
+                    code: "stream_closed",
+                    message: "Cannot reset a closed STT stream"
+                )
+            }
+            let updated = try contextBinder.bind(context)
+            // Drop any unconsumed partial frames and Apple audio buffered from
+            // a previous recording so prewarmed/reused streams never bleed
+            // state across session boundaries.
+            queue.removeAll(keepingCapacity: true)
+            appleBuffer.removeAll(keepingCapacity: true)
+            return updated
+        }
+
+        switch backend {
+        case .parakeet(let transcriber):
+            transcriber.reset()
+        case .apple:
+            break
+        case .custom(_, let onReset, _):
+            onReset(bound)
+        }
+
+        let redacted = bound?.description ?? "none"
+        emitLog("stt.stream.reset context=\(redacted)")
     }
 
     func receive() async throws -> StreamingSTTResult? {
@@ -225,7 +300,13 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     private func finalizeAndFinish() async {
         // Pairs the `beginInteractive()` fired from `init`; ordering and
         // exactly-once are enforced inside `releaseInteractiveSignal()`.
-        defer { releaseInteractiveSignal() }
+        defer {
+            lock.withLock {
+                contextBinder.clearBoundContext()
+            }
+            releaseInteractiveSignal()
+        }
+        let boundContext = activeContext
         do {
             let result: StreamingSTTResult
             switch backend {
@@ -243,6 +324,8 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
                 lock.unlock()
                 let text = try await engine.batchTranscribe(samples: buffered)
                 result = StreamingSTTResult(type: "final", text: text, finalized: text, draft: "")
+            case .custom(_, _, let onFinalize):
+                result = try await onFinalize(boundContext)
             }
             deliver(result)
             finish(throwing: nil)

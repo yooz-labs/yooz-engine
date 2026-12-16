@@ -695,12 +695,13 @@ final class YoozEngineClientTests: XCTestCase {
     }
 
     func testSTTStreamConfigEncoding() throws {
-        let config = STTStreamConfig(type: "config", language: "en", mode: "normal")
+        let config = STTStreamStartRequest(language: "en", mode: "normal")
         let data = try JSONEncoder().encode(config)
         let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         XCTAssertEqual(json["type"] as? String, "config")
         XCTAssertEqual(json["language"] as? String, "en")
         XCTAssertEqual(json["mode"] as? String, "normal")
+        XCTAssertNil(json["context"])
     }
 
     func testSTTLoadRequestEncoding() throws {

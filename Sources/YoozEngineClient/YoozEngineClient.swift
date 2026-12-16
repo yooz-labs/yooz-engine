@@ -113,8 +113,12 @@ public final class YoozEngineClient: Sendable {
     }
 
     @available(macOS 14.0, iOS 17.0, *)
-    func openSTTStream(language: String, mode: String) async throws -> any STTStreamSession {
-        try await transport.openSTTStream(language: language, mode: mode)
+    func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext? = nil
+    ) async throws -> any STTStreamSession {
+        try await transport.openSTTStream(language: language, mode: mode, context: context)
     }
 
     /// Open the `/v1/events` live feed (engine#226). See `EngineTransport.openEvents()`.

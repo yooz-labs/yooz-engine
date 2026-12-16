@@ -22,6 +22,27 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
     /// blindness that made #280 nearly undebuggable in the first place).
     private let requestLogger = Logger(subsystem: "live.yooz.engine", category: "xpc")
     private let signposter = OSSignposter(subsystem: "live.yooz.engine", category: "xpc")
+    private let logSink: (@Sendable (String) -> Void)?
+
+    /// FIFO serializer for per-stream control/audio operations so `sendAudio`,
+    /// `resetStream`, and `closeStream` always execute in arrival order on the
+    /// service side (preventing a late `sendAudio` Task from racing a
+    /// `resetStream` boundary).
+    private final class StreamOperationQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tail: Task<Void, Never>?
+
+        func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+            lock.lock()
+            let previous = tail
+            let next = Task {
+                await previous?.value
+                await operation()
+            }
+            tail = next
+            lock.unlock()
+        }
+    }
 
     // Active streaming sessions keyed by id. Each holds the session + the
     // connection to push results back on + the drain task feeding the callback.
@@ -29,6 +50,7 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
         let session: any STTStreamSession
         let connection: NSXPCConnection
         let drainTask: Task<Void, Never>
+        let queue: StreamOperationQueue
     }
     private let streamLock = NSLock()
     private var streams: [String: StreamEntry] = [:]
@@ -46,7 +68,26 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
 
     public init(transport: any EngineTransport) {
         self.transport = transport
+        self.logSink = nil
         super.init()
+    }
+
+    init(
+        transport: any EngineTransport,
+        logSink: (@Sendable (String) -> Void)?
+    ) {
+        self.transport = transport
+        self.logSink = logSink
+        super.init()
+    }
+
+    private func emitRequestLog(_ message: String, isError: Bool = false) {
+        if isError {
+            requestLogger.error("\(message, privacy: .public)")
+        } else {
+            requestLogger.log("\(message, privacy: .public)")
+        }
+        logSink?(message)
     }
 
     public func request(
@@ -57,14 +98,13 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
     ) {
         let transport = self.transport
         let bodyByteCount = body?.count ?? 0
-        let requestLogger = self.requestLogger
         let start = ContinuousClock.now
         let signpostID = signposter.makeSignpostID()
         let state = signposter.beginInterval(
             "xpc.request", id: signpostID, "\(method, privacy: .public) \(path, privacy: .public)"
         )
         let enterMessage = "xpc.request.enter method=\(method) path=\(path) bodyBytes=\(bodyByteCount)"
-        requestLogger.log("\(enterMessage, privacy: .public)")
+        emitRequestLog(enterMessage)
         Task {
             do {
                 let data: Data
@@ -84,14 +124,14 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
                 let elapsedMs = start.duration(to: .now).milliseconds
                 let exitMessage = "xpc.request.exit method=\(method) path=\(path) "
                     + "responseBytes=\(data.count) elapsedMs=\(elapsedMs)"
-                requestLogger.log("\(exitMessage, privacy: .public)")
+                emitRequestLog(exitMessage)
                 signposter.endInterval("xpc.request", state, "ok")
                 reply(data, nil)
             } catch {
                 let elapsedMs = start.duration(to: .now).milliseconds
                 let errorMessage = "xpc.request.error method=\(method) path=\(path) "
                     + "elapsedMs=\(elapsedMs) error=\(String(describing: error))"
-                requestLogger.error("\(errorMessage, privacy: .public)")
+                emitRequestLog(errorMessage, isError: true)
                 signposter.endInterval("xpc.request", state, "error")
                 reply(nil, XPCErrorBridge.toNSError(error))
             }
@@ -106,16 +146,47 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
         mode: String,
         withReply reply: @escaping (Error?) -> Void
     ) {
+        openSTTStream(
+            streamID: streamID,
+            language: language,
+            mode: mode,
+            contextData: nil,
+            withReply: reply
+        )
+    }
+
+    public func openSTTStream(
+        streamID: String,
+        language: String,
+        mode: String,
+        contextData: Data?,
+        withReply reply: @escaping (Error?) -> Void
+    ) {
         // Capture the connection now — `NSXPCConnection.current()` is only valid
         // inside an incoming call, not later from the drain task.
         guard let connection = NSXPCConnection.current() else {
             reply(XPCErrorBridge.toNSError(YoozEngineError.engineNotReachable))
             return
         }
+        let context: STTContext?
+        do {
+            context = try Self.decodeContext(from: contextData)
+        } catch {
+            reply(XPCErrorBridge.toNSError(error))
+            return
+        }
+        let redactedContext = context?.description ?? "none"
+        emitRequestLog(
+            "xpc.stream.open streamID=\(streamID) language=\(language) mode=\(mode) context=\(redactedContext)"
+        )
         let transport = self.transport
         Task { [weak self] in
             do {
-                let session = try await transport.openSTTStream(language: language, mode: mode)
+                let session = try await transport.openSTTStream(
+                    language: language,
+                    mode: mode,
+                    context: context
+                )
                 guard let self else {
                     session.close()
                     reply(XPCErrorBridge.toNSError(YoozEngineError.engineNotReachable))
@@ -126,7 +197,12 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
                     await self.drain(streamID: streamID, session: session, connection: connection)
                 }
                 self.addStream(
-                    StreamEntry(session: session, connection: connection, drainTask: drainTask),
+                    StreamEntry(
+                        session: session,
+                        connection: connection,
+                        drainTask: drainTask,
+                        queue: StreamOperationQueue()
+                    ),
                     id: streamID
                 )
                 reply(nil)
@@ -136,32 +212,92 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
         }
     }
 
+    public func resetStream(
+        streamID: String,
+        contextData: Data?,
+        withReply reply: @escaping (Error?) -> Void
+    ) {
+        streamLock.lock()
+        let entry = streams[streamID]
+        streamLock.unlock()
+        guard let entry else {
+            reply(
+                XPCErrorBridge.toNSError(
+                    YoozEngineError.serverError(
+                        statusCode: 404,
+                        code: "stream_not_found",
+                        message: "Unknown STT stream '\(streamID)'"
+                    )
+                )
+            )
+            return
+        }
+        let context: STTContext?
+        do {
+            context = try Self.decodeContext(from: contextData)
+        } catch {
+            reply(XPCErrorBridge.toNSError(error))
+            return
+        }
+        let redactedContext = context?.description ?? "none"
+        emitRequestLog("xpc.stream.reset streamID=\(streamID) context=\(redactedContext)")
+        entry.queue.enqueue { [weak self] in
+            do {
+                try await entry.session.resetSession(context: context)
+                reply(nil)
+            } catch {
+                self?.emitRequestLog(
+                    "xpc.stream.reset.error streamID=\(streamID) error=\(String(describing: error))",
+                    isError: true
+                )
+                reply(XPCErrorBridge.toNSError(error))
+            }
+        }
+    }
+
     public func sendAudio(streamID: String, data: Data) {
         streamLock.lock()
-        let session = streams[streamID]?.session
+        let entry = streams[streamID]
         streamLock.unlock()
-        guard let session else { return }
+        guard let entry else { return }
         let samples = Self.floats(from: data)
-        Task { [logger] in
+        entry.queue.enqueue { [logger] in
             do {
-                try await session.sendAudio(samples)
+                try await entry.session.sendAudio(samples)
             } catch {
                 // A feed failure must end the stream rather than silently drop
                 // audio: close the session so the drain delivers a terminal
                 // result instead of leaving a ghost stream.
                 logger.error("xpc: sendAudio(\(streamID, privacy: .public)) failed — closing stream: \(error.localizedDescription, privacy: .public)")
-                session.close()
+                entry.session.close()
             }
         }
     }
 
     public func closeStream(streamID: String) {
         streamLock.lock()
-        let session = streams[streamID]?.session
+        let entry = streams[streamID]
         streamLock.unlock()
-        // close() makes the session finalize; the drain loop then sees the final
-        // result + nil, pushes streamDidFinish, and removes the entry.
-        session?.close()
+        guard let entry else { return }
+        // Enqueue behind any already-arrived sendAudio/resetStream so a clean
+        // close never races an immediately-preceding audio chunk or reset.
+        entry.queue.enqueue {
+            entry.session.close()
+        }
+    }
+
+    private static func decodeContext(from data: Data?) throws -> STTContext? {
+        guard let data else { return nil }
+        do {
+            return try JSONDecoder().decode(STTContext.self, from: data)
+        } catch {
+            // Never echo raw JSON payload into the error message (could contain hotwords).
+            throw YoozEngineError.serverError(
+                statusCode: 400,
+                code: "invalid_context",
+                message: "Invalid STTContext payload"
+            )
+        }
     }
 
     /// Cancel + close every active stream — called when the client connection

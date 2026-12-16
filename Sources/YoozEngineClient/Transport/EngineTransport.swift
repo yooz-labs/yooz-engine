@@ -56,6 +56,20 @@ public protocol EngineTransport: Sendable {
     @available(macOS 14.0, iOS 17.0, *)
     func openSTTStream(language: String, mode: String) async throws -> any STTStreamSession
 
+    /// Open a streaming STT session for `language` / `mode` with optional
+    /// per-session contextual biasing metadata (`STTContext`).
+    ///
+    /// A default extension forwards to `openSTTStream(language:mode:)` and
+    /// binds `context` via `STTStreamSession.resetSession(context:)` when
+    /// non-nil so existing external `EngineTransport` conformers stay
+    /// source-compatible without losing context propagation.
+    @available(macOS 14.0, iOS 17.0, *)
+    func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext?
+    ) async throws -> any STTStreamSession
+
     /// Open the `/v1/events` push channel (engine#226): a live feed of
     /// `EngineEvent`s (model-selection changes, load-state transitions,
     /// download progress, residency changes) across every module the
@@ -70,4 +84,26 @@ public protocol EngineTransport: Sendable {
     ///   finishes-on-connection-death contract specific to that transport.
     @available(macOS 14.0, iOS 17.0, *)
     func openEvents() async throws -> AsyncStream<EngineEvent>
+}
+
+public extension EngineTransport {
+    /// Default source-compatible fallback for external `EngineTransport`
+    /// conformers that only implement the 2-argument `openSTTStream`.
+    @available(macOS 14.0, iOS 17.0, *)
+    func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext?
+    ) async throws -> any STTStreamSession {
+        let session = try await openSTTStream(language: language, mode: mode)
+        if let context {
+            do {
+                try await session.resetSession(context: context)
+            } catch {
+                session.close()
+                throw error
+            }
+        }
+        return session
+    }
 }

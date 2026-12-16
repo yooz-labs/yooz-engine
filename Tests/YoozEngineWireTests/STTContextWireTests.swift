@@ -204,8 +204,9 @@ final class STTContextWireTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(STTStreamStartRequest.self, from: Data(legacy.utf8))
         XCTAssertEqual(
             decodedLegacy,
-            STTStreamStartRequest(type: "config", language: "fr", mode: "whispered", context: nil)
+            STTStreamStartRequest(language: "fr", mode: "whispered", context: nil)
         )
+        XCTAssertEqual(decodedLegacy.type, STTStreamStartRequest.expectedType)
     }
 
     func testSTTStreamResetRequestRoundTripAndNilOmission() throws {
@@ -222,7 +223,8 @@ final class STTContextWireTests: XCTestCase {
 
         let legacy = #"{"type":"reset"}"#
         let decodedLegacy = try JSONDecoder().decode(STTStreamResetRequest.self, from: Data(legacy.utf8))
-        XCTAssertEqual(decodedLegacy, STTStreamResetRequest(type: "reset", context: nil))
+        XCTAssertEqual(decodedLegacy, STTStreamResetRequest(context: nil))
+        XCTAssertEqual(decodedLegacy.type, STTStreamResetRequest.expectedType)
     }
 
     func testSTTStreamStartRequestRejectsMissingAndSwappedType() {
@@ -292,6 +294,37 @@ final class STTContextWireTests: XCTestCase {
                     return
                 }
             }
+        }
+    }
+
+    func testStreamControlPayloadsAlwaysEncodeFixedDiscriminatorAndRedactDump() throws {
+        let secret = STTContext(
+            hotwords: ["SecretStreamHotword"],
+            domainHint: "secret_stream_domain",
+            sessionGeneration: 7
+        )
+        let start = STTStreamStartRequest(language: "en", mode: "normal", context: secret)
+        let reset = STTStreamResetRequest(context: secret)
+
+        XCTAssertEqual(start.type, STTStreamStartRequest.expectedType)
+        XCTAssertEqual(reset.type, STTStreamResetRequest.expectedType)
+
+        let startData = try JSONEncoder().encode(start)
+        let resetData = try JSONEncoder().encode(reset)
+        XCTAssertEqual(try jsonObject(from: startData)["type"] as? String, "config")
+        XCTAssertEqual(try jsonObject(from: resetData)["type"] as? String, "reset")
+
+        // Encoded frames must always round-trip cleanly through their own decoders.
+        XCTAssertEqual(try JSONDecoder().decode(STTStreamStartRequest.self, from: startData), start)
+        XCTAssertEqual(try JSONDecoder().decode(STTStreamResetRequest.self, from: resetData), reset)
+
+        var startDump = ""
+        dump(start, to: &startDump)
+        var resetDump = ""
+        dump(reset, to: &resetDump)
+        for output in [startDump, resetDump] {
+            XCTAssertFalse(output.contains("SecretStreamHotword"))
+            XCTAssertFalse(output.contains("secret_stream_domain"))
         }
     }
 
