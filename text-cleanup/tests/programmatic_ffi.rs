@@ -65,6 +65,10 @@ fn assert_number_filter(correct: fn(&str, Vec<Category>) -> String) {
         ("I have twenty five items", "I have 25 items"),
         ("It is version zero point one point six", "It is version 0.1.6"),
         ("I have 75 point 8", "I have 75.8"),
+        ("latency is five milliseconds", "latency is 5 ms"),
+        ("version one point zero zero five", "version 1.005"),
+        ("run port eight oh eight oh", "run port 8080"),
+        ("meet at three thirty", "meet at 3:30"),
     ] {
         assert_eq!(correct(input, without_numbers.clone()), input);
         assert_eq!(correct(input, all.clone()), formatted);
@@ -250,7 +254,7 @@ fn dash_matrix_preserves_protected_text_and_is_idempotent() {
 
 #[test]
 fn suspended_hyphens_are_preserved() {
-    let cases = ["short- and long-term", "pre- and post-war"];
+    let cases = ["short- and long-term", "pre- and post-war", "pre- or post-war", "pre- nor post-war"];
     assert_eq!(cases.map(correct_programmatic), cases);
     assert_eq!(
         cases.map(|input| correct_full_simple(input, Category::all())),
@@ -266,6 +270,7 @@ fn protections_apply_to_every_dash_in_a_compound_chain() {
         "end- to - end",
         "end - to —end",
         "end - to - end = 0",
+        "0 = end - to - end",
         "state - of - the - art + 1",
     ];
     assert_eq!(cases.map(correct_programmatic), cases);
@@ -282,4 +287,90 @@ fn grammar_pass_tightens_spoken_numbers_before_conversion() {
     assert_eq!(tightened, "seventy-six");
     assert_eq!(correct_full_simple(&tightened, vec![Category::Grammar]), tightened);
     assert_eq!(correct_full_simple(input, Category::all()), "76");
+}
+
+#[test]
+fn number_context_disambiguates_written_technical_text() {
+    let cases = [
+        ("one bit of advice", "one bit of advice"),
+        ("a two-bit hustler", "a two-bit hustler"),
+        ("an eight-bit integer", "an 8-bit integer"),
+        ("set it to eight bit", "set it to 8-bit"),
+        ("three point five Gb", "3.5 Gb"),
+        (
+            "use port eight zero eight zero for HTTP",
+            "use port 8080 for HTTP",
+        ),
+        ("before nineteen twenty", "before 1920"),
+        ("at nineteen twenty", "at 19:20"),
+        (
+            "version one point twenty point release",
+            "version one point twenty point release",
+        ),
+        (
+            "type \x60yooz --timeout twenty seconds\x60 below",
+            "type \x60yooz --timeout twenty seconds\x60 below",
+        ),
+        ("three\npoint five", "three\npoint five"),
+    ];
+    for (input, expected) in cases {
+        let output = correct_programmatic(input);
+        assert_eq!(output, expected, "{input:?}");
+        assert_eq!(correct_programmatic(&output), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn g1_golden_suite() {
+    use std::collections::{BTreeMap, HashSet};
+
+    // Each JSON row is [sub-pattern, input, expected, destructive-if-changed].
+    // The checked-in fixture uses unescaped strings and one row per line so the
+    // test can read it without changing the manifest or adding a JSON dependency.
+    let fixture = include_str!("g1_golden_suite.json");
+    let row = regex::Regex::new(r#"^  \["([^"\\]*)", "([^"\\]*)", "([^"\\]*)", (true|false)\],?$"#)
+        .unwrap();
+    let records = fixture
+        .strip_prefix("[\n")
+        .unwrap()
+        .strip_suffix("\n]\n")
+        .unwrap();
+    let mut inputs = HashSet::new();
+    let mut precision = BTreeMap::<&str, (usize, usize)>::new();
+    let mut misses = Vec::new();
+    let mut destructive = 0;
+    let mut idempotent = 0;
+    for record in records.lines() {
+        let (_, [pattern, input, expected, protected]) = row.captures(record).unwrap().extract();
+        assert!(inputs.insert(input), "duplicate G1 input: {input:?}");
+        let output = correct_programmatic(input);
+        let exact = output == expected;
+        if !exact {
+            misses.push(format!(
+                "{pattern}: {input:?} → {output:?}, expected {expected:?}"
+            ));
+        }
+        let (correct_edits, edits) = precision.entry(pattern).or_default();
+        if output != input {
+            *edits += 1;
+            *correct_edits += usize::from(exact);
+            destructive += usize::from(protected == "true");
+        }
+        idempotent += usize::from(correct_programmatic(&output) == output);
+    }
+
+    let total = inputs.len();
+    let exact = total - misses.len();
+    let score = 100.0 * exact as f64 / total as f64;
+    println!("G1: {exact}/{total} exact ({score:.1}%), {destructive} destructive edits, {idempotent}/{total} idempotent");
+    for (pattern, (correct_edits, edits)) in &precision {
+        println!("  {pattern}: {correct_edits}/{edits} correct edits");
+    }
+    assert_eq!(total, 200);
+    assert_eq!(idempotent, total, "G1 must be idempotent");
+    assert_eq!(destructive, 0, "{misses:#?}");
+    assert!(100 * exact >= 98 * total, "{misses:#?}");
+    for (pattern, (correct_edits, edits)) in precision {
+        assert!(100 * correct_edits >= 95 * edits, "{pattern}: {misses:#?}");
+    }
 }
