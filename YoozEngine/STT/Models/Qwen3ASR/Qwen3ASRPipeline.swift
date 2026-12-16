@@ -5,6 +5,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 import os.log
+import YoozEngineWire
 
 #if canImport(Tokenizers)
 import Tokenizers
@@ -84,6 +85,18 @@ public final class Qwen3ASRPipeline {
     /// `Tokenizer` struct (the YoozEngine target imports both).
     private let tokenizer: any Tokenizers.Tokenizer
 
+    /// Guarded `STTContext` prompt conditioning configuration.
+    /// Off by default unless enabled programmatically or via
+    /// `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED`.
+    public var contextPromptConfig: Qwen3ASRContextPromptConfig
+
+    /// Runtime kill-switch for `STTContext` prompt conditioning in
+    /// `systemContent`.
+    public var qwenContextPromptingEnabled: Bool {
+        get { contextPromptConfig.enabled }
+        set { contextPromptConfig.enabled = newValue }
+    }
+
     /// EOS token IDs the loop stops at. Hard-coded to match the
     /// upstream `mlx_audio` reference (`151645 = <|im_end|>`,
     /// `151643 = <|endoftext|>`).
@@ -94,7 +107,8 @@ public final class Qwen3ASRPipeline {
     /// `config.json`, `tokenizer*.json`, `model.safetensors`, and the
     /// preprocessor metadata.
     public static func load(
-        from directory: URL
+        from directory: URL,
+        contextPromptConfig: Qwen3ASRContextPromptConfig = .fromEnvironment()
     ) async throws -> Qwen3ASRPipeline {
         let configURL = directory.appendingPathComponent("config.json")
         guard FileManager.default.fileExists(atPath: configURL.path) else {
@@ -119,7 +133,8 @@ public final class Qwen3ASRPipeline {
             config: fullConfig,
             modelDirectory: directory,
             melFrontend: mel,
-            tokenizer: tokenizer
+            tokenizer: tokenizer,
+            contextPromptConfig: contextPromptConfig
         )
 
         try pipeline.loadWeights(from: weightsURL)
@@ -132,7 +147,8 @@ public final class Qwen3ASRPipeline {
         config: Qwen3ASRFullConfig,
         modelDirectory: URL,
         melFrontend: MelFrontend,
-        tokenizer: any Tokenizers.Tokenizer
+        tokenizer: any Tokenizers.Tokenizer,
+        contextPromptConfig: Qwen3ASRContextPromptConfig = .fromEnvironment()
     ) {
         self.config = config
         self.modelDirectory = modelDirectory
@@ -140,6 +156,7 @@ public final class Qwen3ASRPipeline {
         self.encoder = Qwen3AudioEncoder(config.audio)
         self.decoder = Qwen3ASRTextDecoder(config.text)
         self.tokenizer = tokenizer
+        self.contextPromptConfig = contextPromptConfig
     }
 
     // MARK: - Weight loading
@@ -251,11 +268,19 @@ public final class Qwen3ASRPipeline {
     ///     `Arabic`). When `nil`, the model auto-detects via the
     ///     prefix `language X<asr_text>` it emits as the first tokens.
     ///   - maxNewTokens: cap on generated tokens (excludes the prompt).
+    ///   - context: optional per-request contextual biasing metadata.
+    ///     Ignored (producing a byte-identical `K=0` prompt) unless
+    ///     `qwenContextPromptingEnabled` (or `contextPromptConfig.enabled`) is true.
+    ///   - contextPromptConfig: optional per-call override for prompt conditioning
+    ///     parameters (used by tests and ablation sweeps without mutating
+    ///     pipeline state).
     /// - Returns: text + language + token IDs.
     public func transcribe(
         pcm: [Float],
         language: String? = nil,
-        maxNewTokens: Int = 8_192
+        maxNewTokens: Int = 8_192,
+        context: STTContext? = nil,
+        contextPromptConfig overrideConfig: Qwen3ASRContextPromptConfig? = nil
     ) throws -> Qwen3ASRTranscription {
         let start = Date()
 
@@ -282,13 +307,103 @@ public final class Qwen3ASRPipeline {
 
         let numAudioTokens = audioFeatures.dim(0)
 
-        // 2) Build the prompt token ID sequence.
-        let promptIDs = try buildPromptTokenIDs(
-            numAudioTokens: numAudioTokens,
-            language: language
+        // 2) Build guarded system context (byte-identical "" when disabled,
+        // K=0, empty, or digital silence) and decode.
+        let effectivePromptConfig = overrideConfig ?? contextPromptConfig
+        let promptResult = buildContextPrompt(
+            context: context,
+            pcm: pcm,
+            config: effectivePromptConfig
+        )
+        var decoded = try decode(
+            audioFeatures: audioFeatures,
+            language: language,
+            maxNewTokens: maxNewTokens,
+            systemContent: promptResult.systemContent
         )
 
-        // 3) Build the inputs_embeds tensor by looking up the prompt
+        // 3) Empty-audio / prompt-echo verification guard: when a conditioned
+        // transcript looks like a prompt echo, re-verify with an unconditioned
+        // (K=0) decode reusing the already-computed `audioFeatures` (no audio
+        // re-encoding). If the unconditioned model hears no speech, drop the
+        // prompt echo cleanly.
+        var echoFallbackUsed = false
+        if effectivePromptConfig.enableEchoVerificationGuard, !promptResult.isEmpty {
+            let suspicion = Qwen3ASRContextPromptBuilder.assessEchoSuspicion(
+                transcript: decoded.text,
+                promptResult: promptResult
+            )
+            if suspicion.isSuspected {
+                let unconditioned = try decode(
+                    audioFeatures: audioFeatures,
+                    language: language,
+                    maxNewTokens: maxNewTokens,
+                    systemContent: ""
+                )
+                let decision = Qwen3ASRContextPromptBuilder.decideEchoFallback(
+                    suspicion: suspicion,
+                    conditionedText: decoded.text,
+                    unconditionedText: unconditioned.text
+                )
+                switch decision {
+                case .keepConditioned:
+                    break
+                case .useUnconditioned:
+                    decoded = unconditioned
+                    echoFallbackUsed = true
+                case .useEmpty:
+                    decoded = DecodedOutput(
+                        text: "",
+                        language: unconditioned.language,
+                        contentTokens: [],
+                        generatedCount: 0
+                    )
+                    echoFallbackUsed = true
+                }
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        let summary =
+            "Qwen3ASRPipeline: \(pcm.count) samples, "
+            + "\(String(format: "%.3f", elapsed))s, "
+            + "\(decoded.generatedCount) gen tokens, lang=\(decoded.language), "
+            + "ctxTerms=\(promptResult.includedTerms.count), "
+            + "ctxTokens=\(promptResult.tokenCount), "
+            + "echoGuard=\(echoFallbackUsed)"
+        logger.debug("\(summary, privacy: .public)")
+
+        return Qwen3ASRTranscription(
+            text: decoded.text,
+            language: decoded.language,
+            generatedTokens: decoded.contentTokens,
+            numAudioTokens: numAudioTokens,
+            totalSeconds: elapsed
+        )
+    }
+
+    private struct DecodedOutput {
+        let text: String
+        let language: String
+        let contentTokens: [Int]
+        let generatedCount: Int
+    }
+
+    private func decode(
+        audioFeatures: MLXArray,
+        language: String?,
+        maxNewTokens: Int,
+        systemContent: String
+    ) throws -> DecodedOutput {
+        let numAudioTokens = audioFeatures.dim(0)
+
+        let promptIDs = try buildPromptTokenIDs(
+            numAudioTokens: numAudioTokens,
+            language: language,
+            systemContent: systemContent
+        )
+
+        // Build the inputs_embeds tensor by looking up the prompt
         // and splicing the audio_tower hidden states into the
         // `<|audio_pad|>` slots.
         let promptArray = MLXArray(
@@ -300,7 +415,7 @@ public final class Qwen3ASRPipeline {
             audioFeatures: audioFeatures
         )
 
-        // 4) Greedy decode loop. `newCache` comes from the
+        // Greedy decode loop. `newCache` comes from the
         // `KVCacheDimensionProvider` extension and lives in MLXLMCommon.
         let cache: [MLXLMCommon.KVCache] = decoder.newCache(parameters: nil)
         var logits = decoder.callAsEmbeddings(inputEmbeds, cache: cache)
@@ -326,8 +441,8 @@ public final class Qwen3ASRPipeline {
             nextToken = greedyArgmax(lastTokenLogits: logits)
         }
 
-        // 5) Strip the language preamble: the model emits
-        //    `language <Lang>` <|asr_text|> <real text...>`.
+        // Strip the language preamble: the model emits
+        // `language <Lang>` <|asr_text|> <real text...>`.
         let (resolvedLanguage, contentTokens) = extractLanguageAndContent(
             tokens: generated,
             providedLanguage: language
@@ -338,35 +453,70 @@ public final class Qwen3ASRPipeline {
         )
         .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let elapsed = Date().timeIntervalSince(start)
-        let summary =
-            "Qwen3ASRPipeline: \(pcm.count) samples, "
-            + "\(String(format: "%.3f", elapsed))s, "
-            + "\(generated.count) gen tokens, lang=\(resolvedLanguage)"
-        logger.debug("\(summary, privacy: .public)")
-
-        return Qwen3ASRTranscription(
+        return DecodedOutput(
             text: text,
             language: resolvedLanguage,
-            generatedTokens: contentTokens,
-            numAudioTokens: numAudioTokens,
-            totalSeconds: elapsed
+            contentTokens: contentTokens,
+            generatedCount: generated.count
         )
     }
 
     // MARK: - Internals (visible to tests)
 
+    /// Build the guarded `systemContent` payload for `context` using this
+    /// pipeline's tokenizer and model config.
+    public func buildContextPrompt(
+        context: STTContext?,
+        pcm: [Float]? = nil,
+        config overrideConfig: Qwen3ASRContextPromptConfig? = nil
+    ) -> Qwen3ASRContextPromptResult {
+        Qwen3ASRContextPromptBuilder.build(
+            context: context,
+            pcm: pcm,
+            tokenizer: tokenizer,
+            modelConfig: config,
+            promptConfig: overrideConfig ?? contextPromptConfig
+        )
+    }
+
     /// Build the prompt token sequence the decoder expects:
     ///
-    ///   `<|im_start|>system\n<|im_end|>\n`
+    ///   `<|im_start|>system\n` [optional guarded `systemContent`] `<|im_end|>\n`
     ///   `<|im_start|>user\n<|audio_start|>` [audio_pad × N] `<|audio_end|><|im_end|>\n`
     ///   `<|im_start|>assistant\n` [optional `language X<asr_text>` prefix]
+    ///
+    /// When `systemContent` is empty (`""`, e.g. `K=0` or prompting disabled),
+    /// the emitted prompt string and token sequence are byte-identical to the
+    /// unconditioned Python reference.
     ///
     /// Returns the flat token ID list.
     func buildPromptTokenIDs(
         numAudioTokens: Int,
-        language: String?
+        language: String?,
+        systemContent: String = ""
     ) throws -> [Int] {
+        // Defense-in-depth: reject any raw reserved/special tokens in
+        // `systemContent` even if a caller bypassed `Qwen3ASRContextPromptBuilder`.
+        if !systemContent.isEmpty {
+            if Qwen3ASRContextPromptBuilder.containsReservedTokenString(systemContent) {
+                throw Qwen3ASRError.invalidInput(
+                    "Qwen3ASRPipeline: systemContent contains a reserved token"
+                )
+            }
+            let reservedIDs = Qwen3ASRContextPromptBuilder.reservedTokenIDs(
+                tokenizer: tokenizer,
+                modelConfig: config
+            )
+            let systemTokens = tokenizer.encode(
+                text: systemContent, addSpecialTokens: false
+            )
+            if systemTokens.contains(where: { reservedIDs.contains($0) }) {
+                throw Qwen3ASRError.invalidInput(
+                    "Qwen3ASRPipeline: systemContent encoded to a reserved token ID"
+                )
+            }
+        }
+
         let assistantPrefix: String
         if let language {
             let canonical = canonicalLanguageName(language)
@@ -378,14 +528,14 @@ public final class Qwen3ASRPipeline {
         let audioPadRun = String(
             repeating: "<|audio_pad|>", count: numAudioTokens
         )
-        // Match the Python reference byte-for-byte. The exact form is
-        //   "<|im_start|>system\n<|im_end|>\n"
+        // Match the Python reference byte-for-byte when `systemContent` is "".
+        // The exact form is:
+        //   "<|im_start|>system\n{systemContent}<|im_end|>\n"
         //   "<|im_start|>user\n<|audio_start|>{pads}<|audio_end|><|im_end|>\n"
         //   "<|im_start|>assistant\n{prefix}"
         // with NO trailing newline after the prefix. Building it with
         // explicit `\n` interpolation avoids the trailing-newline trap
         // of multi-line Swift literals.
-        let systemContent = ""  // matches reference: empty system
         let prompt =
             "<|im_start|>system\n\(systemContent)<|im_end|>\n"
             + "<|im_start|>user\n<|audio_start|>\(audioPadRun)"
@@ -402,6 +552,29 @@ public final class Qwen3ASRPipeline {
                     + "config (special tokens must be registered)."
             )
         }
+
+        // Verify chat/audio framing invariants were not altered by systemContent.
+        let framingChecks: [(token: String, expected: Int)] = [
+            ("<|im_start|>", 3),
+            ("<|im_end|>", 2),
+            ("<|audio_start|>", 1),
+            ("<|audio_end|>", 1),
+        ]
+        for (token, expected) in framingChecks {
+            guard let tokenID = tokenizer.convertTokenToId(token) else {
+                throw Qwen3ASRError.invalidInput(
+                    "Tokenizer is missing required special token \(token). "
+                        + "Check the tokenizer config (special tokens must be registered)."
+                )
+            }
+            let count = tokens.filter { $0 == tokenID }.count
+            guard count == expected else {
+                throw Qwen3ASRError.invalidInput(
+                    "Prompt structure invariant violated: expected \(expected) \(token) tokens, got \(count)"
+                )
+            }
+        }
+
         return tokens
     }
 
@@ -442,8 +615,7 @@ public final class Qwen3ASRPipeline {
         var audioCursor = 0
         for i in 0..<seqLen {
             if audioCursor < padIndices.count, padIndices[audioCursor] == i,
-                audioCursor < audioCast.dim(0)
-            {
+                audioCursor < audioCast.dim(0) {
                 rows.append(audioCast[audioCursor])
                 audioCursor += 1
             } else {
@@ -493,8 +665,7 @@ public final class Qwen3ASRPipeline {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .components(separatedBy: "language ")
                 .last,
-                !trimmed.isEmpty
-            {
+                !trimmed.isEmpty {
                 language = canonicalLanguageName(trimmed)
             } else if let providedLanguage {
                 language = canonicalLanguageName(providedLanguage)
@@ -513,8 +684,7 @@ public final class Qwen3ASRPipeline {
 
     private func canonicalLanguageName(_ raw: String) -> String {
         let lowercased = raw.lowercased()
-        for lang in config.supportLanguages where lang.lowercased() == lowercased
-        {
+        for lang in config.supportLanguages where lang.lowercased() == lowercased {
             return lang
         }
         return raw
