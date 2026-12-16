@@ -19,6 +19,7 @@
 //! ## Implemented Rules
 //!
 //! - `WordRepeatRule`: Detects repeated consecutive words ("to to" → "to")
+//! - `DashNormalizationRule`: Distinguishes compound hyphens, ranges, and clause dashes
 //! - `SpokenNumberConversionRule`: Converts spoken numbers to digits ("twenty five" → "25")
 //!
 //! ## Adding New Rules
@@ -29,7 +30,8 @@
 
 use crate::pos::{tokenize_with_pos_heuristic, POSTag, POSToken};
 use crate::Category;
-use std::{borrow::Cow, cmp::Reverse, collections::HashSet};
+use regex::{Match, Regex};
+use std::{borrow::Cow, cmp::Reverse, collections::HashSet, sync::OnceLock};
 
 // ============================================================================
 // Match Types (mirrors LanguageTool's RuleMatch.Type)
@@ -178,9 +180,6 @@ pub struct AnalyzedSentence<'a> {
     /// Original text
     pub text: &'a str,
 
-    /// All tokens including sentence markers
-    tokens: &'a [POSToken],
-
     /// Cached matching tokens (excludes whitespace, ASCII punctuation, markers)
     word_tokens: Vec<&'a POSToken>,
 
@@ -210,15 +209,9 @@ impl<'a> AnalyzedSentence<'a> {
 
         Self {
             text,
-            tokens,
             word_tokens,
             token_set,
         }
-    }
-
-    /// Get all tokens including markers
-    pub fn get_tokens(&self) -> &[POSToken] {
-        self.tokens
     }
 
     /// Get matching tokens, including Unicode punctuation boundaries
@@ -446,6 +439,19 @@ impl ProgrammaticRule for WordRepeatRule {
             let current = word_tokens[i];
             let previous = word_tokens[i - 1];
 
+            // ASCII punctuation can be absent from word_tokens. Identical
+            // operands on either side of a dash are not a repeated word.
+            if current.tag == POSTag::Punctuation
+                || previous.tag == POSTag::Punctuation
+                || current.text.contains(is_dash)
+                || sentence
+                    .text
+                    .get(previous.end as usize..current.start as usize)
+                    .is_some_and(|gap| gap.contains(is_dash))
+            {
+                i += 1;
+                continue;
+            }
             // Check if same word (case-insensitive)
             if current.text.to_lowercase() == previous.text.to_lowercase() {
                 // Skip if it's an allowed repetition
@@ -456,7 +462,7 @@ impl ProgrammaticRule for WordRepeatRule {
 
                 // Skip single-character words except "I" (which commonly repeats in speech errors: "I I think")
                 // Single letters like "A" or "B" are likely initials or abbreviations, not repetition errors
-                if current.text.len() == 1 && current.text.to_lowercase() != "i" {
+                if current.text.chars().count() == 1 && current.text.to_lowercase() != "i" {
                     i += 1;
                     continue;
                 }
@@ -1393,48 +1399,209 @@ impl ProgrammaticRule for SpokenNumberConversionRule {
 }
 
 // ============================================================================
-// Compound Hyphen Rule
+// Dash Normalization Rule (including compound hyphen spacing)
 // ============================================================================
 
-/// Removes erroneous spaces around hyphens in compound words
-///
-/// STT engines often produce "self - driving" instead of "self-driving".
-/// This rule detects spaced hyphens where one side is a known compound prefix
-/// and removes the spaces.
-///
-/// Handles: self-, co-, well-, non-, pre-, post-, re-, anti-, multi-, semi-,
-///          over-, under-, ex-, cross-, counter-, inter-, intra-, mid-, out-,
-///          sub-, super-, trans-, ultra-, up-
-pub struct CompoundHyphenRule {
-    prefixes: HashSet<&'static str>,
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '–' | '—')
 }
 
-impl Default for CompoundHyphenRule {
-    fn default() -> Self {
-        Self::new()
+fn is_single_dash(piece: Match<'_>) -> bool {
+    let mut chars = piece.as_str().chars();
+    chars.next().is_some_and(is_dash) && chars.next().is_none()
+}
+
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+fn dash_operand(piece: Match<'_>) -> &str {
+    piece
+        .as_str()
+        .trim_start_matches(['(', '[', '"', '“', '‘'])
+        .trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '"', '”', '’'])
+}
+
+fn is_prose_word(word: &str) -> bool {
+    !word.is_empty()
+        && word.chars().next().is_some_and(char::is_alphabetic)
+        && word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
+}
+
+fn is_clock(word: &str) -> bool {
+    let Some((hours, minutes)) = word.split_once(':') else {
+        return false;
+    };
+    (1..=2).contains(&hours.len())
+        && minutes.len() == 2
+        && hours.bytes().chain(minutes.bytes()).all(|c| c.is_ascii_digit())
+        && hours.parse::<u8>().is_ok_and(|hour| hour < 24)
+        && minutes.parse::<u8>().is_ok_and(|minute| minute < 60)
+}
+
+/// Pass 2 owns both compound hyphenation and dash typography. It inspects the
+/// source rather than POS tokens, since different tokenizers split dashes
+/// differently. Matches cover only the dash and its surrounding whitespace.
+#[derive(Default)]
+pub struct DashNormalizationRule;
+
+impl DashNormalizationRule {
+    fn is_compound(left: &str, right: &str) -> bool {
+        if !is_prose_word(left) || !is_prose_word(right) {
+            return false;
+        }
+        let left = left.to_ascii_lowercase();
+        let right = right.to_ascii_lowercase();
+        let right = right.as_str();
+
+        let left = left.as_str();
+        let unit = matches!(right, "second" | "minute" | "hour" | "day" | "week" | "month" | "year");
+        match left {
+            "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" => {
+                unit || matches!(right, "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine")
+            }
+            "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine"
+            | "ten" | "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" | "sixteen"
+            | "seventeen" | "eighteen" | "nineteen" => unit,
+            // These prefixes can also stand on their own in a clause.
+            "well" => right.ends_with("ed") || matches!(right,
+                "being" | "known" | "made" | "meaning" | "read" | "written"),
+            "over" => matches!(right, "engineered" | "priced" | "simplified" | "sized"),
+            "under" => matches!(right, "appreciated" | "funded" | "paid" | "represented"),
+            "out" => matches!(right, "patient"),
+            "up" => matches!(right, "front" | "market" | "scale"),
+            "full" | "part" => right == "time",
+            "long" | "short" => right == "term",
+            "self" | "co" | "non" | "pre" | "post" | "re" | "anti" | "multi" | "semi"
+            | "ex" | "cross" | "counter" | "inter" | "intra" | "mid" | "sub" | "super"
+            | "trans" | "ultra" => {
+                right.chars().count() > 1 && !matches!(right, "an" | "the" | "of" | "to")
+                    && !Self::is_clause_starter(right)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_clause_starter(word: &str) -> bool {
+        matches!(
+            word,
+            "and" | "but" | "because" | "yet" | "although" | "however" | "instead" | "then"
+                | "i" | "we" | "you" | "he" | "she" | "they" | "it"
+                | "is" | "are" | "was" | "were"
+        )
+    }
+
+    fn is_chain(pieces: &[Match<'_>], index: usize) -> bool {
+        const CHAINS: &[&[&str]] = &[
+            &["end", "to", "end"],
+            &["day", "to", "day"],
+            &["one", "on", "one"],
+            &["up", "to", "date"],
+            &["out", "of", "date"],
+            &["state", "of", "the", "art"],
+        ];
+
+        CHAINS.iter().any(|words| {
+            let len = words.len() * 2 - 1;
+            (1..len).step_by(2).any(|dash_offset| {
+                index
+                    .checked_sub(dash_offset)
+                    .and_then(|start| pieces.get(start..start + len))
+                    .is_some_and(|chain| {
+                        chain.chunks(2).zip(*words).enumerate().all(|(i, (part, word))| {
+                            let operand = dash_operand(part[0]);
+                            let raw = part[0].as_str();
+                            operand.eq_ignore_ascii_case(word)
+                                && (i == 0 || raw.starts_with(operand))
+                                && (i + 1 == words.len() || raw.ends_with(operand))
+                                && part.get(1).is_none_or(|dash| is_single_dash(*dash))
+                        })
+                    })
+            })
+        })
+    }
+
+    fn replacement(pieces: &[Match<'_>], index: usize) -> Option<&'static str> {
+        let dash = pieces[index];
+        let left = *pieces.get(index.checked_sub(1)?)?;
+        let right = *pieces.get(index + 1)?;
+        let before = index.checked_sub(2).and_then(|i| pieces.get(i)).copied();
+        let after = pieces.get(index + 2).copied();
+        let left_word = dash_operand(left);
+        let right_word = dash_operand(right);
+        let left_gap = left.end() < dash.start();
+        let right_gap = dash.end() < right.start();
+
+        // Protection takes precedence over every edit. Preserve runs, flags
+        // (including an option immediately before this pair), signs, and math.
+        let follows_flag = before.is_some_and(|prefix| {
+            prefix.end() == left.start()
+                && prefix.as_str().starts_with('-')
+                && index.checked_sub(3).and_then(|i| pieces.get(i))
+                    .is_none_or(|arg| arg.end() < prefix.start())
+        });
+        if !is_single_dash(dash)
+            || (left_gap && !right_gap
+                && (dash.as_str() == "-" || right_word.starts_with(char::is_numeric)))
+            || follows_flag
+            || left_word.is_empty()
+            || right_word.is_empty()
+            || left_word.ends_with(':')
+            || !right.as_str().starts_with(right_word)
+            || [before, after].into_iter().flatten().any(|piece| {
+                piece.as_str().contains(['=', '+', '*', '/', '^', '×', '÷', '−'])
+            })
+        {
+            return None;
+        }
+
+        let integer = |word: &str| word.bytes().all(|c| c.is_ascii_digit());
+        let range_label = before.is_some_and(|piece| {
+            matches!(dash_operand(piece).to_ascii_lowercase().as_str(),
+                "page" | "pages" | "p" | "pp" | "line" | "lines" | "chapter" | "chapters")
+        });
+        let touches_other_dash = before.is_some_and(|piece| {
+            piece.end() == left.start() && piece.as_str().contains(is_dash)
+        }) || after.is_some_and(|piece| {
+            right.end() == piece.start() && piece.as_str().contains(is_dash)
+        });
+        if !touches_other_dash && left.as_str().ends_with(left_word)
+            && ((is_clock(left_word) && is_clock(right_word))
+                || (range_label && integer(left_word) && integer(right_word)))
+        {
+            return Some("–");
+        }
+
+        if left.as_str().ends_with(left_word)
+            && (Self::is_compound(left_word, right_word) || Self::is_chain(pieces, index))
+        {
+            return Some("-");
+        }
+
+        // Require evidence of a following clause. Bare pairs such as
+        // "Monday - Friday" and "red - blue" stay as written.
+        let right_lower = right_word.to_ascii_lowercase();
+        let has_clause = after.is_some_and(|piece| is_prose_word(dash_operand(piece)))
+            && (Self::is_clause_starter(&right_lower)
+                || (matches!(right_lower.as_str(), "a" | "an" | "the" | "this" | "that")
+                    && pieces.get(index + 3).is_some_and(|verb| matches!(
+                        dash_operand(*verb).to_ascii_lowercase().as_str(),
+                        "is" | "are" | "was" | "were" | "has" | "had" | "will" | "would" | "can" | "could"
+                    ))));
+        if is_prose_word(left_word)
+            && left_word.chars().count() > 1
+            && has_clause
+            && (dash.as_str() != "-" || left_gap || right_gap)
+        {
+            return Some(" — ");
+        }
+        None
     }
 }
 
-impl CompoundHyphenRule {
-    pub fn new() -> Self {
-        let prefixes = [
-            "self", "co", "well", "non", "pre", "post", "re", "anti",
-            "multi", "semi", "over", "under", "ex", "cross", "counter",
-            "inter", "intra", "mid", "out", "sub", "super", "trans",
-            "ultra", "up",
-        ].into_iter().collect();
-
-        Self { prefixes }
-    }
-
-    fn is_compound_prefix(&self, word: &str) -> bool {
-        self.prefixes.contains(word.to_lowercase().as_str())
-    }
-}
-
-impl ProgrammaticRule for CompoundHyphenRule {
+impl ProgrammaticRule for DashNormalizationRule {
     fn id(&self) -> &str {
-        "COMPOUND_HYPHEN_SPACING"
+        "DASH_NORMALIZATION"
     }
 
     fn category(&self) -> Category {
@@ -1442,76 +1609,46 @@ impl ProgrammaticRule for CompoundHyphenRule {
     }
 
     fn description(&self) -> &str {
-        "Removes spaces around hyphens in compound words"
-    }
-
-    fn name(&self) -> &str {
-        "Compound Hyphen Spacing Rule"
-    }
-
-    fn examples(&self) -> Vec<RuleExample> {
-        vec![
-            RuleExample::incorrect("self - driving car", "self-driving car"),
-            RuleExample::incorrect("co - worker", "co-worker"),
-            RuleExample::incorrect("well - known fact", "well-known fact"),
-            RuleExample::incorrect("non - profit", "non-profit"),
-            RuleExample::correct("He went home - and never came back"),
-            RuleExample::correct("Monday - Friday schedule"),
-        ]
+        "Normalizes compound hyphens, explicit ranges, and prose clause dashes"
     }
 
     fn check(&self, sentence: &AnalyzedSentence) -> Vec<RuleMatch> {
+        static PIECES: OnceLock<Regex> = OnceLock::new();
+        let text = sentence.get_text();
         let mut matches = Vec::new();
-        // Use full token list (including punctuation) since we need to see dashes
-        let tokens = sentence.get_tokens();
-
-        if tokens.len() < 3 {
+        if !text.contains(is_dash) {
             return matches;
         }
 
-        // Collect non-empty, non-marker tokens with their indices
-        let real_tokens: Vec<&POSToken> = tokens.iter()
-            .filter(|t| !t.text.is_empty()
-                && t.tag != POSTag::SentenceStart
-                && t.tag != POSTag::SentenceEnd)
-            .collect();
-
-        let mut i = 0;
-        while i + 2 < real_tokens.len() {
-            let left = real_tokens[i];
-            let middle = real_tokens[i + 1];
-            let right = real_tokens[i + 2];
-
-            // Pattern: word - word where middle is a hyphen/dash
-            let is_dash = middle.text == "-"
-                || middle.text == "\u{2013}"
-                || middle.text == "\u{2014}";
-
-            if is_dash
-                && left.text.chars().all(|c| c.is_alphabetic())
-                && right.text.chars().all(|c| c.is_alphabetic())
-                && self.is_compound_prefix(&left.text)
-            {
-                // Replace "prefix - word" with "prefix-word"
-                let replacement = format!("{}-{}", left.text, right.text);
-                matches.push(
-                    RuleMatch::new(
-                        self.id(),
-                        left.start as usize,
-                        right.end as usize,
-                        format!("Compound word should be hyphenated: '{}'", replacement),
-                    )
-                    .with_suggestions(vec![replacement])
-                    .with_short_message("Remove spaces around hyphen")
-                    .with_auto_correct()
-                );
-                i += 3;
-                continue;
+        let pieces = PIECES.get_or_init(|| Regex::new(r"[^\s–—-]+|[-–—]+").unwrap());
+        let mut line_start = 0;
+        for line in text.split_inclusive(is_line_break) {
+            if line.contains(is_dash) {
+                let pieces: Vec<_> = pieces.find_iter(line).collect();
+                for (index, piece) in pieces.iter().enumerate() {
+                    if !piece.as_str().contains(is_dash) {
+                        continue;
+                    }
+                    if let Some(replacement) = Self::replacement(&pieces, index) {
+                        let start = pieces[index - 1].end();
+                        let end = pieces[index + 1].start();
+                        if &line[start..end] != replacement {
+                            matches.push(
+                                RuleMatch::new(
+                                    self.id(),
+                                    line_start + start,
+                                    line_start + end,
+                                    self.description(),
+                                )
+                                .with_suggestions(vec![replacement.to_owned()])
+                                .with_auto_correct(),
+                            );
+                        }
+                    }
+                }
             }
-
-            i += 1;
+            line_start += line.len();
         }
-
         matches
     }
 }
@@ -1541,7 +1678,7 @@ impl ProgrammaticRuleEngine {
         // Registration order is correction pass order.
         let rules: Vec<Box<dyn ProgrammaticRule>> = vec![
             Box::new(WordRepeatRule::new()),
-            Box::new(CompoundHyphenRule::new()),
+            Box::new(DashNormalizationRule),
             Box::new(SpokenNumberConversionRule::new()),
             // Add more rules here as we implement them:
             // Box::new(AvsAnRule::new()),
@@ -1791,7 +1928,7 @@ mod tests {
         let engine = ProgrammaticRuleEngine::new();
 
         // Verify the rule is registered
-        assert_eq!(engine.rule_count(), 3); // WordRepeatRule + SpokenNumberConversionRule + CompoundHyphenRule
+        assert_eq!(engine.rule_count(), 3); // WordRepeatRule + DashNormalizationRule + SpokenNumberConversionRule
 
         let ids = engine.rule_ids();
         assert!(ids.contains(&"SPOKEN_NUMBER_CONVERSION".to_string()));
@@ -2422,7 +2559,7 @@ mod tests {
         // Verify the rule is properly integrated in the engine
         let engine = ProgrammaticRuleEngine::new();
 
-        assert_eq!(engine.rule_count(), 3); // WordRepeatRule + SpokenNumberConversionRule + CompoundHyphenRule
+        assert_eq!(engine.rule_count(), 3); // WordRepeatRule + DashNormalizationRule + SpokenNumberConversionRule
 
         let ids = engine.rule_ids();
         assert!(ids.contains(&"SPOKEN_NUMBER_CONVERSION".to_string()));
