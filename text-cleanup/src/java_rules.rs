@@ -393,6 +393,23 @@ impl WordRepeatRule {
     fn is_allowed_repetition(&self, word: &str) -> bool {
         self.allowed_repetitions.contains(word.to_lowercase().as_str())
     }
+
+    fn repeats_positional_digit(tokens: &[&POSToken], index: usize) -> bool {
+        let is_digit = |word: &str| {
+            digit(&word.to_ascii_lowercase()).is_some() || word.len() == 1 && is_ascii_integer(word)
+        };
+        is_digit(&tokens[index].text)
+            && tokens[..index]
+                .iter()
+                .rev()
+                .find(|token| !is_digit(&token.text) && !token.text.eq_ignore_ascii_case("oh"))
+                .is_some_and(|token| {
+                    matches!(
+                        token.text.to_ascii_lowercase().as_str(),
+                        "point" | "dot" | "port" | "build" | "issue" | "ticket"
+                    )
+                })
+    }
 }
 
 impl ProgrammaticRule for WordRepeatRule {
@@ -455,7 +472,7 @@ impl ProgrammaticRule for WordRepeatRule {
             // Check if same word (case-insensitive)
             if current.text.to_lowercase() == previous.text.to_lowercase() {
                 // Skip if it's an allowed repetition
-                if self.is_allowed_repetition(&current.text) {
+                if self.is_allowed_repetition(&current.text) || Self::repeats_positional_digit(word_tokens, i) {
                     i += 1;
                     continue;
                 }
@@ -506,71 +523,11 @@ impl ProgrammaticRule for WordRepeatRule {
 // Spoken Number Conversion Rule
 // ============================================================================
 
-/// Helper struct for number word patterns
-///
-/// Represents a mapping from spoken number words to digits.
-/// Supports both single-token (e.g., "seventy-six") and multi-token
-/// (e.g., ["seventy", "six"]) patterns.
-#[derive(Debug, Clone)]
-struct NumberPattern {
-    /// Word sequence (e.g., ["twenty", "five"] or ["seventy-six"])
-    words: Vec<String>,
-    /// Digit result (e.g., "25" or "76")
-    digit: String,
-}
-
-impl NumberPattern {
-    /// Create a new number pattern from static string references
-    fn new(words: &[&str], digit: &str) -> Self {
-        Self {
-            words: words.iter().map(|s| s.to_string()).collect(),
-            digit: digit.to_string(),
-        }
-    }
-
-    /// Create a new number pattern from owned strings
-    fn from_owned(words: Vec<String>, digit: String) -> Self {
-        Self { words, digit }
-    }
-
-    /// Number of tokens this pattern expects
-    fn token_count(&self) -> usize {
-        self.words.len()
-    }
-}
-
-/// Converts spoken number words to digits (e.g., "twenty five" → "25")
-///
-/// Implements the .numbers category functionality by converting spoken number
-/// words to their digit equivalents. Handles:
-/// - Single digits (one → 1, two → 2, etc.)
-/// - Tens (twenty → 20, thirty → 30, etc.)
-/// - Compounds (twenty five → 25)
-/// - Hundreds (one hundred → 100, one hundred twenty three → 123)
-/// - Thousands (twelve hundred → 1200)
-/// - Hyphen normalization (seventy - six → 76)
-///
-/// Context-aware exclusions:
-/// - Determiners: "this one", "that one" (stays unchanged)
-/// - Compound words: "everyone", "someone" (stays unchanged)
+/// Formats spoken numbers after dash normalization. The parser only advances
+/// through recognized number states. Context determines whether the resulting
+/// span is licensed and how its unit, if any, is displayed.
 pub struct SpokenNumberConversionRule {
-    // Pattern groups (ordered by priority: most specific → least specific)
-    years: Vec<NumberPattern>,
-    compound_hundreds: Vec<NumberPattern>,
-    simple_hundreds: Vec<NumberPattern>,
-    ordinals: Vec<NumberPattern>,
-    compound_tens: Vec<NumberPattern>,
-    teens: Vec<NumberPattern>,
-    tens: Vec<NumberPattern>,
-    single_digits: Vec<NumberPattern>,
-
-    // Context exclusions
-    exclusion_determiners: HashSet<&'static str>,
-    compound_exceptions: HashSet<&'static str>,
-    /// Prepositions that signal a number word is used as a pronoun/reference, not a quantity.
-    /// Only applied to single-token matches; compound numbers like "twenty one of" are
-    /// quantities and correctly convert (the greedy matcher consumes both tokens first).
-    exclusion_prepositions: HashSet<&'static str>,
+    symbol_formatting: bool,
 }
 
 impl Default for SpokenNumberConversionRule {
@@ -579,631 +536,647 @@ impl Default for SpokenNumberConversionRule {
     }
 }
 
-impl SpokenNumberConversionRule {
-    /// Create a new SpokenNumberConversionRule with all patterns
-    pub fn new() -> Self {
-        // Phase 1B: Single digits and tens
-        let single_digits = vec![
-            NumberPattern::new(&["zero"], "0"),
-            NumberPattern::new(&["one"], "1"),
-            NumberPattern::new(&["two"], "2"),
-            NumberPattern::new(&["three"], "3"),
-            NumberPattern::new(&["four"], "4"),
-            NumberPattern::new(&["five"], "5"),
-            NumberPattern::new(&["six"], "6"),
-            NumberPattern::new(&["seven"], "7"),
-            NumberPattern::new(&["eight"], "8"),
-            NumberPattern::new(&["nine"], "9"),
-        ];
+fn digit(word: &str) -> Option<u32> {
+    const WORDS: [&str; 10] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ];
+    WORDS
+        .iter()
+        .position(|&name| name == word)
+        .map(|value| value as u32)
+}
 
-        let tens = vec![
-            NumberPattern::new(&["ten"], "10"),
-            NumberPattern::new(&["twenty"], "20"),
-            NumberPattern::new(&["thirty"], "30"),
-            NumberPattern::new(&["forty"], "40"),
-            NumberPattern::new(&["fifty"], "50"),
-            NumberPattern::new(&["sixty"], "60"),
-            NumberPattern::new(&["seventy"], "70"),
-            NumberPattern::new(&["eighty"], "80"),
-            NumberPattern::new(&["ninety"], "90"),
-        ];
+fn small_number(word: &str) -> Option<u32> {
+    const TEENS: [&str; 10] = [
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    digit(word)
+        .or_else(|| {
+            TEENS
+                .iter()
+                .position(|&name| name == word)
+                .map(|i| 10 + i as u32)
+        })
+        .or_else(|| {
+            TENS.iter()
+                .position(|&name| name == word)
+                .map(|i| 20 + 10 * i as u32)
+        })
+}
 
-        // Phase 1C: Teens (11-19)
-        let teens = vec![
-            NumberPattern::new(&["eleven"], "11"),
-            NumberPattern::new(&["twelve"], "12"),
-            NumberPattern::new(&["thirteen"], "13"),
-            NumberPattern::new(&["fourteen"], "14"),
-            NumberPattern::new(&["fifteen"], "15"),
-            NumberPattern::new(&["sixteen"], "16"),
-            NumberPattern::new(&["seventeen"], "17"),
-            NumberPattern::new(&["eighteen"], "18"),
-            NumberPattern::new(&["nineteen"], "19"),
-        ];
+fn is_tens(value: u32) -> bool {
+    (20..100).contains(&value) && value.is_multiple_of(10)
+}
 
-        // Phase 1C: Compound tens (21-99)
-        // Both hyphenated form ("twenty-one") and space-separated (["twenty", "one"])
-        // CRITICAL: Generate ALL 2-token patterns first, then ALL 1-token patterns (longest first)
-        let mut compound_tens = vec![];
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NumberEvidence {
+    Incomplete,
+    Single,
+    Cardinal,
+    Explicit,
+}
 
-        // Helper to add both forms for each compound
-        let digit_words = [
-            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-        ];
-        let tens_words = [
-            ("twenty", "2"),
-            ("thirty", "3"),
-            ("forty", "4"),
-            ("fifty", "5"),
-            ("sixty", "6"),
-            ("seventy", "7"),
-            ("eighty", "8"),
-            ("ninety", "9"),
-        ];
+struct ParsedNumber {
+    digits: String,
+    end: usize,
+    evidence: NumberEvidence,
+}
 
-        // First pass: Add ALL space-separated forms (2 tokens each)
-        for (tens_word, tens_digit) in tens_words {
-            for (i, digit_word) in digit_words.iter().enumerate() {
-                let digit = (i + 1).to_string();
-                let compound_value = format!("{}{}", tens_digit, digit);
+struct NumberWord<'a> {
+    raw: Match<'a>,
+    word: String,
+    start: usize,
+    end: usize,
+    in_code: bool,
+    in_math: bool,
+}
 
-                // Space-separated form: ["twenty", "one"] (2 tokens)
-                compound_tens.push(NumberPattern::new(
-                    &[tens_word, digit_word],
-                    &compound_value,
-                ));
-            }
-        }
+struct NumberLine<'a> {
+    source: &'a str,
+    words: Vec<NumberWord<'a>>,
+}
 
-        // Second pass: Add ALL hyphenated forms (1 token each)
-        for (tens_word, tens_digit) in tens_words {
-            for (i, digit_word) in digit_words.iter().enumerate() {
-                let digit = (i + 1).to_string();
-                let compound_value = format!("{}{}", tens_digit, digit);
-
-                // Hyphenated form: "twenty-one" (1 token)
-                let hyphenated = format!("{}-{}", tens_word, digit_word);
-                compound_tens.push(NumberPattern::from_owned(
-                    vec![hyphenated],
-                    compound_value,
-                ));
-            }
-        }
-
-        // Phase 1D: Hundreds
-        // Simple hundreds (100-900)
-        let mut simple_hundreds = vec![
-            NumberPattern::new(&["one", "hundred"], "100"),
-            NumberPattern::new(&["two", "hundred"], "200"),
-            NumberPattern::new(&["three", "hundred"], "300"),
-            NumberPattern::new(&["four", "hundred"], "400"),
-            NumberPattern::new(&["five", "hundred"], "500"),
-            NumberPattern::new(&["six", "hundred"], "600"),
-            NumberPattern::new(&["seven", "hundred"], "700"),
-            NumberPattern::new(&["eight", "hundred"], "800"),
-            NumberPattern::new(&["nine", "hundred"], "900"),
-            // Thousands/"X hundred" style (1100-2000)
-            NumberPattern::new(&["eleven", "hundred"], "1100"),
-            NumberPattern::new(&["twelve", "hundred"], "1200"),
-            NumberPattern::new(&["thirteen", "hundred"], "1300"),
-            NumberPattern::new(&["fourteen", "hundred"], "1400"),
-            NumberPattern::new(&["fifteen", "hundred"], "1500"),
-            NumberPattern::new(&["sixteen", "hundred"], "1600"),
-            NumberPattern::new(&["seventeen", "hundred"], "1700"),
-            NumberPattern::new(&["eighteen", "hundred"], "1800"),
-            NumberPattern::new(&["nineteen", "hundred"], "1900"),
-            NumberPattern::new(&["twenty", "hundred"], "2000"),
-        ];
-
-        // Compound hundreds (limited coverage, following Swift reference)
-        // CRITICAL: Patterns MUST be ordered by token count (longest first)
-        // The greedy matching algorithm depends on this manual ordering
-        // If you add new patterns, insert them in the correct position by length
-        let mut compound_hundreds = vec![];
-
-        // 5-word "and" connector patterns first (most specific)
-        compound_hundreds.push(NumberPattern::new(&["three", "hundred", "and", "sixty", "five"], "365"));
-        compound_hundreds.push(NumberPattern::new(&["one", "hundred", "and", "twenty", "three"], "123"));
-
-        // 4-word patterns
-        compound_hundreds.push(NumberPattern::new(&["three", "hundred", "sixty", "five"], "365")); // Days in year
-        compound_hundreds.push(NumberPattern::new(&["one", "hundred", "twenty", "three"], "123")); // Common
-
-        // 4-word "and" connector patterns: "X hundred and Y" (digit/teen/ten)
-        // one hundred and 1-9
-        for (i, digit_word) in digit_words.iter().enumerate() {
-            let value = format!("10{}", i + 1);
-            compound_hundreds.push(NumberPattern::new(
-                &["one", "hundred", "and", digit_word],
-                &value,
-            ));
-        }
-        // one hundred and teens
-        let and_teen_values = [
-            ("eleven", "111"), ("twelve", "112"), ("thirteen", "113"),
-            ("fourteen", "114"), ("fifteen", "115"), ("sixteen", "116"),
-            ("seventeen", "117"), ("eighteen", "118"), ("nineteen", "119"),
-        ];
-        for (teen_word, value) in and_teen_values {
-            compound_hundreds.push(NumberPattern::new(&["one", "hundred", "and", teen_word], value));
-        }
-        compound_hundreds.push(NumberPattern::new(&["one", "hundred", "and", "ten"], "110"));
-        compound_hundreds.push(NumberPattern::new(&["two", "hundred", "and", "ten"], "210"));
-        // one hundred and X0 (120-190)
-        for (tens_word, tens_digit) in tens_words[..8].iter() {
-            let value = format!("1{}0", tens_digit);
-            compound_hundreds.push(NumberPattern::new(&["one", "hundred", "and", tens_word], &value));
-        }
-        // two hundred and X0 (220-250)
-        for (tens_word, tens_digit) in tens_words[..5].iter() {
-            let value = format!("2{}0", tens_digit);
-            compound_hundreds.push(NumberPattern::new(&["two", "hundred", "and", tens_word], &value));
-        }
-
-        // 3-word patterns (less specific, checked after 4-word)
-        // One hundred X (101-109, 111-119, 120-190)
-        // 101-109
-        for (i, digit_word) in digit_words.iter().enumerate() {
-            let value = format!("10{}", i + 1);
-            compound_hundreds.push(NumberPattern::new(
-                &["one", "hundred", digit_word],
-                &value,
-            ));
-        }
-
-        // 111-119
-        let teen_words = [
-            ("eleven", "111"),
-            ("twelve", "112"),
-            ("thirteen", "113"),
-            ("fourteen", "114"),
-            ("fifteen", "115"),
-            ("sixteen", "116"),
-            ("seventeen", "117"),
-            ("eighteen", "118"),
-            ("nineteen", "119"),
-        ];
-        for (teen_word, value) in teen_words {
-            compound_hundreds.push(NumberPattern::new(&["one", "hundred", teen_word], value));
-        }
-
-        // X hundred ten (110, 210)
-        compound_hundreds.push(NumberPattern::new(&["one", "hundred", "ten"], "110"));
-        compound_hundreds.push(NumberPattern::new(&["two", "hundred", "ten"], "210"));
-
-        // 120, 130, 140, 150, 160, 170, 180, 190
-        for (tens_word, tens_digit) in tens_words[..8].iter() {
-            // Skip ninety (only up to 190)
-            let value = format!("1{}0", tens_digit);
-            compound_hundreds.push(NumberPattern::new(&["one", "hundred", tens_word], &value));
-        }
-
-        // Two hundred X (220, 230, 240, 250)
-        for (tens_word, tens_digit) in tens_words[..5].iter() {
-            let value = format!("2{}0", tens_digit);
-            compound_hundreds.push(NumberPattern::new(&["two", "hundred", tens_word], &value));
-        }
-
-        // Year patterns (e.g., "twenty twenty six" -> 2026, "nineteen eighty four" -> 1984)
-        // CRITICAL: Ordered longest first (3-token before 2-token)
-        let mut years = vec![];
-
-        // 20XX: "twenty twenty one" through "twenty twenty nine" (3 tokens)
-        for (i, digit_word) in digit_words.iter().enumerate() {
-            let value = format!("202{}", i + 1);
-            years.push(NumberPattern::new(&["twenty", "twenty", digit_word], &value));
-        }
-
-        // 19XX: "nineteen [tens] [digit]" (3 tokens) e.g., "nineteen eighty four" -> 1984
-        for (tens_word, tens_digit) in tens_words.iter() {
-            for (i, digit_word) in digit_words.iter().enumerate() {
-                let value = format!("19{}{}", tens_digit, i + 1);
-                years.push(NumberPattern::new(&["nineteen", tens_word, digit_word], &value));
-            }
-        }
-
-        // 19XX teens: "nineteen eleven" -> 1911, "nineteen twelve" -> 1912, etc. (2 tokens)
-        let teen_nums = [
-            ("eleven", "11"), ("twelve", "12"), ("thirteen", "13"),
-            ("fourteen", "14"), ("fifteen", "15"), ("sixteen", "16"),
-            ("seventeen", "17"), ("eighteen", "18"), ("nineteen", "19"),
-        ];
-        for (teen_word, teen_val) in teen_nums {
-            let year = format!("19{}", teen_val);
-            years.push(NumberPattern::new(&["nineteen", teen_word], &year));
-        }
-
-        // 20XX: "twenty twenty" -> 2020 (2 tokens)
-        years.push(NumberPattern::new(&["twenty", "twenty"], "2020"));
-
-        // 19X0: "nineteen eighty" -> 1980, etc. (2 tokens)
-        for (tens_word, tens_digit) in tens_words.iter() {
-            let value = format!("19{}0", tens_digit);
-            years.push(NumberPattern::new(&["nineteen", tens_word], &value));
-        }
-
-        // Add basic thousands to simple_hundreds (2-token patterns)
-        simple_hundreds.push(NumberPattern::new(&["one", "thousand"], "1000"));
-        simple_hundreds.push(NumberPattern::new(&["two", "thousand"], "2000"));
-        simple_hundreds.push(NumberPattern::new(&["three", "thousand"], "3000"));
-        simple_hundreds.push(NumberPattern::new(&["four", "thousand"], "4000"));
-        simple_hundreds.push(NumberPattern::new(&["five", "thousand"], "5000"));
-        simple_hundreds.push(NumberPattern::new(&["six", "thousand"], "6000"));
-        simple_hundreds.push(NumberPattern::new(&["seven", "thousand"], "7000"));
-        simple_hundreds.push(NumberPattern::new(&["eight", "thousand"], "8000"));
-        simple_hundreds.push(NumberPattern::new(&["nine", "thousand"], "9000"));
-        simple_hundreds.push(NumberPattern::new(&["ten", "thousand"], "10000"));
-
-        // Ordinals (Phase 1D - optional, not in scope yet)
-        let ordinals = vec![];
-
-        // Context exclusion words (prevents converting "this one", "that one", "no one", etc.)
-        // Demonstrative/quantifier determiners that signal pronoun usage, not quantities.
-        // "the" intentionally excluded: "the thirty employees" should convert to "the 30 employees".
-        let exclusion_determiners = ["this", "that", "which", "every", "no", "another", "each"]
-            .into_iter()
+impl<'a> NumberLine<'a> {
+    fn new(line: &'a str) -> Self {
+        static CHUNKS: OnceLock<Regex> = OnceLock::new();
+        let chunks = CHUNKS.get_or_init(|| Regex::new(r"\S+").unwrap());
+        let mut in_code = false;
+        let words = chunks
+            .find_iter(line)
+            .map(|raw| {
+                let chunk = raw.as_str();
+                let after_open = chunk.trim_start_matches(['(', '[', '{', '"', '“', '‘', '«']);
+                let word = after_open.trim_end_matches([
+                    '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '”', '’', '»',
+                ]);
+                let start = raw.end() - after_open.len();
+                let token = NumberWord {
+                    raw,
+                    word: word.to_ascii_lowercase(),
+                    start,
+                    end: start + word.len(),
+                    in_code: in_code || chunk.contains('\u{60}'),
+                    in_math: false,
+                };
+                if chunk.bytes().filter(|&byte| byte == b'\x60').count() % 2 == 1 {
+                    in_code = !in_code;
+                }
+                token
+            })
             .collect();
-
-        // Compound word exceptions (prevents converting "everyone" → "every1")
-        // Note: "no one" is two separate tokens and is handled by exclusion_determiners ("no")
-        let compound_exceptions = ["everyone", "someone", "anyone"]
-            .into_iter()
-            .collect();
-
-        // Prepositions after number words that signal pronoun/reference usage
-        // e.g., "one of the reasons" (pronoun), vs "twenty one items" (quantity)
-        // Limited to prepositions that strongly signal pronoun usage.
-        // "for", "to", "with" excluded because "two for you", "three to go" are quantities.
-        let exclusion_prepositions = ["of", "in", "on", "at"]
-            .into_iter()
-            .collect();
-
-        let rule = Self {
-            years,
-            compound_hundreds,
-            simple_hundreds,
-            ordinals,
-            compound_tens,
-            teens,
-            tens,
-            single_digits,
-            exclusion_determiners,
-            compound_exceptions,
-            exclusion_prepositions,
+        let mut line = Self {
+            source: line,
+            words,
         };
-
-        // Validate pattern ordering (longest first within each group)
-        // This catches bugs if a developer adds patterns in the wrong order
-        debug_assert!(
-            rule.validate_pattern_ordering(),
-            "Pattern groups must be ordered by token count (longest first) for greedy matching"
-        );
-
-        rule
+        line.mark_math_operands();
+        line
     }
 
-    /// Validate that patterns within each group are ordered by token count (longest first)
-    ///
-    /// This is critical for greedy matching: if shorter patterns come first, they'll
-    /// match before longer patterns get a chance, breaking compound matching.
-    ///
-    /// Example: If "one" comes before "one hundred", it will match "one" in "one hundred"
-    /// and never try the full compound.
-    fn validate_pattern_ordering(&self) -> bool {
-        let groups = [
-            ("years", &self.years),
-            ("compound_hundreds", &self.compound_hundreds),
-            ("simple_hundreds", &self.simple_hundreds),
-            ("ordinals", &self.ordinals),
-            ("compound_tens", &self.compound_tens),
-            ("teens", &self.teens),
-            ("tens", &self.tens),
-            ("single_digits", &self.single_digits),
-        ];
+    fn at(&self, index: usize) -> &str {
+        self.words
+            .get(index)
+            .map_or("", |token| token.word.as_str())
+    }
 
-        for (group_name, patterns) in groups {
-            // Check each group is ordered by token count (longest first)
-            for i in 0..patterns.len().saturating_sub(1) {
-                let current_len = patterns[i].words.len();
-                let next_len = patterns[i + 1].words.len();
+    /// Only syntactically adjacent words can form a multipart number or supply context.
+    fn after(&self, index: usize) -> &str {
+        let Some(left) = index.checked_sub(1).and_then(|i| self.words.get(i)) else {
+            return "";
+        };
+        let Some(right) = self.words.get(index) else {
+            return "";
+        };
+        if left.end == left.raw.end() && right.start == right.raw.start() && !right.in_code {
+            &right.word
+        } else {
+            ""
+        }
+    }
 
-                if current_len < next_len {
-                    eprintln!(
-                        "Pattern ordering error in {}: pattern at index {} has {} tokens, \
-                         but pattern at index {} has {} tokens (should be non-increasing)",
-                        group_name, i, current_len, i + 1, next_len
-                    );
-                    return false;
+    fn before(&self, index: usize) -> &str {
+        if self.after(index).is_empty() {
+            return "";
+        }
+        self.at(index - 1)
+    }
+
+    fn has_boundary_after(&self, index: usize) -> bool {
+        self.words
+            .get(index - 1)
+            .is_some_and(|token| token.end < token.raw.end())
+            || index == self.words.len()
+    }
+
+    fn protected(&self, start: usize, end: usize) -> bool {
+        let first = &self.words[start];
+        if first.in_code {
+            return true;
+        }
+        let before = start.checked_sub(1).and_then(|i| self.words.get(i));
+        let after = self.words.get(end);
+        if [before, after]
+            .into_iter()
+            .flatten()
+            .any(|token| contains_math_operator(token.raw))
+        {
+            return true;
+        }
+        if self.words[start..end].iter().any(|token| token.in_math) {
+            return true;
+        }
+
+        // Leave signed operands, subtraction, and suspended hyphens intact.
+        if before.is_some_and(|token| {
+            token.raw.as_str().ends_with(['-', '−'])
+                || token.word.starts_with("--")
+                || token.word.strip_prefix('-').is_some_and(|flag| {
+                    flag.starts_with(char::is_alphabetic)
+                        && flag
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+                || token
+                    .word
+                    .strip_prefix(['-', '−', '+'])
+                    .is_some_and(|operand| small_number(operand).is_some())
+        }) || after.is_some_and(|token| token.raw.as_str().starts_with(['-', '−']))
+        {
+            return true;
+        }
+
+        // Never rewrite the prefix of a longer compound, e.g. "twenty one-year-old".
+        self.after(end)
+            .split_once(['-', '‐', '‑', '–', '—'])
+            .is_some_and(|(left, _)| small_number(left).is_some())
+    }
+
+    fn mark_math_operands(&mut self) {
+        let is_math_word = |word: &str| {
+            small_number(word).is_some()
+                || is_ascii_integer(word)
+                || matches!(
+                    word,
+                    "plus"
+                        | "minus"
+                        | "times"
+                        | "divided"
+                        | "by"
+                        | "equals"
+                        | "point"
+                        | "dot"
+                        | "hundred"
+                        | "thousand"
+                )
+        };
+        // A symbol can be separated from a number by spoken operators, as in
+        // "x = twenty plus ten". Mark each adjacent operand run once per side.
+        for index in 0..self.words.len() {
+            if !contains_math_operator(self.words[index].raw) {
+                continue;
+            }
+            for i in (0..index).rev() {
+                if self.after(i + 1).is_empty() || !is_math_word(self.at(i)) {
+                    break;
                 }
+                self.words[i].in_math = true;
             }
-        }
-
-        true
-    }
-
-    /// Check if conversion should be skipped due to context
-    fn should_skip_conversion(&self, current: &POSToken, prev: Option<&POSToken>, next: Option<&POSToken>) -> bool {
-        let lower = current.text.to_lowercase();
-
-        // Layer 1: Compound word exceptions (single token)
-        if self.compound_exceptions.contains(lower.as_str()) {
-            return true; // "everyone" stays as-is
-        }
-
-        // Layer 2: Determiner + number pattern ("this one", "that two", etc.)
-        // Design decision: Block ALL numbers after determiners, not just "one"
-        // Rationale: "this/that/which" are demonstrative and typically reference items, not quantities
-        if let Some(p) = prev {
-            let prev_lower = p.text.to_lowercase();
-            if self.exclusion_determiners.contains(prev_lower.as_str())
-                && self.is_number_word(&lower)
-            {
-                return true; // "this one", "that two", etc. stay as-is
-            }
-        }
-
-        // Layer 3: Number word followed by preposition ("one of", "one in", etc.)
-        // Only effective for single-token matches. For compound numbers like "twenty one of",
-        // the greedy matcher in check() consumes "twenty one" as a compound before this
-        // check runs on "one" individually, so it correctly converts to "21 of".
-        if self.is_number_word(&lower) {
-            if let Some(n) = next {
-                let next_lower = n.text.to_lowercase();
-                if self.exclusion_prepositions.contains(next_lower.as_str()) {
-                    return true; // "one of the reasons" stays as-is
+            for i in index + 1..self.words.len() {
+                if !is_math_word(self.after(i)) {
+                    break;
                 }
+                self.words[i].in_math = true;
+            }
+        }
+    }
+
+    fn under_hundred(&self, word: &str, start: usize) -> Option<(u32, usize)> {
+        if let Some((left, right)) = word.split_once(['-', '‐', '‑', '–', '—']) {
+            let tens = small_number(left).filter(|&value| is_tens(value))?;
+            return Some((tens + digit(right).filter(|&value| value != 0)?, start + 1));
+        }
+
+        let value = small_number(word)?;
+        if is_tens(value) {
+            let next = self.after(start + 1);
+            let step = if matches!(next, "-" | "‐" | "‑" | "–" | "—") {
+                2
+            } else {
+                1
+            };
+            if let Some(ones) = digit(self.after(start + step)).filter(|&ones| ones > 0) {
+                return Some((value + ones, start + step + 1));
+            }
+        }
+        Some((value, start + 1))
+    }
+
+    fn group(&self, word: &str, start: usize) -> Option<(u32, usize)> {
+        let (value, end) = self.under_hundred(word, start)?;
+        if value == 0 || self.after(end) != "hundred" {
+            return Some((value, end));
+        }
+        let tail = end + 1 + usize::from(self.after(end + 1) == "and");
+        if let Some((value_after_hundred, tail_end)) = self.under_hundred(self.after(tail), tail) {
+            return Some((100 * value + value_after_hundred, tail_end));
+        }
+        Some((100 * value, end + 1))
+    }
+
+    fn cardinal(&self, word: &str, start: usize) -> Option<(u32, usize)> {
+        let (value, end) = self.group(word, start)?;
+        if value == 0 || self.after(end) != "thousand" {
+            return Some((value, end));
+        }
+        let tail = end + 1 + usize::from(self.after(end + 1) == "and");
+        if let Some((value_after_thousand, tail_end)) = self.group(self.after(tail), tail) {
+            return Some((1_000 * value + value_after_thousand, tail_end));
+        }
+        Some((1_000 * value, end + 1))
+    }
+
+    fn year(&self, word: &str, start: usize) -> Option<(u32, usize)> {
+        let (suffix, end) = self.under_hundred(self.after(start + 1), start + 1)?;
+        match word {
+            "nineteen" if suffix >= 11 => Some((1900 + suffix, end)),
+            "twenty" if (20..30).contains(&suffix) => Some((2000 + suffix, end)),
+            _ => None,
+        }
+    }
+
+    fn integer(&self, word: &str, start: usize) -> Option<ParsedNumber> {
+        if is_ascii_integer(word) {
+            let evidence = if word.len() == 1 {
+                NumberEvidence::Single
+            } else {
+                NumberEvidence::Cardinal
+            };
+            return Some(ParsedNumber {
+                digits: word.to_owned(),
+                end: start + 1,
+                evidence,
+            });
+        }
+
+        let (value, end) = self
+            .year(word, start)
+            .or_else(|| self.cardinal(word, start))?;
+        let evidence = if value < 10 {
+            NumberEvidence::Single
+        } else {
+            NumberEvidence::Cardinal
+        };
+        Some(ParsedNumber {
+            digits: value.to_string(),
+            end,
+            evidence,
+        })
+    }
+
+    fn digit_run(&self, start: usize, first: &str, allow_oh: bool) -> (String, usize) {
+        let mut digits = String::new();
+        let mut end = start;
+        let mut word = first;
+        while let Some(value) = digit(word)
+            .or_else(|| (allow_oh && word == "oh").then_some(0))
+            .or_else(|| {
+                (word.len() == 1 && is_ascii_integer(word))
+                    .then(|| u32::from(word.as_bytes()[0] - b'0'))
+            })
+        {
+            digits.push(char::from(b'0' + value as u8));
+            end += 1;
+            word = self.after(end);
+        }
+        (digits, end)
+    }
+
+    fn positional_segment(&self, start: usize) -> Option<(String, usize)> {
+        let word = self.after(start);
+        let (digits, end) = self.digit_run(start, word, true);
+        if digits.len() > 1 || word == "oh" {
+            return Some((digits, end));
+        }
+        if is_ascii_integer(word) {
+            return Some((word.to_owned(), start + 1));
+        }
+        self.cardinal(word, start)
+            .map(|(value, end)| (value.to_string(), end))
+    }
+
+    fn number(&self, start: usize, head: &str) -> Option<ParsedNumber> {
+        let word = self.at(start);
+        let positional_id = if matches!(head, "port" | "build" | "issue" | "ticket") {
+            let (digits, end) = self.digit_run(start, word, true);
+            let licensed = self.structural_tail(end)
+                || head == "port" && matches!(self.after(end), "for" | "on" | "with");
+            (digits.len() > 1 && licensed).then_some(ParsedNumber {
+                digits,
+                end,
+                evidence: NumberEvidence::Explicit,
+            })
+        } else {
+            None
+        };
+        let written_decimal = word
+            .split_once('.')
+            .is_some_and(|(whole, fraction)| is_ascii_integer(whole) && is_ascii_integer(fraction));
+        if written_decimal {
+            return Some(ParsedNumber {
+                digits: word.to_owned(),
+                end: start + 1,
+                evidence: NumberEvidence::Explicit,
+            });
+        }
+        let mut number = positional_id.or_else(|| self.integer(word, start))?;
+
+        // Positional segments are appended as strings to retain zeros. Only
+        // replace the whole chain if every separator has a valid segment.
+        while matches!(self.after(number.end), "point" | "dot") {
+            let Some((digits, end)) = self.positional_segment(number.end + 1) else {
+                number.evidence = NumberEvidence::Incomplete;
+                break;
+            };
+            number.digits.push('.');
+            number.digits.push_str(&digits);
+            number.end = end;
+            number.evidence = NumberEvidence::Explicit;
+        }
+        Some(number)
+    }
+
+    fn meridiem(&self, index: usize) -> Option<(&'static str, usize)> {
+        let suffix = match self.after(index) {
+            "am" if self.after(index + 1) == "i" => return None,
+            "am" | "a.m" => "AM",
+            "pm" | "p.m" => "PM",
+            _ => return None,
+        };
+        Some((suffix, index + 1))
+    }
+
+    fn structural_tail(&self, end: usize) -> bool {
+        self.has_boundary_after(end)
+            || matches!(
+                self.after(end),
+                "of" | "is"
+                    | "was"
+                    | "has"
+                    | "failed"
+                    | "passed"
+                    | "open"
+                    | "closed"
+                    | "released"
+                    | "starts"
+            )
+    }
+
+    fn clock(&self, start: usize, head: &str) -> Option<ParsedNumber> {
+        let word = self.at(start);
+        let hour = small_number(word).or_else(|| {
+            (word.len() <= 2 && is_ascii_integer(word)).then(|| word.parse().unwrap())
+        })?;
+        if hour >= 24 {
+            return None;
+        }
+        let next = start + 1;
+        let is_twelve_hour = (1..=12).contains(&hour);
+        let clock = |digits, end| ParsedNumber {
+            digits,
+            end,
+            evidence: NumberEvidence::Explicit,
+        };
+        if is_twelve_hour {
+            if let Some((suffix, end)) = self.meridiem(next) {
+                return Some(clock(format!("{hour} {suffix}"), end));
             }
         }
 
-        false
-    }
-
-    /// Check if a word is a number word
-    fn is_number_word(&self, word: &str) -> bool {
-        let pattern_groups = [
-            &self.single_digits,
-            &self.tens,
-            &self.teens,
-            &self.compound_tens,
-            &self.simple_hundreds,
-            &self.compound_hundreds,
-            &self.ordinals,
-            &self.years,
-        ];
-
-        for group in pattern_groups {
-            for pattern in group {
-                // Check if word matches any word in the pattern
-                if pattern.words.iter().any(|w| w.eq_ignore_ascii_case(word)) {
-                    return true;
-                }
+        let minute_word = self.after(next);
+        let (minute, end) = if matches!(minute_word, "oh" | "zero") {
+            (digit(self.after(next + 1))?, next + 2)
+        } else if minute_word.len() == 2 && is_ascii_integer(minute_word) {
+            (minute_word.parse().ok()?, next + 1)
+        } else {
+            let (minute, end) = self.under_hundred(minute_word, next)?;
+            if minute < 10 {
+                return None;
             }
-        }
-
-        false
-    }
-
-    /// Try to match a pattern at the given position
-    fn try_match_pattern(
-        &self,
-        tokens: &[&POSToken],
-        start: usize,
-        patterns: &[NumberPattern],
-    ) -> Option<(RuleMatch, usize)> {
-        // Defensive: validate start index
-        if start >= tokens.len() {
+            (minute, end)
+        };
+        if minute >= 60 {
             return None;
         }
 
-        for pattern in patterns {
-            if let Some((matched, tokens_consumed)) = self.matches_at_position(tokens, start, pattern) {
-                if matched && tokens_consumed > 0 {
-                    // Defensive: validate we have enough tokens for the match
-                    if start + tokens_consumed > tokens.len() {
-                        continue; // Skip invalid match
-                    }
-
-                    if let Some(rule_match) = self.create_match(tokens, start, tokens_consumed, pattern) {
-                        return Some((rule_match, tokens_consumed));
-                    }
-                }
-            }
+        let digits = format!("{hour}:{minute:02}");
+        if let Some((suffix, end)) = self.meridiem(end) {
+            return is_twelve_hour.then(|| clock(format!("{digits} {suffix}"), end));
+        }
+        let time_head = matches!(head, "at" | "around" | "by" | "before" | "after" | "until");
+        let time_tail = matches!(
+            self.after(end),
+            "today" | "tonight" | "tomorrow" | "yesterday" | "sharp"
+        );
+        let year = self.year(word, start).is_some();
+        let boundary_clock =
+            self.has_boundary_after(end) && (head == "at" || !year && (start == 0 || time_head));
+        if boundary_clock || time_head && time_tail {
+            return Some(clock(digits, end));
         }
         None
     }
+}
 
-    /// Check if a pattern matches at the given position
-    ///
-    /// Returns Some((matched, tokens_consumed)) or None if indices are invalid.
-    /// - matched: true if pattern matched, false otherwise
-    /// - tokens_consumed: number of tokens consumed (0 if no match)
-    fn matches_at_position(
-        &self,
-        tokens: &[&POSToken],
-        start: usize,
-        pattern: &NumberPattern,
-    ) -> Option<(bool, usize)> {
-        // Defensive: validate start index
-        if start >= tokens.len() {
-            return None;
-        }
+fn is_ascii_integer(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
+}
 
-        let mut token_idx = start;
-        let mut word_idx = 0;
-        let mut tokens_consumed = 0;
+#[derive(Clone, Copy)]
+enum NumberUnit {
+    Keep,
+    Spaced(&'static str),
+    Joined(&'static str),
+    Dollars,
+    Percent,
+}
 
-        while word_idx < pattern.words.len() {
-            // Bounds check before accessing
-            if token_idx >= tokens.len() {
-                return Some((false, 0));
-            }
+impl NumberUnit {
+    fn for_word(word: &str) -> Option<Self> {
+        use NumberUnit::*;
+        Some(match word {
+            "ms" | "millisecond" | "milliseconds" => Spaced("ms"),
+            "µs" | "μs" | "microsecond" | "microseconds" => Spaced("µs"),
+            "ns" | "nanosecond" | "nanoseconds" => Spaced("ns"),
+            "hz" | "hertz" => Spaced("Hz"),
+            "khz" | "kilohertz" => Spaced("kHz"),
+            "mhz" | "megahertz" => Spaced("MHz"),
+            "ghz" | "gigahertz" => Spaced("GHz"),
+            "kilobyte" | "kilobytes" => Spaced("KB"),
+            "megabyte" | "megabytes" => Spaced("MB"),
+            "gigabyte" | "gigabytes" => Spaced("GB"),
+            "terabyte" | "terabytes" => Spaced("TB"),
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Spaced("mm"),
+            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Spaced("cm"),
+            "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => Spaced("km"),
+            "mg" | "milligram" | "milligrams" => Spaced("mg"),
+            "kg" | "kilogram" | "kilograms" => Spaced("kg"),
+            "x" => Joined("x"),
+            "°" => Joined("°"),
+            "dollar" | "dollars" => Dollars,
+            "percent" => Percent,
+            "cent" | "cents" | "euro" | "euros" | "pound" | "pounds" | "yen" | "gram" | "grams"
+            | "liter" | "liters" | "litre" | "litres" | "meter" | "meters" | "metre" | "metres"
+            | "mile" | "miles" | "volt" | "volts" | "watt" | "watts" | "amp" | "amps" | "bytes"
+            | "bits" | "kb" | "mb" | "gb" | "tb" => Keep,
+            _ => return None,
+        })
+    }
+}
 
-            let token_text = tokens[token_idx].text.to_lowercase();
-            // Normalize Unicode hyphens to ASCII for matching
-            // This allows "twenty–five" (en-dash) and "twenty—five" (em-dash) to match "twenty-five"
-            let normalized_text = token_text
-                .replace('–', "-")  // En-dash (U+2013)
-                .replace('—', "-"); // Em-dash (U+2014)
-
-            // Strip trailing punctuation for matching (e.g., "five." → "five", "twenty," → "twenty")
-            // Leading punctuation preserved as it indicates token shouldn't match
-            // (e.g., "(five" is likely part of different syntactic structure)
-            let token_word = normalized_text.trim_end_matches(|c: char| c.is_ascii_punctuation());
-
-            // Direct word match (handles both "seventy-six" and "seventy")
-            if token_word == pattern.words[word_idx].as_str() {
-                word_idx += 1;
-                token_idx += 1;
-                tokens_consumed += 1;
-            } else {
-                return Some((false, 0));
-            }
-        }
-
-        Some((true, tokens_consumed))
+impl SpokenNumberConversionRule {
+    pub fn new() -> Self {
+        Self::with_symbol_formatting(false)
     }
 
-    /// Create a RuleMatch for a matched pattern
-    ///
-    /// Returns None if indices are invalid (defensive programming to prevent panics)
-    fn create_match(
-        &self,
-        tokens: &[&POSToken],
-        start: usize,
-        tokens_consumed: usize,
-        pattern: &NumberPattern,
-    ) -> Option<RuleMatch> {
-        // Defensive bounds checking to prevent panics
-        if start >= tokens.len() || tokens_consumed == 0 {
-            return None;
+    /// Opt-in for Rust callers. All normal programmatic and FFI entry points
+    /// use the default, which retains the words for dollars and percent.
+    pub fn with_symbol_formatting(symbol_formatting: bool) -> Self {
+        Self { symbol_formatting }
+    }
+
+    fn bit_width_context(line: &NumberLine<'_>, end: usize, width: &str) -> bool {
+        let tail = line.after(end);
+        matches!(
+            tail,
+            "audio"
+                | "color"
+                | "data"
+                | "depth"
+                | "encoding"
+                | "integer"
+                | "integers"
+                | "pixel"
+                | "pixels"
+                | "precision"
+                | "sample"
+                | "samples"
+                | "video"
+                | "architecture"
+                | "processor"
+                | "register"
+                | "value"
+                | "values"
+        ) || (matches!(width, "8" | "16" | "24" | "32" | "64" | "128")
+            && line.has_boundary_after(end))
+    }
+
+    fn replacement(&self, line: &NumberLine<'_>, start: usize) -> Option<(String, usize)> {
+        let head = line.before(start);
+        let word = line.at(start);
+        if let Some(bit_number) = word.strip_suffix("-bit") {
+            let (value, end) = line.under_hundred(bit_number, start)?;
+            return (end == start + 1 && Self::bit_width_context(line, end, &value.to_string()))
+                .then(|| (format!("{value}-bit"), end));
         }
 
-        let end_idx = start + tokens_consumed - 1;
-        if end_idx >= tokens.len() {
-            return None;
+        // Try an explicit clock before a standalone cardinal, while retaining
+        // conventional spoken years when there is no time context.
+        if let Some(clock) = line.clock(start, head) {
+            return Some((clock.digits, clock.end));
         }
-
-        // Safe to access now that we've validated bounds
-        let first = tokens[start];
-        let last = tokens[end_idx];
-
-        // Extract matched text for message
-        let matched_text: Vec<_> = tokens[start..start + tokens_consumed]
-            .iter()
-            .map(|t| t.text.as_str())
-            .collect();
-        let matched_str = matched_text.join(" ");
-
-        // Preserve trailing punctuation from the last token
-        let last_token_text = &last.text;
-        let trailing_punct: String = last_token_text
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_punctuation())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-
-        let replacement = if trailing_punct.is_empty() {
-            pattern.digit.clone()
+        let number = line.number(start, head)?;
+        let ParsedNumber {
+            digits,
+            end,
+            evidence,
+        } = number;
+        if evidence == NumberEvidence::Incomplete {
+            let first = line.words[start].start;
+            let last = line.words[end - 1].end;
+            return Some((line.source[first..last].to_owned(), end));
+        }
+        let tail = line.after(end);
+        let next = line.after(end + 1);
+        let angle_head = if head == "of" {
+            start.checked_sub(1).map_or("", |index| line.before(index))
         } else {
-            format!("{}{}", pattern.digit, trailing_punct)
+            head
+        };
+        let unit = match (tail, next) {
+            ("bit", _) if Self::bit_width_context(line, end + 1, &digits) => {
+                Some((NumberUnit::Joined("-bit"), 1))
+            }
+            ("degree" | "degrees", "celsius") => Some((NumberUnit::Joined("°C"), 2)),
+            ("degree" | "degrees", "fahrenheit") => Some((NumberUnit::Joined("°F"), 2)),
+            ("degree" | "degrees", _)
+                if matches!(angle_head, "angle" | "rotate" | "tilt" | "turn") =>
+            {
+                Some((NumberUnit::Joined("°"), 1))
+            }
+            ("times", "faster" | "slower" | "larger" | "smaller") if digits.contains('.') => {
+                Some((NumberUnit::Joined("x"), 1))
+            }
+            ("second" | "seconds" | "minute" | "minutes" | "hour" | "hours", _)
+                if matches!(
+                    head,
+                    "for" | "after" | "within" | "takes" | "took" | "wait" | "waited"
+                ) =>
+            {
+                Some((NumberUnit::Keep, 1))
+            }
+            _ => NumberUnit::for_word(tail).map(|unit| (unit, 1)),
         };
 
-        Some(
-            RuleMatch::new(
-                self.id(),
-                first.start as usize,
-                last.end as usize,
-                format!("Convert spoken number '{}' to '{}'", matched_str, &pattern.digit),
-            )
-            .with_suggestions(vec![replacement])
-            .with_short_message("Number conversion")
-            .with_auto_correct(),
-        )
-    }
-
-    /// Maximum number of decimal segments to chain (e.g., "0.1.2.3...10" = 10 segments)
-    const MAX_DECIMAL_DEPTH: usize = 10;
-
-    /// Chain decimal segments after an initial number match.
-    /// Handles "point"/"dot" separators with both word numbers and digit tokens.
-    /// Returns (combined_digit_string, total_tokens_consumed, byte_end_position).
-    fn chain_decimal_segments(
-        &self,
-        tokens: &[&POSToken],
-        start_idx: usize,
-        initial_consumed: usize,
-        initial_digit: &str,
-        initial_end: usize,
-    ) -> (String, usize, usize) {
-        let mut combined_digit = initial_digit.to_string();
-        let mut total_consumed = initial_consumed;
-        let mut end_pos = initial_end;
-        let mut depth = 0;
-
-        loop {
-            if depth >= Self::MAX_DECIMAL_DEPTH {
-                break;
-            }
-            let dot_idx = start_idx + total_consumed;
-            if dot_idx >= tokens.len() {
-                break;
-            }
-            let dot_lower = tokens[dot_idx].text.to_lowercase();
-            if dot_lower != "point" && dot_lower != "dot" {
-                break;
-            }
-            let after_dot = dot_idx + 1;
-            if after_dot >= tokens.len() {
-                break;
-            }
-            let mut found_next = false;
-
-            // First check if it's already a digit token (Parakeet sometimes outputs digits)
-            let after_text = tokens[after_dot].text.trim_end_matches(|c: char| c.is_ascii_punctuation());
-            if !after_text.is_empty() && after_text.chars().all(|c| c.is_ascii_digit()) {
-                let trailing: String = tokens[after_dot].text[after_text.len()..].to_string();
-                let clean = combined_digit.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                combined_digit = format!("{}.{}{}", clean, after_text, trailing);
-                total_consumed += 2; // "point"/"dot" + digit token
-                end_pos = tokens[after_dot].end as usize;
-                found_next = true;
-            }
-
-            // Then try word number patterns
-            if !found_next {
-                for pg in [
-                    &self.compound_hundreds,
-                    &self.simple_hundreds,
-                    &self.compound_tens,
-                    &self.teens,
-                    &self.tens,
-                    &self.single_digits,
-                ] {
-                    if let Some((next_match, next_consumed)) =
-                        self.try_match_pattern(tokens, after_dot, pg)
-                    {
-                        let next_digit = next_match.suggestions.first()
-                            .cloned()
-                            .unwrap_or_default();
-                        let clean = combined_digit.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                        combined_digit = format!("{}.{}", clean, next_digit);
-                        total_consumed += 1 + next_consumed; // +1 for "point"/"dot"
-                        end_pos = next_match.end;
-                        found_next = true;
-                        break;
-                    }
-                }
-            }
-            if !found_next {
-                break;
-            }
-            depth += 1;
+        let strong_head = matches!(head, "version" | "macos" | "ios" | "ipados" | "watchos");
+        let structural_head = matches!(
+            head,
+            "build" | "issue" | "port" | "page" | "chapter" | "section" | "ticket" | "line"
+        );
+        let score = if unit.is_some() || strong_head || structural_head && line.structural_tail(end)
+        {
+            NumberEvidence::Explicit
+        } else {
+            evidence
+        };
+        let excluded = matches!(
+            head,
+            "this" | "that" | "which" | "every" | "no" | "another" | "each"
+        ) || (end == start + 1 && matches!(tail, "of" | "in" | "on" | "at"));
+        if score == NumberEvidence::Single || (score == NumberEvidence::Cardinal && excluded) {
+            return None;
         }
 
-        (combined_digit, total_consumed, end_pos)
+        // An ambiguous standalone "x" is licensed only by an explicit decimal
+        // ratio ("nine point four x"). Leave variable-like uses alone.
+        match unit {
+            Some((NumberUnit::Spaced(unit), count)) => {
+                Some((format!("{digits} {unit}"), end + count))
+            }
+            Some((NumberUnit::Joined("x"), _)) if !digits.contains('.') => {
+                (evidence > NumberEvidence::Single).then_some((digits, end))
+            }
+            Some((NumberUnit::Joined(unit), count)) => {
+                Some((format!("{digits}{unit}"), end + count))
+            }
+            Some((NumberUnit::Dollars, count)) if self.symbol_formatting => {
+                Some((format!("${digits}"), end + count))
+            }
+            Some((NumberUnit::Percent, count)) if self.symbol_formatting => {
+                Some((format!("{digits}%"), end + count))
+            }
+            _ => Some((digits, end)),
+        }
     }
 }
 
@@ -1227,173 +1200,60 @@ impl ProgrammaticRule for SpokenNumberConversionRule {
     fn examples(&self) -> Vec<RuleExample> {
         vec![
             RuleExample::incorrect("I have twenty five items", "I have 25 items"),
-            RuleExample::incorrect("The price is thirty dollars", "The price is 30 dollars"),
-            RuleExample::incorrect("seventy - six trombones", "76 trombones"),
-            RuleExample::incorrect("one hundred twenty three", "123"),
-            RuleExample::incorrect("twenty twenty six", "2026"),      // Year pattern
-            RuleExample::correct("I have one apple"),   // Single digit stays as word
-            RuleExample::correct("This one is better"), // Context exclusion
-            RuleExample::correct("Everyone is here"),   // Compound exception
+            RuleExample::incorrect("The price is five dollars", "The price is 5 dollars"),
+            RuleExample::incorrect("three point zero five", "3.05"),
+            RuleExample::incorrect("sixteen kilohertz", "16 kHz"),
+            RuleExample::incorrect("meet at three thirty", "meet at 3:30"),
+            RuleExample::correct("I have one apple"),
+            RuleExample::correct("This one is better"),
+            RuleExample::correct("a twenty-one-year-old oak"),
         ]
     }
 
     fn check(&self, sentence: &AnalyzedSentence) -> Vec<RuleMatch> {
         let mut matches = Vec::new();
-        let tokens = sentence.get_tokens_without_whitespace();
-
-        if tokens.is_empty() {
-            return matches;
-        }
-
-        let mut i = 0;
-        while i < tokens.len() {
-            let current = tokens[i];
-
-            // Step 1: Context exclusion check
-            let prev = if i > 0 { Some(tokens[i - 1]) } else { None };
-            let next = if i + 1 < tokens.len() { Some(tokens[i + 1]) } else { None };
-            if self.should_skip_conversion(current, prev, next) {
-                i += 1;
-                continue;
-            }
-
-            // Step 2: Try longest match first (greedy)
-            let mut matched = false;
-
-            // Try patterns in priority order (years → compound hundreds → single digits)
-            for pattern_group in [
-                &self.years,
-                &self.compound_hundreds,
-                &self.simple_hundreds,
-                &self.ordinals,
-                &self.compound_tens,
-                &self.teens,
-                &self.tens,
-                &self.single_digits,
-            ] {
-                if let Some((rule_match, tokens_consumed)) =
-                    self.try_match_pattern(tokens, i, pattern_group)
-                {
-                    // Post-match guard: if a single-token match is followed by a
-                    // preposition, skip it. This catches edge cases where compound
-                    // matching fails (e.g., punctuation between tokens) and prevents
-                    // partial conversions like "20 one of" from "twenty one of".
-                    if tokens_consumed == 1 {
-                        let after = i + 1;
-                        if after < tokens.len() {
-                            let after_lower = tokens[after].text.to_lowercase();
-                            if self.exclusion_prepositions.contains(after_lower.as_str()) {
-                                i += 1;
-                                matched = true;
-                                break;
-                            }
-                        }
+        let mut offset = 0;
+        for source in sentence.text.split_inclusive(is_line_break) {
+            let line = NumberLine::new(source);
+            let mut start = 0;
+            while start < line.words.len() {
+                let Some((replacement, end)) = self.replacement(&line, start) else {
+                    start += 1;
+                    continue;
+                };
+                if !line.protected(start, end) {
+                    let first = line.words[start].start;
+                    let final_word = &line.words[end - 1];
+                    let mut last = final_word.end;
+                    // The second dot in a.m./p.m. is also the sentence period
+                    // at the end of a sentence. Drop it only within a sentence.
+                    if matches!(final_word.word.as_str(), "a.m" | "p.m")
+                        && &source[last..final_word.raw.end()] == "."
+                        && line
+                            .words
+                            .get(end)
+                            .is_some_and(|token| token.raw.as_str().starts_with(char::is_lowercase))
+                    {
+                        last += 1;
                     }
-
-                    // Single-digit skip: numbers 0-9 stay as words unless in decimal context
-                    // Apple dictation convention: "one apple" stays, "zero point five" -> "0.5"
-                    let initial_digit = rule_match.suggestions.first()
-                        .cloned()
-                        .unwrap_or_default();
-                    // Strip trailing punctuation for digit-length check (e.g., "5." -> "5")
-                    let digit_core = initial_digit.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                    let is_standalone_single_digit = tokens_consumed == 1
-                        && digit_core.len() == 1
-                        && digit_core.chars().next().map_or(false, |c| c.is_ascii_digit());
-
-                    if is_standalone_single_digit {
-                        // Check if followed by "point"/"dot" (decimal context allows conversion)
-                        let next_idx = i + 1;
-                        let in_decimal_context = next_idx < tokens.len() && {
-                            let next_lower = tokens[next_idx].text.to_lowercase();
-                            next_lower == "point" || next_lower == "dot"
-                        };
-                        if !in_decimal_context {
-                            // Not decimal context: skip single digit conversion
-                            i += 1;
-                            matched = true;
-                            break;
-                        }
-                    }
-
-                    // Step 3: Check for decimal/version pattern (number + "point"/"dot" + number)
-                    // Chains repeatedly: "zero point one point six" -> "0.1.6"
-                    let (combined_digit, total_consumed, end_pos) = self.chain_decimal_segments(
-                        tokens, i, tokens_consumed, &initial_digit, rule_match.end,
-                    );
-
-                    if total_consumed > tokens_consumed {
-                        // We matched a decimal/version pattern, create a combined match
-                        let first = tokens[i];
-                        let matched_text: Vec<_> = tokens[i..i + total_consumed]
-                            .iter()
-                            .map(|t| t.text.as_str())
-                            .collect();
-                        let matched_str = matched_text.join(" ");
-                        let combined_match = RuleMatch::new(
-                            self.id(),
-                            first.start as usize,
-                            end_pos,
-                            format!("Convert spoken number '{}' to '{}'", matched_str, &combined_digit),
-                        )
-                        .with_suggestions(vec![combined_digit])
-                        .with_short_message("Number conversion")
-                        .with_auto_correct();
-                        matches.push(combined_match);
-                    } else {
-                        matches.push(rule_match);
-                    }
-                    i += total_consumed;
-                    matched = true;
-                    break;
-                }
-            }
-
-            if !matched {
-                // Check if current token is a digit followed by "point"/"dot" + number
-                // Handles Parakeet output like "75 point 8" or "1 point 75 point 8"
-                // This separate path is needed because the pattern-matching loop above
-                // only triggers on word-number matches, not pre-existing digit tokens.
-                let cur_text = current.text.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                if !cur_text.is_empty() && cur_text.chars().all(|c| c.is_ascii_digit())
-                    && i + 1 < tokens.len()
-                {
-                    let next_lower = tokens[i + 1].text.to_lowercase();
-                    if next_lower == "point" || next_lower == "dot" {
-                        let (combined_digit, total_consumed, end_pos) = self.chain_decimal_segments(
-                            tokens, i, 1, cur_text, current.end as usize,
-                        );
-
-                        if total_consumed > 1 {
-                            let first = tokens[i];
-                            let matched_text: Vec<_> = tokens[i..i + total_consumed]
-                                .iter()
-                                .map(|t| t.text.as_str())
-                                .collect();
-                            let matched_str = matched_text.join(" ");
-                            let combined_match = RuleMatch::new(
+                    if source[first..last] != replacement {
+                        matches.push(
+                            RuleMatch::new(
                                 self.id(),
-                                first.start as usize,
-                                end_pos,
-                                format!("Convert spoken number '{}' to '{}'", matched_str, &combined_digit),
+                                offset + first,
+                                offset + last,
+                                self.description(),
                             )
-                            .with_suggestions(vec![combined_digit])
+                            .with_suggestions(vec![replacement])
                             .with_short_message("Number conversion")
-                            .with_auto_correct();
-                            matches.push(combined_match);
-                            i += total_consumed;
-                        } else {
-                            i += 1;
-                        }
-                    } else {
-                        i += 1;
+                            .with_auto_correct(),
+                        );
                     }
-                } else {
-                    i += 1;
                 }
+                start = end;
             }
+            offset += source.len();
         }
-
         matches
     }
 }
@@ -1526,6 +1386,7 @@ impl DashNormalizationRule {
 
                 // Check the entire chain before allowing any of its dashes to change.
                 !follows_flag(pieces, start)
+                    && !start.checked_sub(1).and_then(|i| pieces.get(i)).copied().is_some_and(contains_math_operator)
                     && !pieces.get(end).copied().is_some_and(contains_math_operator)
                     && chain.windows(3).step_by(2).all(|part| {
                         let dash = part[1];
@@ -1588,15 +1449,16 @@ impl DashNormalizationRule {
             return Some("–");
         }
 
+        let right_lower = right_word.to_ascii_lowercase();
+        let suspended = !left_gap && right_gap && matches!(right_lower.as_str(), "or" | "nor");
         if left.as_str().ends_with(left_word)
-            && (Self::is_compound(left_word, right_word) || Self::is_chain(pieces, index))
+            && ((!suspended && Self::is_compound(left_word, right_word)) || Self::is_chain(pieces, index))
         {
             return Some("-");
         }
 
         // Require evidence of a following clause. Bare pairs such as
         // "Monday - Friday" and "red - blue" stay as written.
-        let right_lower = right_word.to_ascii_lowercase();
         let has_clause = after.is_some_and(|piece| is_prose_word(dash_operand(piece)))
             && (Self::is_clause_starter(&right_lower)
                 || (matches!(right_lower.as_str(), "a" | "an" | "the" | "this" | "that")
@@ -1956,42 +1818,45 @@ mod tests {
     // Phase 1B: Basic Conversions Tests
 
     #[test]
-    fn test_pattern_ordering_validation() {
-        // This test ensures that patterns within each group are ordered correctly
-        // (longest first) for greedy matching to work properly
-        let rule = SpokenNumberConversionRule::new();
+    fn test_number_transitions_consume_the_longest_valid_cardinal() {
+        let line = NumberLine::new("one thousand two hundred and forty-three cats");
+        let parsed = line.number(0, "").unwrap();
+        assert_eq!(parsed.digits, "1243");
+        assert_eq!(line.after(parsed.end), "cats");
 
-        // The validation is done in new() with debug_assert!
-        // This test just verifies the rule constructs successfully
-        assert!(rule.validate_pattern_ordering(),
-            "Pattern groups must be ordered by token count (longest first)");
+        let line = NumberLine::new("twenty, one item");
+        let parsed = line.number(0, "").unwrap();
+        assert_eq!(parsed.digits, "20");
+        assert_eq!(parsed.end, 1);
+    }
 
-        // Verify that if we manually create a mis-ordered group, validation fails
-        let mut bad_rule = SpokenNumberConversionRule::new();
-
-        // Swap a short pattern with a long pattern to break ordering
-        if bad_rule.compound_tens.len() >= 2 {
-            // Find patterns with different lengths
-            for i in 0..bad_rule.compound_tens.len() - 1 {
-                let current_len = bad_rule.compound_tens[i].words.len();
-                let next_len = bad_rule.compound_tens[i + 1].words.len();
-
-                if current_len > next_len {
-                    // Swap to create mis-ordering
-                    bad_rule.compound_tens.swap(i, i + 1);
-
-                    // Validation should now fail
-                    assert!(
-                        !bad_rule.validate_pattern_ordering(),
-                        "Validation should fail when patterns are mis-ordered"
-                    );
-                    return; // Test passed
-                }
-            }
+    #[test]
+    fn test_symbol_formatting_is_opt_in() {
+        let mut opted_in = ProgrammaticRuleEngine::empty();
+        opted_in.add_rule(Box::new(
+            SpokenNumberConversionRule::with_symbol_formatting(true),
+        ));
+        let default = ProgrammaticRuleEngine::new();
+        for (input, plain, symbols) in [
+            (
+                "five dollars and five percent",
+                "5 dollars and 5 percent",
+                "$5 and 5%",
+            ),
+            (
+                "one dollar and 3.5 percent",
+                "1 dollar and 3.5 percent",
+                "$1 and 3.5%",
+            ),
+            ("$5 plus 5%", "$5 plus 5%", "$5 plus 5%"),
+        ] {
+            assert_eq!(default.correct(&tokens_from_text(input), input), plain);
+            assert_eq!(opted_in.correct(&tokens_from_text(input), input), symbols);
+            assert_eq!(
+                opted_in.correct(&tokens_from_text(symbols), symbols),
+                symbols
+            );
         }
-
-        // If we couldn't create a mis-ordering (all patterns same length),
-        // that's okay - the first assertion already verified correct ordering
     }
 
     #[test]
