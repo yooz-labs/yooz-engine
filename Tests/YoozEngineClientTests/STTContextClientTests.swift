@@ -5,7 +5,7 @@
 
 import Foundation
 import XCTest
-@testable import YoozEngineClient
+@_spi(StreamingTransport) @testable import YoozEngineClient
 
 /// SDK, protocol-compatibility, `STTStreamContextBinder`, and XPC transport
 /// tests for `STTContext` plumbing and prewarmed-stream reset binding (ENG-202).
@@ -183,6 +183,67 @@ final class STTContextClientTests: XCTestCase {
         )
     }
 
+    func testLegacyStreamWithoutResetSupportThrows() async throws {
+        struct LegacyStream: STTStreamSession {
+            func sendAudio(_ samples: [Float]) async throws {}
+            func receive() async throws -> StreamingSTTResult? { nil }
+            func close() {}
+        }
+
+        do {
+            try await LegacyStream().resetSession(context: nil)
+            XCTFail("expected unsupported reset")
+        } catch let error as YoozEngineError {
+            XCTAssertEqual(error, .unsupportedOperation(operation: "STT stream reset"))
+        }
+    }
+
+    func testWebSocketResetWaitsForItsReplyAndDropsUnreadPartials() async throws {
+        let (outgoing, sent) = AsyncStream<WebSocketSTTStreamSession.Message>.makeStream()
+        let (incoming, reply) = AsyncStream<WebSocketSTTStreamSession.Message>.makeStream()
+        let reader = WebSocketFrameReader(incoming)
+        let session = WebSocketSTTStreamSession(
+            initialContext: STTContext(sessionGeneration: 1),
+            send: { sent.yield($0) },
+            read: { try await reader.next() },
+            cancel: { reply.finish() }
+        )
+        defer { session.close() }
+        var requests = outgoing.makeAsyncIterator()
+
+        func resetID(from frame: WebSocketSTTStreamSession.Message?) throws -> UUID {
+            guard case .string(let json) = frame else { throw YoozEngineError.invalidResponse }
+            let request = try JSONDecoder().decode(STTStreamResetRequest.self, from: Data(json.utf8))
+            return try XCTUnwrap(request.resetID)
+        }
+
+        let rejected = Task { try await session.resetSession(context: STTContext(sessionGeneration: 2)) }
+        let firstFrame = await requests.next()
+        let rejectedID = try resetID(from: firstFrame)
+        let accepted = Task { try await session.resetSession(context: STTContext(sessionGeneration: 2)) }
+        reply.yield(.string(#"{"type":"reset_ack","resetID":"\#(UUID())"}"#))
+        reply.yield(.string(
+            #"{"type":"error","code":"stale_session_generation","message":"rejected","resetID":"\#(rejectedID)"}"#
+        ))
+        do {
+            try await rejected.value
+            return XCTFail("expected the matching rejection to fail reset")
+        } catch let error as YoozEngineError {
+            guard error == .serverError(
+                statusCode: 409, code: "stale_session_generation", message: "rejected"
+            ) else { return XCTFail("unexpected reset error: \(error)") }
+        }
+
+        let secondFrame = await requests.next()
+        let acceptedID = try resetID(from: secondFrame)
+        reply.yield(.string(#"{"type":"partial","text":"A","finalized":"","draft":"A"}"#))
+        reply.yield(.string(#"{"type":"reset_ack","resetID":"\#(acceptedID)"}"#))
+        try await accepted.value
+        reply.yield(.string(#"{"type":"partial","text":"B","finalized":"","draft":"B"}"#))
+        let received = try await session.receive()
+        XCTAssertEqual(received?.text, "B")
+    }
+
     // MARK: - XPC streaming context bind, prewarm-reset, error bridging, and 0-log redaction
 
     func testXPCStreamingPrewarmResetAndZeroLogRedaction() async throws {
@@ -223,6 +284,9 @@ final class STTContextClientTests: XCTestCase {
         try await stream.sendAudio([0.3])
         let s1Partial = try await stream.receive()
         XCTAssertEqual(s1Partial?.text, "ctx=1:\(canary1)")
+
+        // Leave another Session 1 callback unread across the reset.
+        try await stream.sendAudio([0.35])
 
         // 3. Reset for Session 2 — Session 1's hotwords must not bleed.
         let canary2 = "CANARY_XPC_HOTWORD_BETA_222"
@@ -519,7 +583,7 @@ private final class ContextAwareCannedSession: STTStreamSession, @unchecked Send
     func sendAudio(_ samples: [Float]) async throws {
         let current = lock.withLock { binder.boundContext }
         let text = "ctx=\(label(for: current))"
-        channel.yield(StreamingSTTResult(type: "partial", text: text, finalized: "", draft: text))
+        channel.yieldForCurrentRecording(StreamingSTTResult(type: "partial", text: text, finalized: "", draft: text))
     }
 
     func receive() async throws -> StreamingSTTResult? {
@@ -529,6 +593,7 @@ private final class ContextAwareCannedSession: STTStreamSession, @unchecked Send
     func resetSession(context: STTContext?) async throws {
         try lock.withLock {
             try binder.bind(context)
+            channel.advanceRecording()
         }
     }
 
@@ -538,7 +603,21 @@ private final class ContextAwareCannedSession: STTStreamSession, @unchecked Send
         binder.clearBoundContext()
         lock.unlock()
         let text = "final:\(label(for: current))"
-        channel.yield(StreamingSTTResult(type: "final", text: text, finalized: text, draft: ""))
+        channel.yieldForCurrentRecording(StreamingSTTResult(type: "final", text: text, finalized: text, draft: ""))
         channel.finish()
+    }
+}
+
+/// Only the WebSocket reader task advances this iterator.
+private final class WebSocketFrameReader: @unchecked Sendable {
+    private var frames: AsyncStream<WebSocketSTTStreamSession.Message>.Iterator
+
+    init(_ frames: AsyncStream<WebSocketSTTStreamSession.Message>) {
+        self.frames = frames.makeAsyncIterator()
+    }
+
+    func next() async throws -> WebSocketSTTStreamSession.Message {
+        guard let frame = await frames.next() else { throw CancellationError() }
+        return frame
     }
 }

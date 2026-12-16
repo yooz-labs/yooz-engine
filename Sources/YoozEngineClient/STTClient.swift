@@ -295,10 +295,21 @@ public struct StreamingSTTResult: Codable, Sendable {
     public let text: String
     public let finalized: String
     public let draft: String
+    /// Transport-local recording sequence. An omitted value denotes the initial recording.
+    let recordingID: UInt64?
+
+    func forRecording(_ id: UInt64) -> Self {
+        Self(type: type, text: text, finalized: finalized, draft: draft, recordingID: id)
+    }
 
     public var isFinal: Bool { type == "final" }
 
     public init(type: String, text: String, finalized: String, draft: String) {
+        self.init(type: type, text: text, finalized: finalized, draft: draft, recordingID: nil)
+    }
+
+    private init(type: String, text: String, finalized: String, draft: String, recordingID: UInt64?) {
+        self.recordingID = recordingID
         self.type = type
         self.text = text
         self.finalized = finalized

@@ -2570,11 +2570,7 @@ final class APIServer: ObservableObject {
                     code: "invalid_request"
                 )
             }
-            // Sanitize optional per-request contextual biasing metadata (ENG-202)
-            // at the HTTP boundary; ready for Epic 3 backend consumers and never
-            // logged with raw vocabulary.
-            let validatedContext = body.context?.validated()
-            _ = validatedContext
+            let batchContext = body.context?.validated()
 
             switch active {
             case .parakeet, .fastConformer:
@@ -2617,7 +2613,8 @@ final class APIServer: ObservableObject {
                         do {
                             result = try await engine.batchTranscribeQwen3Throwing(
                                 samples: body.samples,
-                                language: language
+                                language: language,
+                                context: batchContext
                             )
                         } catch let asrError as Qwen3ASRError {
                             return mapQwen3BatchError(asrError)
@@ -2645,7 +2642,8 @@ final class APIServer: ObservableObject {
                     do {
                         aligned = try await engine.batchTranscribeAligned(
                             samples: body.samples,
-                            mode: mode
+                            mode: mode,
+                            context: batchContext
                         )
                     } catch YoozSTTError.notReady {
                         // Distinguishable from silent-input 200s: callers
@@ -2694,7 +2692,8 @@ final class APIServer: ObservableObject {
                     do {
                         result = try await engine.batchTranscribeQwen3Throwing(
                             samples: body.samples,
-                            language: language
+                            language: language,
+                            context: batchContext
                         )
                     } catch let asrError as Qwen3ASRError {
                         return mapQwen3BatchError(asrError)
@@ -2712,7 +2711,9 @@ final class APIServer: ObservableObject {
                         language: language.rawValue
                     ))
                 }
-                let result = await engine.batchTranscribe(samples: body.samples, mode: mode)
+                let result = await engine.batchTranscribe(
+                    samples: body.samples, mode: mode, context: batchContext
+                )
                 return try jsonResponse(YoozEngineWire.TranscriptionResult(
                     text: result.text,
                     finalized: result.finalized,
@@ -2748,7 +2749,7 @@ final class APIServer: ObservableObject {
                 let wantsAligned = body.aligned ?? false
                 do {
                     if wantsAligned {
-                        let aligned = try await engine.batchTranscribeAligned(samples: body.samples)
+                        let aligned = try await engine.batchTranscribeAligned(samples: body.samples, context: batchContext)
                         let wireTokens = aligned.tokens.map { tok in
                             AlignedToken(
                                 text: tok.text,
@@ -2764,7 +2765,7 @@ final class APIServer: ObservableObject {
                             tokens: wireTokens
                         ))
                     }
-                    let text = try await engine.batchTranscribe(samples: body.samples)
+                    let text = try await engine.batchTranscribe(samples: body.samples, context: batchContext)
                     return try jsonResponse(YoozEngineWire.TranscriptionResult(
                         text: text,
                         finalized: text,
@@ -2802,7 +2803,7 @@ final class APIServer: ObservableObject {
         )
         #endif
 
-        wsRouter.ws("/v1/stt/stream") { [weak self] inbound, outbound, context in
+        wsRouter.ws("/v1/stt/stream") { [weak self] inbound, outbound, _ in
             let encoder = JSONEncoder()
 
             // Encode a WSSTTError and send it to the client. Used both
@@ -2811,18 +2812,30 @@ final class APIServer: ObservableObject {
             // is optional so this matches the legacy single-arg call
             // sites; new code can pass typed `WSSTTErrorCode` values.
             func sendError(
-                _ message: String, code: WSSTTErrorCode? = nil
+                _ message: String, code: WSSTTErrorCode? = nil, resetID: UUID? = nil
             ) async {
                 do {
                     let json = try encoder.encode(
                         WSSTTError(
-                            type: "error", message: message, code: code
+                            type: "error", message: message, code: code, resetID: resetID
                         )
                     )
                     guard let jsonStr = String(data: json, encoding: .utf8) else { return }
                     try await outbound.write(.text(jsonStr))
                 } catch {
                     sttLogger.error("Failed to send error message: \(error)")
+                }
+            }
+
+            func sendResetAck(_ sessionGeneration: UInt64?, resetID: UUID?) async {
+                do {
+                    let json = try encoder.encode(
+                        WSSTTResetAck(sessionGeneration: sessionGeneration, resetID: resetID)
+                    )
+                    guard let jsonStr = String(data: json, encoding: .utf8) else { return }
+                    try await outbound.write(.text(jsonStr))
+                } catch {
+                    sttLogger.error("Failed to send reset ack: \(error)")
                 }
             }
 
@@ -2881,18 +2894,6 @@ final class APIServer: ObservableObject {
                         try await outbound.write(.text(jsonStr))
                     } catch {
                         sttLogger.error("Failed to send STT result: \(error)")
-                    }
-                }
-
-                func sendAppleResetAck(_ sessionGeneration: UInt64?) async {
-                    do {
-                        let json = try encoder.encode(
-                            WSSTTResetAck(sessionGeneration: sessionGeneration)
-                        )
-                        guard let jsonStr = String(data: json, encoding: .utf8) else { return }
-                        try await outbound.write(.text(jsonStr))
-                    } catch {
-                        sttLogger.error("Failed to send reset ack: \(error)")
                     }
                 }
 
@@ -3028,7 +3029,8 @@ final class APIServer: ObservableObject {
                                 sttLogger.warning("Invalid reset message frame (apple_stt)")
                                 await sendError(
                                     "Invalid message format",
-                                    code: .invalidMessageFormat
+                                    code: .invalidMessageFormat,
+                                    resetID: frameType.resetID
                                 )
                                 continue
                             }
@@ -3038,12 +3040,16 @@ final class APIServer: ObservableObject {
                             } catch let bindError as WSSTTContextBindError {
                                 await sendError(
                                     bindError.message,
-                                    code: .staleSessionGeneration
+                                    code: .staleSessionGeneration,
+                                    resetID: frameType.resetID
                                 )
                                 continue
                             }
                             appleBuffer.removeAll(keepingCapacity: true)
-                            await sendAppleResetAck(appleContextState.boundContext?.sessionGeneration)
+                            await sendResetAck(
+                                appleContextState.boundContext?.sessionGeneration,
+                                resetID: resetRequest.resetID
+                            )
                             let redactedContext = appleContextState.boundContext?.description ?? "none"
                             sttLogger.info(
                                 "STT stream reset: backend=apple_stt, context=\(redactedContext)"
@@ -3190,18 +3196,6 @@ final class APIServer: ObservableObject {
             // dictation past the cap doesn't flood the client with
             // identical warnings.
             var qwen3BufferCapWarned = false
-
-            func sendResetAck(_ sessionGeneration: UInt64?) async {
-                do {
-                    let json = try encoder.encode(
-                        WSSTTResetAck(sessionGeneration: sessionGeneration)
-                    )
-                    guard let jsonStr = String(data: json, encoding: .utf8) else { return }
-                    try await outbound.write(.text(jsonStr))
-                } catch {
-                    sttLogger.error("Failed to send reset ack: \(error)")
-                }
-            }
 
             // Encode a WSSTTResult to JSON and send via WebSocket
             func sendResult(_ result: WSSTTResult) async {
@@ -3462,7 +3456,8 @@ final class APIServer: ObservableObject {
                             sttLogger.warning("Invalid reset message frame")
                             await sendError(
                                 "Invalid message format",
-                                code: .invalidMessageFormat
+                                code: .invalidMessageFormat,
+                                resetID: frameType.resetID
                             )
                             continue
                         }
@@ -3472,7 +3467,8 @@ final class APIServer: ObservableObject {
                         } catch let bindError as WSSTTContextBindError {
                             await sendError(
                                 bindError.message,
-                                code: .staleSessionGeneration
+                                code: .staleSessionGeneration,
+                                resetID: frameType.resetID
                             )
                             continue
                         }
@@ -3489,7 +3485,7 @@ final class APIServer: ObservableObject {
                             transcriber?.reset()
                         }
 
-                        await sendResetAck(contextState.boundContext?.sessionGeneration)
+                        await sendResetAck(contextState.boundContext?.sessionGeneration, resetID: resetRequest.resetID)
                         let redactedContext = contextState.boundContext?.description ?? "none"
                         sttLogger.info("STT stream reset: context=\(redactedContext)")
 

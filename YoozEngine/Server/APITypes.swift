@@ -1,4 +1,5 @@
 import EngineCore
+import Foundation
 import Hummingbird
 #if canImport(InfiniteModule)
 import InfiniteModule
@@ -155,6 +156,7 @@ struct LegacyLLMGenerateRequest: Decodable {
 
 struct WSSTTFrameType: Decodable {
     let type: String
+    let resetID: UUID?
 }
 
 struct WSSTTResult: Encodable {
@@ -207,11 +209,13 @@ struct WSSTTError: Encodable {
     /// compatible with older consumers; the wire still carries the
     /// snake_case rawValue.
     let code: WSSTTErrorCode?
+    let resetID: UUID?
 
-    init(type: String, message: String, code: WSSTTErrorCode? = nil) {
+    init(type: String, message: String, code: WSSTTErrorCode? = nil, resetID: UUID? = nil) {
         self.type = type
         self.message = message
         self.code = code
+        self.resetID = resetID
     }
 }
 
@@ -225,10 +229,12 @@ struct WSSTTReady: Encodable {
 struct WSSTTResetAck: Encodable {
     let type: String  // "reset_ack"
     let sessionGeneration: UInt64?
+    let resetID: UUID?
 
-    init(sessionGeneration: UInt64?) {
+    init(sessionGeneration: UInt64?, resetID: UUID?) {
         self.type = "reset_ack"
         self.sessionGeneration = sessionGeneration
+        self.resetID = resetID
     }
 }
 

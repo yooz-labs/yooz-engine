@@ -770,9 +770,11 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     ///
     /// - Parameter samples: Audio samples at 16kHz
     /// - Returns: Transcription result with finalized text
-    public func batchTranscribe(samples: [Float], mode: AudioMode = .normal) async -> ParakeetResult {
+    public func batchTranscribe(
+        samples: [Float], mode: AudioMode = .normal, context: STTContext? = nil
+    ) async -> ParakeetResult {
         // Get model reference synchronously (before any async work)
-        guard let transcriber = createBatchTranscriber(mode: mode) else {
+        guard let transcriber = createBatchTranscriber(mode: mode, context: context) else {
             print("YoozSTTEngine: Cannot batch transcribe - model not loaded")
             return .empty
         }
@@ -802,8 +804,10 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     ///   aligned path (engine#34) refuses to silently impersonate a silent
     ///   transcription — callers get an explicit error instead of a 200 OK with
     ///   empty tokens that would be indistinguishable from genuine silence.
-    public func batchTranscribeAligned(samples: [Float], mode: AudioMode = .normal) async throws -> TranscriptionResult {
-        guard let transcriber = createBatchTranscriber(mode: mode) else {
+    public func batchTranscribeAligned(
+        samples: [Float], mode: AudioMode = .normal, context: STTContext? = nil
+    ) async throws -> TranscriptionResult {
+        guard let transcriber = createBatchTranscriber(mode: mode, context: context) else {
             print("YoozSTTEngine: Cannot batch transcribe - model not loaded")
             throw YoozSTTError.notReady
         }
@@ -822,7 +826,11 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     ///
     /// Used by the API server to create per-WebSocket streaming sessions
     /// without interfering with the singleton streaming state.
-    public func createBatchTranscriber(mode: AudioMode = .normal) -> StreamingTranscriber? {
+    /// The current TDT decoders use their existing decoding strategy. The
+    /// request-scoped context is available here for contextual decoding.
+    public func createBatchTranscriber(
+        mode: AudioMode = .normal, context _: STTContext? = nil
+    ) -> StreamingTranscriber? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -954,14 +962,16 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     /// HTTP layer can map cases to the right status code.
     public func batchTranscribeQwen3Throwing(
         samples: [Float],
-        language: STTLanguage
+        language: STTLanguage,
+        context: STTContext? = nil
     ) async throws -> ParakeetResult {
         // `STTLanguage.qwen3LanguageHint` is the single source of
         // truth for this mapping, shared with
         // `Qwen3ASRPreviewBackendAdapter`.
         let result = try await Qwen3ASRBackend.shared.transcribe(
             pcm: samples,
-            language: language.qwen3LanguageHint
+            language: language.qwen3LanguageHint,
+            context: context
         )
         return ParakeetResult(
             text: result.text,

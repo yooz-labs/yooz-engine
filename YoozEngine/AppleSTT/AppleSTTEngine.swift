@@ -3,6 +3,7 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import EngineCore
 import Foundation
 import os.log
 
@@ -180,11 +181,11 @@ public actor AppleSTTEngine {
     /// Transcribe an in-memory audio buffer. Parity with
     /// `YoozSTTEngine.batchTranscribe(samples:mode:)` — returns best-effort
     /// text and empty string on recognizer-emitted "no speech detected".
-    public func batchTranscribe(samples: [Float]) async throws -> String {
+    public func batchTranscribe(samples: [Float], context: STTContext? = nil) async throws -> String {
         guard let backend else {
             throw AppleSTTError.recognitionFailed("engine not started; call start(language:) first")
         }
-        return try await backend.transcribe(samples: samples)
+        return try await backend.transcribe(samples: samples, context: context)
     }
 
     /// Transcribe with per-token alignment. Parity with
@@ -196,11 +197,13 @@ public actor AppleSTTEngine {
     /// backend (engine#34). Returns `AppleAlignedTranscription.empty` on
     /// recognizer-emitted "no speech detected" so callers can treat silent
     /// audio uniformly with the text-only path.
-    public func batchTranscribeAligned(samples: [Float]) async throws -> AppleAlignedTranscription {
+    public func batchTranscribeAligned(
+        samples: [Float], context: STTContext? = nil
+    ) async throws -> AppleAlignedTranscription {
         guard let backend else {
             throw AppleSTTError.recognitionFailed("engine not started; call start(language:) first")
         }
-        return try await backend.transcribeAligned(samples: samples)
+        return try await backend.transcribeAligned(samples: samples, context: context)
     }
 
     /// Streaming entry point. Not implemented in the initial deliverable; the

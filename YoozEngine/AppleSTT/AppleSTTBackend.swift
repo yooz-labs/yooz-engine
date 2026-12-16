@@ -3,6 +3,7 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import EngineCore
 import Foundation
 import Speech
 import AVFoundation
@@ -188,8 +189,10 @@ public struct AppleSTTBackend: Sendable {
     ///   `SFTranscriptionSegment.timestamp` / `.duration` are surfaced through
     ///   `transcribeAligned(samples:sampleRate:)`; this entry point keeps the
     ///   simpler text-only contract for callers that don't need alignment.
-    public func transcribe(samples: [Float], sampleRate: Double = 16_000) async throws -> String {
-        let result = try await recognize(samples: samples, sampleRate: sampleRate)
+    public func transcribe(
+        samples: [Float], sampleRate: Double = 16_000, context: STTContext? = nil
+    ) async throws -> String {
+        let result = try await recognize(samples: samples, sampleRate: sampleRate, context: context)
         return result.transcription
     }
 
@@ -204,14 +207,16 @@ public struct AppleSTTBackend: Sendable {
     /// entry point stays stable when the 26+ path lands behind `#available`.
     public func transcribeAligned(
         samples: [Float],
-        sampleRate: Double = 16_000
+        sampleRate: Double = 16_000,
+        context: STTContext? = nil
     ) async throws -> AppleAlignedTranscription {
-        try await recognize(samples: samples, sampleRate: sampleRate)
+        try await recognize(samples: samples, sampleRate: sampleRate, context: context)
     }
 
     private func recognize(
         samples: [Float],
-        sampleRate: Double
+        sampleRate: Double,
+        context _: STTContext?
     ) async throws -> AppleAlignedTranscription {
         // Only legacy path for now. The SpeechAnalyzer path follows the same
         // `SFSpeechRecognitionResult`-shaped contract; we keep the branch

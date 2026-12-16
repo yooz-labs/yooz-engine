@@ -217,6 +217,7 @@ let package = Package(
             name: "Qwen3ASR",
             dependencies: [
                 "Qwen3ASRMelFrontend",
+                "YoozEngineWire",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),

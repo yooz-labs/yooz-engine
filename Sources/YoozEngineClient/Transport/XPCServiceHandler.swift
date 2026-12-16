@@ -24,26 +24,6 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
     private let signposter = OSSignposter(subsystem: "live.yooz.engine", category: "xpc")
     private let logSink: (@Sendable (String) -> Void)?
 
-    /// FIFO serializer for per-stream control/audio operations so `sendAudio`,
-    /// `resetStream`, and `closeStream` always execute in arrival order on the
-    /// service side (preventing a late `sendAudio` Task from racing a
-    /// `resetStream` boundary).
-    private final class StreamOperationQueue: @unchecked Sendable {
-        private let lock = NSLock()
-        private var tail: Task<Void, Never>?
-
-        func enqueue(_ operation: @escaping @Sendable () async -> Void) {
-            lock.lock()
-            let previous = tail
-            let next = Task {
-                await previous?.value
-                await operation()
-            }
-            tail = next
-            lock.unlock()
-        }
-    }
-
     // Active streaming sessions keyed by id. Each holds the session + the
     // connection to push results back on + the drain task feeding the callback.
     private struct StreamEntry {
@@ -326,7 +306,9 @@ public final class XPCServiceHandler: NSObject, YoozEngineXPCProtocol, @unchecke
         let callback = proxy as? YoozEngineXPCStreamClientProtocol
         do {
             while let result = try await session.receive() {
-                // A `StreamingSTTResult` is plain Codable strings; let an encode
+                // The backend tags results when it publishes them. Tagging here
+                // could mislabel an old partial that was dequeued before reset.
+                // Let an encode
                 // failure surface as a stream error rather than pushing empty Data
                 // (which the client would misreport as a decode error).
                 let data = try encoder.encode(result)

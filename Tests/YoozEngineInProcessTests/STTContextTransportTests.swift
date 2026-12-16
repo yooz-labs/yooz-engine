@@ -353,6 +353,50 @@ final class STTContextTransportTests: XCTestCase {
         }
     }
 
+    func testResetWaitsForInFlightAudioAndClearsItsPartial() async throws {
+        let audioStarted = expectation(description: "backend is processing recording A")
+        let resetStarted = expectation(description: "reset has been submitted")
+        let backendReset = DispatchSemaphore(value: 0)
+        let events = LogCollector()
+        let session = InProcessSTTStreamSession(
+            backend: .custom(
+                onAudio: { _, context in
+                    let text = context?.sessionGeneration == 1 ? "A" : "B"
+                    if text == "A" {
+                        audioStarted.fulfill()
+                        _ = backendReset.wait(timeout: .now() + .milliseconds(500))
+                        events.append("audio A finished")
+                    }
+                    return StreamingSTTResult(type: "partial", text: text, finalized: "", draft: text)
+                },
+                onReset: { _ in
+                    events.append("backend reset")
+                    backendReset.signal()
+                },
+                onFinalize: { _ in
+                    StreamingSTTResult(type: "final", text: "", finalized: "", draft: "")
+                }
+            ),
+            initialContext: STTContext(sessionGeneration: 1)
+        )
+        defer { session.close() }
+
+        let audio = Task.detached { try await session.sendAudio([0.1]) }
+        await fulfillment(of: [audioStarted], timeout: 2)
+        let reset = Task.detached {
+            resetStarted.fulfill()
+            try await session.resetSession(context: nil)
+        }
+        await fulfillment(of: [resetStarted], timeout: 2)
+        try await audio.value
+        try await reset.value
+        XCTAssertEqual(events.snapshot(), ["audio A finished", "backend reset"])
+
+        try await session.sendAudio([0.2])
+        let partial = try await session.receive()
+        XCTAssertEqual(partial?.text, "B")
+    }
+
     // MARK: - Concurrent multi-session isolation over real XPC
 
     func testConcurrentStreamsOverRealXPCIsolateContextAndGenerationsWithZeroLogLeak() async throws {

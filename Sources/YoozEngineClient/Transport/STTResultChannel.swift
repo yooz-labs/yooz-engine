@@ -7,17 +7,36 @@ import Foundation
 /// **cancellation-safe**: a consumer whose task is cancelled while suspended is
 /// resumed with `CancellationError` rather than leaking the continuation (which
 /// would trap on deallocation). Buffers when the consumer isn't waiting.
-final class STTResultChannel: @unchecked Sendable {
+@_spi(StreamingTransport) public final class STTResultChannel: @unchecked Sendable {
     private let lock = NSLock()
     private var queue: [StreamingSTTResult] = []
+    private var recordingID: UInt64 = 0
     private var finished = false
     private var failure: Error?
     private var waiter: CheckedContinuation<StreamingSTTResult?, Error>?
 
+    public init() {}
+
+    /// Commit a reset before waking its caller. A result already handed to
+    /// a suspended consumer is checked again when that consumer resumes.
+    public func advanceRecording() {
+        lock.withLock {
+            recordingID += 1
+            queue.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Stamp an unstamped result at the point of publication. The producer
+    /// serializes publication with reset (or with ack handling on a WebSocket).
+    public func yieldForCurrentRecording(_ result: StreamingSTTResult) {
+        let id = lock.withLock { recordingID }
+        yield(result.forRecording(id))
+    }
+
     /// Hand a result to a waiting `receive()`, or buffer it. No-op after finish.
     func yield(_ result: StreamingSTTResult) {
         lock.lock()
-        if finished {
+        if finished || (result.recordingID ?? 0) != recordingID {
             lock.unlock()
             return
         }
@@ -33,7 +52,7 @@ final class STTResultChannel: @unchecked Sendable {
 
     /// End the stream — `nil` is a clean close, otherwise the error surfaces from
     /// `receive()`. Idempotent.
-    func finish(throwing error: Error? = nil) {
+    public func finish(throwing error: Error? = nil) {
         lock.lock()
         if finished {
             lock.unlock()
@@ -59,7 +78,16 @@ final class STTResultChannel: @unchecked Sendable {
     ///
     /// The lock is only touched from the synchronous helpers below — never
     /// directly in this `async` body (`NSLock` is `noasync`).
-    func receive() async throws -> StreamingSTTResult? {
+    public func receive() async throws -> StreamingSTTResult? {
+        while let result = try await nextResult() {
+            if lock.withLock({ (result.recordingID ?? 0) == recordingID }) {
+                return result
+            }
+        }
+        return nil
+    }
+
+    private func nextResult() async throws -> StreamingSTTResult? {
         switch dequeueOrSuspend() {
         case .value(let result):
             return result

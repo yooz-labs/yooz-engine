@@ -14,6 +14,7 @@ final class XPCSTTStreamSession: STTStreamSession, @unchecked Sendable {
     private let streamID: String
     private let connection: NSXPCConnection
     private let channel = STTResultChannel()
+    private let operations = StreamOperationQueue()
 
     init(streamID: String, connection: NSXPCConnection) {
         self.streamID = streamID
@@ -21,6 +22,11 @@ final class XPCSTTStreamSession: STTStreamSession, @unchecked Sendable {
     }
 
     func sendAudio(_ samples: [Float]) async throws {
+        try Task.checkCancellation()
+        try await operations.enqueue { [self] in send(samples) }.value
+    }
+
+    private func send(_ samples: [Float]) {
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         let channel = self.channel
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
@@ -34,37 +40,39 @@ final class XPCSTTStreamSession: STTStreamSession, @unchecked Sendable {
     }
 
     func resetSession(context: STTContext?) async throws {
+        try Task.checkCancellation()
+        try await operations.enqueue { [self] in try await performReset(context: context) }.value
+    }
+
+    private func performReset(context: STTContext?) async throws {
         let contextData = try context.map { try JSONEncoder().encode($0) }
         let state = SendState<Void>()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                guard state.register(continuation) else { return }
-                let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+        let channel = self.channel
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            guard state.register(continuation) else { return }
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
+            }
+            guard let service = proxy as? YoozEngineXPCProtocol else {
+                state.resume(.failure(YoozEngineError.engineNotReachable))
+                return
+            }
+            service.resetStream(streamID: streamID, contextData: contextData) { error in
+                if let error {
                     state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
-                }
-                guard let service = proxy as? YoozEngineXPCProtocol else {
-                    state.resume(.failure(YoozEngineError.engineNotReachable))
-                    return
-                }
-                service.resetStream(streamID: streamID, contextData: contextData) { error in
-                    if let error {
-                        state.resume(.failure(XPCErrorBridge.toYoozEngineError(error)))
-                    } else {
-                        state.resume(.success(()))
-                    }
+                } else {
+                    channel.advanceRecording()
+                    state.resume(.success(()))
                 }
             }
-        } onCancel: {
-            state.cancel()
         }
     }
 
     func close() {
-        // Ask the service to finalize; it delivers the final result and then a
-        // finish callback. The router routes both here and unregisters this
-        // session on finish — so DON'T unregister or finish the channel here, or
-        // the final result would be dropped (the consumer's receive() would hang).
-        (connection.remoteObjectProxy as? YoozEngineXPCProtocol)?.closeStream(streamID: streamID)
+        // Preserve the final result and order close behind an in-flight reset.
+        operations.enqueue { [self] in
+            (connection.remoteObjectProxy as? YoozEngineXPCProtocol)?.closeStream(streamID: streamID)
+        }
     }
 
     // MARK: - Called by XPCStreamClient (the callback router)

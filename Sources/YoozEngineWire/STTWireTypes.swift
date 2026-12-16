@@ -434,14 +434,17 @@ public struct STTStreamResetRequest: Codable, Sendable, Equatable {
 
     public let type: String
     public let context: STTContext?
+    /// Optional correlation ID echoed by newer WebSocket servers in reset replies.
+    public let resetID: UUID?
 
-    public init(context: STTContext? = nil) {
+    public init(context: STTContext? = nil, resetID: UUID? = nil) {
         self.type = Self.expectedType
         self.context = context
+        self.resetID = resetID
     }
 
     private enum CodingKeys: String, CodingKey {
-        case type, context
+        case type, context, resetID
     }
 
     public init(from decoder: Decoder) throws {
@@ -456,12 +459,14 @@ public struct STTStreamResetRequest: Codable, Sendable, Equatable {
         }
         self.type = Self.expectedType
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+        self.resetID = try container.decodeIfPresent(UUID.self, forKey: .resetID)
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(Self.expectedType, forKey: .type)
         try container.encodeIfPresent(context, forKey: .context)
+        try container.encodeIfPresent(resetID, forKey: .resetID)
     }
 }
 

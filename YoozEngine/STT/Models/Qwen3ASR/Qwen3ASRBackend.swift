@@ -2,6 +2,7 @@
 
 import Foundation
 import os.log
+import YoozEngineWire
 
 /// Singleton actor wrapping the `Qwen3ASRPipeline` so the engine
 /// can hold one pipeline instance alive across many HTTP requests.
@@ -83,11 +84,12 @@ public actor Qwen3ASRBackend {
 
     /// Run the batch transcribe path. Throws
     /// `Qwen3ASRError.pipelineNotLoaded` if `ensureLoaded` hasn't been
-    /// called yet.
+    /// called yet. Context is reserved for the contextual decoder.
     public func transcribe(
         pcm: [Float],
         language: String? = nil,
-        maxNewTokens: Int = 8_192
+        maxNewTokens: Int = 8_192,
+        context _: STTContext? = nil
     ) throws -> Qwen3ASRTranscription {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded

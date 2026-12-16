@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import YoozEngineClient
+@_spi(StreamingTransport) @testable import YoozEngineClient
 
 /// Unit tests for the cancellation-safe streaming channel.
 final class STTResultChannelTests: XCTestCase {
@@ -16,6 +16,16 @@ final class STTResultChannelTests: XCTestCase {
         let second = try await channel.receive()
         XCTAssertEqual(first?.text, "a")
         XCTAssertEqual(second?.text, "b")
+    }
+
+    func testRecordingBoundaryDropsBufferedAndLateResults() async throws {
+        let channel = STTResultChannel()
+        channel.yield(partial("buffered A").forRecording(0))
+        channel.advanceRecording()
+        channel.yield(partial("late A").forRecording(0))
+        channel.yield(partial("B").forRecording(1))
+        let result = try await channel.receive()
+        XCTAssertEqual(result?.text, "B")
     }
 
     func testFinishEndsStreamWithNil() async throws {

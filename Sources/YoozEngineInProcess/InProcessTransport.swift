@@ -657,7 +657,8 @@ public final class InProcessTransport: EngineTransport {
         if arguments.aligned {
             let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
                 samples: arguments.samples,
-                mode: mode
+                mode: mode,
+                context: arguments.context
             )
             let tokens = result.tokens.map {
                 SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end)
@@ -678,7 +679,8 @@ public final class InProcessTransport: EngineTransport {
 
         let result = await YoozSTTEngine.shared.batchTranscribe(
             samples: arguments.samples,
-            mode: mode
+            mode: mode,
+            context: arguments.context
         )
         let response = SDKTranscriptionResult(
             text: result.text,
@@ -860,7 +862,8 @@ public final class InProcessTransport: EngineTransport {
             do {
                 result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
                     samples: arguments.samples,
-                    language: language
+                    language: language,
+                    context: arguments.context
                 )
             } catch {
                 throw Self.mapQwen3Error(error)

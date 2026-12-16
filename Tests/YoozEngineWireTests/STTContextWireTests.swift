@@ -211,7 +211,7 @@ final class STTContextWireTests: XCTestCase {
 
     func testSTTStreamResetRequestRoundTripAndNilOmission() throws {
         let ctx = STTContext(hotwords: ["Hummingbird"], domainHint: "code_editor", sessionGeneration: 10)
-        let populated = STTStreamResetRequest(context: ctx)
+        let populated = STTStreamResetRequest(context: ctx, resetID: UUID())
         let encodedPopulated = try JSONEncoder().encode(populated)
         let decodedPopulated = try JSONDecoder().decode(STTStreamResetRequest.self, from: encodedPopulated)
         XCTAssertEqual(decodedPopulated, populated)
