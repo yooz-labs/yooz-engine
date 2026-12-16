@@ -442,14 +442,25 @@ public enum Qwen3ASRContextPromptBuilder {
         public let transcriptTokenCount: Int
     }
 
-    /// Tokenize a string into lowercased alphanumeric/Unicode word tokens
-    /// (preserving Persian ZWNJ inside words).
+    /// Tokenize a string into lowercased alphanumeric/Unicode word tokens,
+    /// splitting on Persian ZWNJ (U+200C) and folding Arabic/Persian kaf/yeh
+    /// variants (`ي`->`ی`, `ك`->`ک`) so ZWNJ-spaced or script-variant echoes
+    /// still match injected hotwords.
     private static func normalizedWordTokens(_ text: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         for scalar in text.lowercased().unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) || scalar == "\u{200C}" {
-                current.unicodeScalars.append(scalar)
+            let normalizedScalar: UnicodeScalar
+            switch scalar.value {
+            case 0x064A: // ARABIC LETTER YEH -> FARSI YEH
+                normalizedScalar = "\u{06CC}"
+            case 0x0643: // ARABIC LETTER KAF -> KEHEH
+                normalizedScalar = "\u{06A9}"
+            default:
+                normalizedScalar = scalar
+            }
+            if CharacterSet.alphanumerics.contains(normalizedScalar) {
+                current.unicodeScalars.append(normalizedScalar)
             } else if !current.isEmpty {
                 tokens.append(current)
                 current.removeAll(keepingCapacity: true)
@@ -629,15 +640,17 @@ public enum Qwen3ASRContextPromptBuilder {
         let similarity = characterBigramDice(condJoined, uncondJoined)
 
         // Suspected echo on silence/breathing where unconditioned heard an
-        // unrelated 1-2 word noise filler (e.g. "The." vs "ClickHouse." or
-        // "Vocabulary: 1. ClickHouse" or "Domain: engineering.").
-        if uncondTokens.count <= 2 && similarity < 0.25 {
+        // unrelated 1-2 word noise filler (e.g. "The." vs "ClickHouse.",
+        // "این." vs "کیشیناو." which share a single accidental bigram "ین"
+        // for Dice = 0.25, or "Vocabulary: 1. ClickHouse" / "Domain: ...").
+        // Genuine 1-word contextual fixes remain well above 0.35 (typically >= 0.50).
+        if uncondTokens.count <= 2 && similarity < 0.35 {
             return .useUnconditioned
         }
         // Multi-term prompt echo where unconditioned heard either a tiny filler
         // or a semantically unrelated utterance.
         if suspicion.matchedTermCount >= 2 && suspicion.promptTokenCoverage >= 0.50 {
-            if uncondTokens.count <= 2 || similarity < 0.25 {
+            if uncondTokens.count <= 2 || similarity < 0.35 {
                 return .useUnconditioned
             }
         }

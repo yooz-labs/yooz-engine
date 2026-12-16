@@ -28,6 +28,15 @@ import Qwen3ASRMelFrontend
 /// 6. Empty-audio / digital-silence 0-prompt-echo guarantee on live Qwen3-ASR weights.
 final class Qwen3ASRContextPromptTests: XCTestCase {
 
+    private static var checkpoint06BDir: URL {
+        URL(
+            fileURLWithPath:
+                "/Volumes/S1/yooz/research/issue-12/models/hf_cache/hub/"
+                + "models--mlx-community--Qwen3-ASR-0.6B-4bit/snapshots/"
+                + "313d850181767edf09f00a9c289becca70e58cd0"
+        )
+    }
+
     private static var checkpoint17BDir: URL {
         URL(
             fileURLWithPath:
@@ -39,6 +48,10 @@ final class Qwen3ASRContextPromptTests: XCTestCase {
 
     private static var contextBenchAudioDir: URL {
         URL(fileURLWithPath: "/Volumes/S1/yooz/stt-test-data/context-bench-v1/audio/dev")
+    }
+
+    private static var contextBenchHoldoutAudioDir: URL {
+        URL(fileURLWithPath: "/Volumes/S1/yooz/stt-test-data/context-bench-v1/audio/holdout")
     }
 
     private actor Cache {
@@ -873,6 +886,176 @@ final class Qwen3ASRContextPromptTests: XCTestCase {
             ),
             .keepConditioned
         )
+    }
+
+    func testPersianEmptyAudioEchoGuardRegression() {
+        // 1) Regression for ENG-302 holdout_sil_03 (0.6B Persian room-tone silence):
+        // Conditioned echoed hotword #1 ("کیشیناو.") while unconditioned heard
+        // unrelated 1-word filler ("این."). They share one accidental bigram ("ین"),
+        // giving Dice = 2 / (6 + 2) = 0.25; guard must reject the echo.
+        let holdoutSilPrompt = Qwen3ASRContextPromptResult(
+            systemContent: "Vocabulary:\n1. کیشیناو\n2. آمازون\n3. آتن\n4. بیزانس\n5. مولداوی",
+            includedTerms: ["کیشیناو", "آمازون", "آتن", "بیزانس", "مولداوی"],
+            includedDomainHint: nil,
+            rejectedTermCount: 0,
+            truncatedTermCount: 0,
+            tokenCount: 28,
+            suppressedForSilence: false
+        )
+        let holdoutSilSuspicion = Qwen3ASRContextPromptBuilder.assessEchoSuspicion(
+            transcript: "کیشیناو.",
+            promptResult: holdoutSilPrompt
+        )
+        XCTAssertTrue(holdoutSilSuspicion.isSuspected)
+        XCTAssertEqual(holdoutSilSuspicion.matchedTermCount, 1)
+        XCTAssertEqual(
+            Qwen3ASRContextPromptBuilder.decideEchoFallback(
+                suspicion: holdoutSilSuspicion,
+                conditionedText: "کیشیناو.",
+                unconditionedText: "این."
+            ),
+            .useUnconditioned
+        )
+
+        // 2) Regression for Persian ZWNJ-split multi-term breathing echo
+        // (dev_breath_fa_01): prompt used ZWNJ ("فست‌ای‌پی‌آی") while model emitted
+        // spaces ("فست‌ای پی آی") and unconditioned hit a degenerate repetition loop.
+        let persianFastAPI = "فست\u{200C}ای\u{200C}پی\u{200C}آی"
+        let zwnjPrompt = Qwen3ASRContextPromptResult(
+            systemContent: "Vocabulary:\n1. ونکوور\n2. \(persianFastAPI)\n3. آستین\n4. سیاتل",
+            includedTerms: ["ونکوور", persianFastAPI, "آستین", "سیاتل"],
+            includedDomainHint: nil,
+            rejectedTermCount: 0,
+            truncatedTermCount: 0,
+            tokenCount: 24,
+            suppressedForSilence: false
+        )
+        let zwnjEcho = Qwen3ASRContextPromptBuilder.assessEchoSuspicion(
+            transcript: "و نکوور فست\u{200C}ای پی آی، آستین، سیاتل.",
+            promptResult: zwnjPrompt
+        )
+        XCTAssertTrue(zwnjEcho.isSuspected)
+        XCTAssertGreaterThanOrEqual(zwnjEcho.matchedTermCount, 2)
+        XCTAssertEqual(
+            Qwen3ASRContextPromptBuilder.decideEchoFallback(
+                suspicion: zwnjEcho,
+                conditionedText: "و نکوور فست\u{200C}ای پی آی، آستین، سیاتل.",
+                unconditionedText: "خیلی خیلی خیلی خیلی خیلی خیلی خیلی"
+            ),
+            .useEmpty
+        )
+
+        // 3) Genuine Persian 1-word contextual speech ("تهران." vs "تقران.",
+        // Dice = 0.50; and Arabic/Persian yeh variant "بالي." vs "بالی.") is preserved.
+        let persianSpeechPrompt = Qwen3ASRContextPromptResult(
+            systemContent: "Vocabulary:\n1. تهران\n2. بالی",
+            includedTerms: ["تهران", "بالی"],
+            includedDomainHint: nil,
+            rejectedTermCount: 0,
+            truncatedTermCount: 0,
+            tokenCount: 12,
+            suppressedForSilence: false
+        )
+        let tehranSuspicion = Qwen3ASRContextPromptBuilder.assessEchoSuspicion(
+            transcript: "تهران.",
+            promptResult: persianSpeechPrompt
+        )
+        XCTAssertTrue(tehranSuspicion.isSuspected)
+        XCTAssertEqual(
+            Qwen3ASRContextPromptBuilder.decideEchoFallback(
+                suspicion: tehranSuspicion,
+                conditionedText: "تهران.",
+                unconditionedText: "تقران."
+            ),
+            .keepConditioned
+        )
+        let yehVariantSuspicion = Qwen3ASRContextPromptBuilder.assessEchoSuspicion(
+            transcript: "بالي.",
+            promptResult: persianSpeechPrompt
+        )
+        XCTAssertTrue(yehVariantSuspicion.isSuspected)
+        XCTAssertEqual(
+            Qwen3ASRContextPromptBuilder.decideEchoFallback(
+                suspicion: yehVariantSuspicion,
+                conditionedText: "بالي.",
+                unconditionedText: "بالی."
+            ),
+            .keepConditioned
+        )
+    }
+
+    func testPersianEmptyAudioZeroPromptEchoLive() async throws {
+        try Qwen3ASRTestEnvironment.skipUnlessSafeForTCC()
+        let sil03URL = Self.contextBenchHoldoutAudioDir.appendingPathComponent("holdout_sil_03.wav")
+        let breath06URL = Self.contextBenchHoldoutAudioDir.appendingPathComponent("holdout_breath_06.wav")
+        let weights06B = Self.checkpoint06BDir.appendingPathComponent("model.safetensors")
+        let tok17B = Self.checkpoint17BDir.appendingPathComponent("tokenizer.json")
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: sil03URL.path)
+                && FileManager.default.fileExists(atPath: weights06B.path)
+                && FileManager.default.fileExists(atPath: tok17B.path),
+            "0.6B weights or Persian holdout empty-audio clip not available"
+        )
+
+        // Stage a temporary 0.6B directory with the mirrored tokenizer.json (identical BPE).
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen3-06b-fa-echo-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stageDir) }
+
+        for entry in try FileManager.default.contentsOfDirectory(
+            at: Self.checkpoint06BDir,
+            includingPropertiesForKeys: nil
+        ) {
+            let dst = stageDir.appendingPathComponent(entry.lastPathComponent)
+            try FileManager.default.createSymbolicLink(at: dst, withDestinationURL: entry.resolvingSymlinksInPath())
+        }
+        let stagedTok = stageDir.appendingPathComponent("tokenizer.json")
+        if !FileManager.default.fileExists(atPath: stagedTok.path) {
+            try FileManager.default.createSymbolicLink(at: stagedTok, withDestinationURL: tok17B.resolvingSymlinksInPath())
+        }
+
+        let pipeline06B = try await Qwen3ASRPipeline.load(from: stageDir)
+        let cfg06B = Qwen3ASRContextPromptConfig(
+            enabled: true,
+            style: .rankedEntityList,
+            maxHotwords: 10,
+            maxPromptTokens: 64
+        )
+
+        let sil03PCM = try Self.loadWAV(sil03URL)
+        let sil03Terms = ["کیشیناو", "آمازون", "آتن", "بیزانس", "مولداوی", "اسکندریه", "موساسور", "پاریس"]
+        let sil03Out = try pipeline06B.transcribe(
+            pcm: sil03PCM,
+            language: "Persian",
+            maxNewTokens: 64,
+            context: STTContext(hotwords: sil03Terms, domainHint: "general"),
+            contextPromptConfig: cfg06B
+        )
+        for term in sil03Terms {
+            XCTAssertFalse(
+                sil03Out.text.contains(term),
+                "0.6B Persian prompt echo '\(term)' on holdout_sil_03.wav: '\(sil03Out.text)'"
+            )
+        }
+
+        if FileManager.default.fileExists(atPath: breath06URL.path) {
+            let breathPCM = try Self.loadWAV(breath06URL)
+            let breathTerms = ["افلاطون", "سقراط", "ونیز", "اسکندریه", "رنسانس", "آتن", "آمازون", "وین"]
+            let breathOut = try pipeline06B.transcribe(
+                pcm: breathPCM,
+                language: "Persian",
+                maxNewTokens: 64,
+                context: STTContext(hotwords: breathTerms, domainHint: "general"),
+                contextPromptConfig: cfg06B
+            )
+            for term in breathTerms {
+                XCTAssertFalse(
+                    breathOut.text.contains(term),
+                    "0.6B Persian prompt echo '\(term)' on holdout_breath_06.wav: '\(breathOut.text)'"
+                )
+            }
+        }
     }
 
     func testContextualOneWordRealSpeechPreservedLive() async throws {
