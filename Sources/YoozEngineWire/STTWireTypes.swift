@@ -195,13 +195,100 @@ public struct STTLoadRequest: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Contextual biasing metadata
+
+/// Optional per-request / per-session contextual biasing metadata for STT
+/// (engine#320, Epic 2 E2.4a).
+///
+/// Privacy: `CustomStringConvertible` and `CustomDebugStringConvertible`
+/// intentionally redact all raw vocabulary terms and domain hints so
+/// accidental string interpolation or debug dumps never leak user vocabulary
+/// into logs.
+public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    /// Maximum number of hotword terms retained by ``validated()``.
+    public static let maxHotwords = 50
+    /// Maximum character count per hotword term retained by ``validated()``.
+    public static let maxHotwordLength = 40
+
+    /// Optional list of domain/user terms to bias recognition toward.
+    /// Use ``validated()`` to enforce the 50-term / 40-char cap.
+    public let hotwords: [String]?
+    /// Optional coarse domain hint (e.g. `"code_editor"`, `"terminal"`, `"prose"`).
+    public let domainHint: String?
+    /// Monotonic session generation counter used to bind fresh context on
+    /// prewarmed streams and reject stale context across recording boundaries.
+    public let sessionGeneration: UInt64?
+
+    public init(
+        hotwords: [String]? = nil,
+        domainHint: String? = nil,
+        sessionGeneration: UInt64? = nil
+    ) {
+        self.hotwords = hotwords
+        self.domainHint = domainHint
+        self.sessionGeneration = sessionGeneration
+    }
+
+    /// Returns a sanitized copy with `hotwords` trimmed of surrounding
+    /// whitespace, empty terms dropped, each term capped at
+    /// ``maxHotwordLength`` (40) characters, and the list capped at
+    /// ``maxHotwords`` (50) terms. Returns `nil` for `hotwords` if the input
+    /// was `nil` or no non-empty terms remain.
+    public func validated() -> STTContext {
+        let sanitizedHotwords: [String]? = hotwords.flatMap { terms in
+            var result: [String] = []
+            result.reserveCapacity(min(terms.count, Self.maxHotwords))
+            for raw in terms {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                result.append(String(trimmed.prefix(Self.maxHotwordLength)))
+                if result.count >= Self.maxHotwords {
+                    break
+                }
+            }
+            return result.isEmpty ? nil : result
+        }
+        return STTContext(
+            hotwords: sanitizedHotwords,
+            domainHint: domainHint,
+            sessionGeneration: sessionGeneration
+        )
+    }
+
+    /// Redacted summary: counts and generation only, never raw vocabulary.
+    public var description: String {
+        let count = hotwords?.count ?? 0
+        let gen = sessionGeneration.map(String.init) ?? "nil"
+        return "STTContext(hotwords: \(count), gen: \(gen))"
+    }
+
+    /// Redacted debug summary: identical to ``description`` so debug logs
+    /// never leak raw vocabulary.
+    public var debugDescription: String {
+        description
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hotwords
+        case domainHint
+        case sessionGeneration
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(hotwords, forKey: .hotwords)
+        try container.encodeIfPresent(domainHint, forKey: .domainHint)
+        try container.encodeIfPresent(sessionGeneration, forKey: .sessionGeneration)
+    }
+}
+
 /// Request body for `POST /v1/stt/batch`.
 ///
 /// `language`/`mode` are non-optional with decode-side defaults (`"en"` /
 /// `"normal"`) — same transport-parity-by-construction rationale as
-/// `STTLoadRequest`. `aligned` stays a true optional: absence means "no
-/// alignment", and it is omitted on encode so pre-#34 servers see
-/// byte-identical traffic.
+/// `STTLoadRequest`. `aligned` and `context` stay true optionals: absence
+/// means unset, and both are omitted on encode when `nil` so legacy
+/// clients/servers see byte-identical traffic.
 public struct BatchSTTRequest: Codable, Sendable, Equatable {
     public let samples: [Float]
     public let language: String
@@ -209,16 +296,26 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
     /// Opt-in flag for per-token alignment in the response. Omitted on the
     /// wire when `nil` so old clients/servers stay byte-identical.
     public let aligned: Bool?
+    /// Optional per-request contextual biasing metadata (engine#320).
+    /// Omitted on the wire when `nil` for legacy JSON compatibility.
+    public let context: STTContext?
 
-    public init(samples: [Float], language: String = "en", mode: String = "normal", aligned: Bool? = nil) {
+    public init(
+        samples: [Float],
+        language: String = "en",
+        mode: String = "normal",
+        aligned: Bool? = nil,
+        context: STTContext? = nil
+    ) {
         self.samples = samples
         self.language = language
         self.mode = mode
         self.aligned = aligned
+        self.context = context
     }
 
     private enum CodingKeys: String, CodingKey {
-        case samples, language, mode, aligned
+        case samples, language, mode, aligned, context
     }
 
     public init(from decoder: Decoder) throws {
@@ -227,6 +324,96 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
         self.aligned = try container.decodeIfPresent(Bool.self, forKey: .aligned)
+        self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(samples, forKey: .samples)
+        try container.encode(language, forKey: .language)
+        try container.encode(mode, forKey: .mode)
+        try container.encodeIfPresent(aligned, forKey: .aligned)
+        try container.encodeIfPresent(context, forKey: .context)
+    }
+}
+
+// MARK: - Streaming control payloads
+
+/// Wire payload for starting/configuring a streaming STT session
+/// (e.g. the initial `"config"` frame on `/v1/stt/stream`, engine#320).
+///
+/// `context` is optional and omitted on encode when `nil` so legacy stream
+/// endpoints see byte-identical `"config"` frames.
+public struct STTStreamStartRequest: Codable, Sendable, Equatable {
+    public let type: String
+    public let language: String
+    public let mode: String
+    public let context: STTContext?
+
+    public init(
+        type: String = "config",
+        language: String = "en",
+        mode: String = "normal",
+        context: STTContext? = nil
+    ) {
+        self.type = type
+        self.language = language
+        self.mode = mode
+        self.context = context
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, language, mode, context
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decodeIfPresent(String.self, forKey: .type) ?? "config"
+        self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
+        self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
+        self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        try container.encode(language, forKey: .language)
+        try container.encode(mode, forKey: .mode)
+        try container.encodeIfPresent(context, forKey: .context)
+    }
+}
+
+/// Wire payload for resetting a live/prewarmed streaming STT session and
+/// optionally binding fresh per-recording ``STTContext`` (engine#320).
+///
+/// Passing `context: nil` clears any previously bound context so prewarmed
+/// streams never bleed vocabulary across recordings.
+public struct STTStreamResetRequest: Codable, Sendable, Equatable {
+    public let type: String
+    public let context: STTContext?
+
+    public init(
+        type: String = "reset",
+        context: STTContext? = nil
+    ) {
+        self.type = type
+        self.context = context
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, context
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decodeIfPresent(String.self, forKey: .type) ?? "reset"
+        self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        try container.encodeIfPresent(context, forKey: .context)
     }
 }
 
