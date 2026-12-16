@@ -5,7 +5,7 @@ use yooz_text_cleanup::{
     tokenize_with_pos_heuristic, uniffi_yooz_text_cleanup_fn_func_correct_grammar_full,
     uniffi_yooz_text_cleanup_fn_func_correct_grammar_full_simple,
     uniffi_yooz_text_cleanup_fn_func_correct_with_programmatic_rules, Category, Language, POSTag,
-    UniFfiTag,
+    POSToken, UniFfiTag,
 };
 
 fn lower<T: Lower<UniFfiTag, FfiType = RustBuffer>>(value: T) -> RustBuffer {
@@ -41,9 +41,13 @@ fn correct_full_simple(input: &str, categories: Vec<Category>) -> String {
 }
 
 fn correct_programmatic(input: &str) -> String {
+    correct_programmatic_with_tokens(input, tokenize_with_pos_heuristic(input))
+}
+
+fn correct_programmatic_with_tokens(input: &str, tokens: Vec<POSToken>) -> String {
     let mut status = RustCallStatus::default();
     let result = uniffi_yooz_text_cleanup_fn_func_correct_with_programmatic_rules(
-        lower(tokenize_with_pos_heuristic(input)),
+        lower(tokens),
         lower(input.to_owned()),
         &mut status,
     );
@@ -127,4 +131,155 @@ fn heuristic_tokens_slice_the_original_utf8() {
 fn unicode_punctuation_remains_a_matching_boundary() {
     assert_eq!(correct_programmatic("twenty … five items"), "20 … five items");
     assert_eq!(correct_programmatic("we … we did it"), "we … we did it");
+    assert_eq!(correct_programmatic("we … … waited"), "we … … waited");
+    assert_eq!(correct_programmatic("we — — waited"), "we — — waited");
+    assert_eq!(correct_programmatic("é é"), "é é");
+}
+
+#[test]
+fn explicit_number_tags_survive_the_programmatic_ffi() {
+    let tokens = vec![
+        POSToken::new("75".into(), POSTag::Number, 0, 2),
+        POSToken::new("point".into(), POSTag::Noun, 3, 8),
+        POSToken::new("8".into(), POSTag::Number, 9, 10),
+    ];
+    assert_eq!(correct_programmatic_with_tokens("75 point 8", tokens), "75.8");
+}
+
+#[test]
+fn dash_matrix_preserves_protected_text_and_is_idempotent() {
+    let classes: &[(&str, &[(&str, &str)])] = &[
+        ("CLI flags and separators", &[
+            ("run -v", "run -v"),
+            ("run -v -v", "run -v -v"),
+            ("git log --oneline", "git log --oneline"),
+            ("--", "--"),
+            ("foo -- bar", "foo -- bar"),
+            ("cmd --pre - order", "cmd --pre - order"),
+            ("end -to - end", "end -to - end"),
+        ]),
+        ("signs", &[
+            ("is -5", "is -5"),
+            ("(-5)", "(-5)"),
+            ("x = -5", "x = -5"),
+            ("-3.5°C", "-3.5°C"),
+            ("is –5", "is –5"),
+            ("is —5", "is —5"),
+        ]),
+        ("arithmetic", &[
+            ("5 - 10 = -5", "5 - 10 = -5"),
+            ("10 - 10 = 0", "10 - 10 = 0"),
+            ("5 - 10 kg", "5 - 10 kg"),
+            ("x - y", "x - y"),
+            ("x - it multiplies y", "x - it multiplies y"),
+            ("1e-5", "1e-5"),
+        ]),
+        ("identifiers", &[
+            ("8-bit COVID-19 C-130 UTF-8 M4-Pro", "8-bit COVID-19 C-130 UTF-8 M4-Pro"),
+            ("COVID–19 and M4—Pro", "COVID–19 and M4—Pro"),
+            ("pre - build_id", "pre - build_id"),
+            ("pages 5 - 10-bit", "pages 5 - 10-bit"),
+        ]),
+        ("lists", &[
+            ("- 5 items", "- 5 items"),
+            ("- first item", "- first item"),
+            ("  - item\n  - another item", "  - item\n  - another item"),
+            ("read pre\r\n- order now", "read pre\r\n- order now"),
+        ]),
+        ("ambiguous pairs", &[
+            ("Monday - Friday", "Monday - Friday"),
+            ("Monday – Friday", "Monday – Friday"),
+            ("red - blue", "red - blue"),
+            ("red — blue gradient", "red — blue gradient"),
+            ("walk over - there", "walk over - there"),
+        ]),
+        ("lexical compounds", &[
+            ("Self – driving car", "Self-driving car"),
+            ("well — known fact", "well-known fact"),
+            ("a non- profit.", "a non-profit."),
+            ("full - time", "full-time"),
+            ("pre; - order", "pre; - order"),
+        ]),
+        ("multi-hyphen compounds", &[
+            ("end - to - end", "end-to-end"),
+            ("end-to — end", "end-to-end"),
+            ("state – of-the — art.", "state-of-the-art."),
+        ]),
+        ("number compounds", &[
+            ("seventy – six", "76"),
+            ("forty — two minutes", "42 minutes"),
+            ("a one - year term", "a one-year term"),
+            ("a ten - minute break", "a ten-minute break"),
+        ]),
+        ("explicit numeric ranges", &[
+            ("pages 5 - 10", "pages 5–10"),
+            ("lines 12 — 15.", "lines 12–15."),
+            ("pages 5 — 10 = -5", "pages 5 — 10 = -5"),
+        ]),
+        ("clock ranges", &[
+            ("9:00 – 5:00", "9:00–5:00"),
+            ("(09:30 - 17:00), please", "(09:30–17:00), please"),
+            ("9:00 - 5:00 = 4:00", "9:00 - 5:00 = 4:00"),
+            ("99:00 - 5:00", "99:00 - 5:00"),
+        ]),
+        ("prose and UTF-8 spans", &[
+            ("He went home - and never came back", "He went home — and never came back"),
+            ("It failed—but we tried again", "It failed — but we tried again"),
+            ("We left—the rain was heavy", "We left — the rain was heavy"),
+            ("We tried\t–\u{2003}it worked.", "We tried — it worked."),
+            ("🧪 café\u{301}\tself — driving\nread pages 5 - 10", "🧪 café\u{301}\tself-driving\nread pages 5–10"),
+            ("we — — waited", "we — — waited"),
+        ]),
+    ];
+    for (class, cases) in classes {
+        for (input, expected) in *cases {
+            let result = correct_programmatic(input);
+            assert_eq!(result, *expected, "{class}: {input:?}");
+            assert_eq!(correct_programmatic(&result), result, "{class}: {input:?}");
+            // The full grammar path joins tokens with spaces before checking dashes.
+            if input == expected && !input.contains(['\r', '\n']) {
+                assert_eq!(
+                    correct_full_simple(input, Category::all()),
+                    *input,
+                    "{class}: {input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn suspended_hyphens_are_preserved() {
+    let cases = ["short- and long-term", "pre- and post-war"];
+    assert_eq!(cases.map(correct_programmatic), cases);
+    assert_eq!(
+        cases.map(|input| correct_full_simple(input, Category::all())),
+        cases
+    );
+}
+
+#[test]
+fn protections_apply_to_every_dash_in_a_compound_chain() {
+    let cases = [
+        "cmd --end - to - end",
+        "end - to -end",
+        "end- to - end",
+        "end - to —end",
+        "end - to - end = 0",
+        "state - of - the - art + 1",
+    ];
+    assert_eq!(cases.map(correct_programmatic), cases);
+    assert_eq!(
+        cases.map(|input| correct_full_simple(input, Category::all())),
+        cases
+    );
+}
+
+#[test]
+fn grammar_pass_tightens_spoken_numbers_before_conversion() {
+    let input = "seventy – six";
+    let tightened = correct_full_simple(input, vec![Category::Grammar]);
+    assert_eq!(tightened, "seventy-six");
+    assert_eq!(correct_full_simple(&tightened, vec![Category::Grammar]), tightened);
+    assert_eq!(correct_full_simple(input, Category::all()), "76");
 }
