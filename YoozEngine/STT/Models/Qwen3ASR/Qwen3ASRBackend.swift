@@ -32,10 +32,33 @@ public actor Qwen3ASRBackend {
 
     private var pipeline: Qwen3ASRPipeline?
     private var loadedDirectory: URL?
+    private var contextPromptConfig: Qwen3ASRContextPromptConfig = .fromEnvironment()
 
     private init() {}
 
     // MARK: - Public surface
+
+    /// Runtime kill-switch for `STTContext` prompt conditioning.
+    public var qwenContextPromptingEnabled: Bool {
+        contextPromptConfig.enabled
+    }
+
+    /// Current context prompt conditioning configuration.
+    public var currentContextPromptConfig: Qwen3ASRContextPromptConfig {
+        contextPromptConfig
+    }
+
+    /// Toggle `STTContext` prompt conditioning at runtime.
+    public func setContextPromptingEnabled(_ enabled: Bool) {
+        contextPromptConfig.enabled = enabled
+        pipeline?.contextPromptConfig = contextPromptConfig
+    }
+
+    /// Update the full context prompt conditioning configuration at runtime.
+    public func setContextPromptConfig(_ config: Qwen3ASRContextPromptConfig) {
+        contextPromptConfig = config
+        pipeline?.contextPromptConfig = config
+    }
 
     /// Whether the backend has a pipeline loaded and ready to call.
     public var isLoaded: Bool {
@@ -54,8 +77,7 @@ public actor Qwen3ASRBackend {
     public func ensureLoaded(modelDir: URL) async throws {
         if pipeline != nil,
            let loadedDirectory,
-           loadedDirectory.standardizedFileURL == modelDir.standardizedFileURL
-        {
+           loadedDirectory.standardizedFileURL == modelDir.standardizedFileURL {
             return
         }
 
@@ -76,7 +98,10 @@ public actor Qwen3ASRBackend {
         }
 
         logger.info("Loading Qwen3-ASR pipeline from \(modelDir.path, privacy: .public)")
-        let loaded = try await Qwen3ASRPipeline.load(from: modelDir)
+        let loaded = try await Qwen3ASRPipeline.load(
+            from: modelDir,
+            contextPromptConfig: contextPromptConfig
+        )
         self.pipeline = loaded
         self.loadedDirectory = modelDir
         logger.info("Qwen3-ASR pipeline ready")
@@ -84,12 +109,13 @@ public actor Qwen3ASRBackend {
 
     /// Run the batch transcribe path. Throws
     /// `Qwen3ASRError.pipelineNotLoaded` if `ensureLoaded` hasn't been
-    /// called yet. Context is reserved for the contextual decoder.
+    /// called yet. When `qwenContextPromptingEnabled` is true, sanitized
+    /// `context` is conditioned via guarded `systemContent`.
     public func transcribe(
         pcm: [Float],
         language: String? = nil,
         maxNewTokens: Int = 8_192,
-        context _: STTContext? = nil
+        context: STTContext? = nil
     ) throws -> Qwen3ASRTranscription {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded
@@ -97,7 +123,9 @@ public actor Qwen3ASRBackend {
         return try pipeline.transcribe(
             pcm: pcm,
             language: language,
-            maxNewTokens: maxNewTokens
+            maxNewTokens: maxNewTokens,
+            context: context,
+            contextPromptConfig: contextPromptConfig
         )
     }
 
