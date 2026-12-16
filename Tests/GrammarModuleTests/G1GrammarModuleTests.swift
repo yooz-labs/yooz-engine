@@ -32,7 +32,7 @@ final class G1GrammarModuleTests: XCTestCase {
         XCTAssertEqual(cases.count, 200)
         XCTAssertEqual(Set(cases.map(\.input)).count, 200)
         let requests = cases.map {
-            GrammarCheckRequest(text: $0.input, categories: ["numbers", "typography", "typo"], usePOS: false)
+            GrammarCheckRequest(text: $0.input, categories: ["grammar", "numbers"], usePOS: false)
         }
 
         let engine = GrammarEngine.shared
@@ -43,9 +43,11 @@ final class G1GrammarModuleTests: XCTestCase {
             swiftPM.append(GrammarCheckResponse(result: result.result, correctionsApplied: result.correctionsApplied,
                                                 ruleCount: engine.ruleCount))
         }
-        // A new rule must fire so two stale artifacts cannot pass on equality.
-        let canary = try XCTUnwrap(cases.firstIndex { $0.input == "pages 5 - 10" })
-        XCTAssertEqual(swiftPM[canary].result, cases[canary].expected)
+        // Require both new rules to fire so two stale artifacts cannot pass on equality.
+        for input in ["pages 5 - 10", "five dollars"] {
+            let canary = try XCTUnwrap(cases.firstIndex { $0.input == input })
+            XCTAssertEqual(swiftPM[canary].result, cases[canary].expected, input)
+        }
 
         let xpc = try await runProbe(at: probePath, requests: requests)
         XCTAssertEqual(xpc.count, requests.count)
