@@ -244,23 +244,15 @@ pub fn correct_grammar_full(tokens: Vec<POSToken>, text: String, language: Langu
 
     // Then apply programmatic rules (need to re-tokenize since text changed)
     let new_tokens = crate::pos::tokenize_with_pos_heuristic(&after_xml);
-    get_cached_programmatic_engine().correct(&new_tokens, &after_xml)
+    get_cached_programmatic_engine().correct_with_categories(&new_tokens, &after_xml, &categories)
 }
 
 /// Apply all corrections with simple text input (no POS tokens required)
 /// Uses heuristic POS tagging internally
 #[uniffi::export]
 pub fn correct_grammar_full_simple(text: String, language: Language, categories: Vec<Category>) -> String {
-    // Tokenize with heuristic POS
     let tokens = crate::pos::tokenize_with_pos_heuristic(&text);
-
-    // Apply XML-based rules
-    let xml_engine = RuleEngine::for_language(language);
-    let after_xml = xml_engine.apply_rules_with_pos_categories(&tokens, &categories);
-
-    // Apply programmatic rules
-    let new_tokens = crate::pos::tokenize_with_pos_heuristic(&after_xml);
-    get_cached_programmatic_engine().correct(&new_tokens, &after_xml)
+    correct_grammar_full(tokens, text, language, categories)
 }
 
 /// Get count of programmatic rules
