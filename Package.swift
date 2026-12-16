@@ -271,6 +271,11 @@ let package = Package(
             path: "Tests/YoozEngineClientTests"
         ),
         .testTarget(
+            name: "GrammarModuleTests",
+            dependencies: ["EngineCore", "GrammarModule", "YoozEngineClient"],
+            path: "Tests/GrammarModuleTests"
+        ),
+        .testTarget(
             name: "XPCHarnessSupportTests",
             dependencies: ["XPCHarnessSupport"],
             path: "Tests/XPCHarnessSupportTests"
