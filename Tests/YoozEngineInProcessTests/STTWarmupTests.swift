@@ -91,7 +91,21 @@ final class STTWarmupTests: XCTestCase {
             try? fm.removeItem(at: emptyHome)
         }
 
-        engine.warmupIfNeeded(language: .english)
+        // `HubClient.default` caches `HF_HUB_CACHE` once on first access in
+        // the process. If an earlier test in the same xctest process touched
+        // `HubClient.default` while the host machine already had Parakeet
+        // cached under `~/.cache/huggingface/hub`, `setenv` above cannot
+        // redirect that static singleton. Fall back to an uncached language
+        // (`.arabic`) in that case so the silent cache-miss skip invariant
+        // is still exercised without loading weights.
+        let uncachedLanguage: STTModule.STTLanguage
+        if (try? await STTModelHFDownloader.snapshot(for: .english, localFilesOnly: true)) != nil {
+            uncachedLanguage = .arabic
+        } else {
+            uncachedLanguage = .english
+        }
+
+        engine.warmupIfNeeded(language: uncachedLanguage)
         // Bounded wait: the cache-miss path returns almost immediately (a
         // filesystem check, no network), so a short deadline is enough —
         // if it ever takes longer than this, something is wrong (e.g. it
