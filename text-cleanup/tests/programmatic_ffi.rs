@@ -171,7 +171,7 @@ fn dash_matrix_preserves_protected_text_and_is_idempotent() {
             ("10 - 10 = 0", "10 - 10 = 0"),
             ("5 - 10 kg", "5 - 10 kg"),
             ("x - y", "x - y"),
-            ("x - i times y", "x - i times y"),
+            ("x - it multiplies y", "x - it multiplies y"),
             ("1e-5", "1e-5"),
         ]),
         ("identifiers", &[
@@ -236,8 +236,43 @@ fn dash_matrix_preserves_protected_text_and_is_idempotent() {
             let result = correct_programmatic(input);
             assert_eq!(result, *expected, "{class}: {input:?}");
             assert_eq!(correct_programmatic(&result), result, "{class}: {input:?}");
+            // The full grammar path joins tokens with spaces before checking dashes.
+            if input == expected && !input.contains(['\r', '\n']) {
+                assert_eq!(
+                    correct_full_simple(input, Category::all()),
+                    *input,
+                    "{class}: {input:?}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn suspended_hyphens_are_preserved() {
+    let cases = ["short- and long-term", "pre- and post-war"];
+    assert_eq!(cases.map(correct_programmatic), cases);
+    assert_eq!(
+        cases.map(|input| correct_full_simple(input, Category::all())),
+        cases
+    );
+}
+
+#[test]
+fn protections_apply_to_every_dash_in_a_compound_chain() {
+    let cases = [
+        "cmd --end - to - end",
+        "end - to -end",
+        "end- to - end",
+        "end - to —end",
+        "end - to - end = 0",
+        "state - of - the - art + 1",
+    ];
+    assert_eq!(cases.map(correct_programmatic), cases);
+    assert_eq!(
+        cases.map(|input| correct_full_simple(input, Category::all())),
+        cases
+    );
 }
 
 #[test]

@@ -1411,6 +1411,18 @@ fn is_single_dash(piece: Match<'_>) -> bool {
     chars.next().is_some_and(is_dash) && chars.next().is_none()
 }
 
+fn follows_flag(pieces: &[Match<'_>], word_index: usize) -> bool {
+    pieces[..word_index].split_last().is_some_and(|(prefix, preceding)| {
+        prefix.end() == pieces[word_index].start()
+            && prefix.as_str().starts_with('-')
+            && preceding.last().is_none_or(|arg| arg.end() < prefix.start())
+    })
+}
+
+fn contains_math_operator(piece: Match<'_>) -> bool {
+    piece.as_str().contains(['=', '+', '*', '/', '^', '×', '÷', '−'])
+}
+
 fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }
@@ -1504,18 +1516,29 @@ impl DashNormalizationRule {
         CHAINS.iter().any(|words| {
             let len = words.len() * 2 - 1;
             (1..len).step_by(2).any(|dash_offset| {
-                index
-                    .checked_sub(dash_offset)
-                    .and_then(|start| pieces.get(start..start + len))
-                    .is_some_and(|chain| {
-                        chain.chunks(2).zip(*words).enumerate().all(|(i, (part, word))| {
-                            let operand = dash_operand(part[0]);
-                            let raw = part[0].as_str();
-                            operand.eq_ignore_ascii_case(word)
-                                && (i == 0 || raw.starts_with(operand))
-                                && (i + 1 == words.len() || raw.ends_with(operand))
-                                && part.get(1).is_none_or(|dash| is_single_dash(*dash))
-                        })
+                let Some(start) = index.checked_sub(dash_offset) else {
+                    return false;
+                };
+                let end = start + len;
+                let Some(chain) = pieces.get(start..end) else {
+                    return false;
+                };
+
+                // Check the entire chain before allowing any of its dashes to change.
+                !follows_flag(pieces, start)
+                    && !pieces.get(end).copied().is_some_and(contains_math_operator)
+                    && chain.windows(3).step_by(2).all(|part| {
+                        let dash = part[1];
+                        let left_gap = part[0].end() < dash.start();
+                        let right_gap = dash.end() < part[2].start();
+                        is_single_dash(dash) && left_gap == right_gap
+                    })
+                    && chain.iter().step_by(2).zip(*words).enumerate().all(|(i, (&piece, word))| {
+                        let operand = dash_operand(piece);
+                        let raw = piece.as_str();
+                        operand.eq_ignore_ascii_case(word)
+                            && (i == 0 || raw.starts_with(operand))
+                            && (i + 1 == words.len() || raw.ends_with(operand))
                     })
             })
         })
@@ -1523,7 +1546,8 @@ impl DashNormalizationRule {
 
     fn replacement(pieces: &[Match<'_>], index: usize) -> Option<&'static str> {
         let dash = pieces[index];
-        let left = *pieces.get(index.checked_sub(1)?)?;
+        let left_index = index.checked_sub(1)?;
+        let left = pieces[left_index];
         let right = *pieces.get(index + 1)?;
         let before = index.checked_sub(2).and_then(|i| pieces.get(i)).copied();
         let after = pieces.get(index + 2).copied();
@@ -1534,23 +1558,15 @@ impl DashNormalizationRule {
 
         // Protection takes precedence over every edit. Preserve runs, flags
         // (including an option immediately before this pair), signs, and math.
-        let follows_flag = before.is_some_and(|prefix| {
-            prefix.end() == left.start()
-                && prefix.as_str().starts_with('-')
-                && index.checked_sub(3).and_then(|i| pieces.get(i))
-                    .is_none_or(|arg| arg.end() < prefix.start())
-        });
         if !is_single_dash(dash)
             || (left_gap && !right_gap
                 && (dash.as_str() == "-" || right_word.starts_with(char::is_numeric)))
-            || follows_flag
+            || follows_flag(pieces, left_index)
             || left_word.is_empty()
             || right_word.is_empty()
             || left_word.ends_with(':')
             || !right.as_str().starts_with(right_word)
-            || [before, after].into_iter().flatten().any(|piece| {
-                piece.as_str().contains(['=', '+', '*', '/', '^', '×', '÷', '−'])
-            })
+            || [before, after].into_iter().flatten().any(contains_math_operator)
         {
             return None;
         }
@@ -1591,7 +1607,7 @@ impl DashNormalizationRule {
         if is_prose_word(left_word)
             && left_word.chars().count() > 1
             && has_clause
-            && (dash.as_str() != "-" || left_gap || right_gap)
+            && (dash.as_str() != "-" || (left_gap && right_gap))
         {
             return Some(" — ");
         }
