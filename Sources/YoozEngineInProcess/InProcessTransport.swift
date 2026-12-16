@@ -4,6 +4,9 @@ import Foundation
 import GrammarModule
 import LLMModule
 import OSLog
+#if canImport(Qwen3ASR)
+import Qwen3ASR
+#endif
 import STTModule
 import VADModule
 import YoozEngineClient
@@ -33,7 +36,8 @@ import YoozEngineClient
 /// WS route reads from.
 ///
 /// Reported as `unsupportedOperation`:
-///   - **Streaming qwen3 preview** — loopback/dev only (unstable; engine#154).
+///   - **Streaming qwen3 preview** — non-causal encoder; use `/v1/stt/batch`
+///     (in-process / XPC load + batch are wired, streaming remains unsupported).
 ///   - **Infinite** (`/v1/infinite/*`) — its consumer is the loopback host.
 ///
 /// `RouteParityAllowlist.loopbackOnly` (EngineCore, `RouteManifest.swift`) is
@@ -51,6 +55,12 @@ public final class InProcessTransport: EngineTransport {
     public let port = 0
 
     private let host: EngineInProcessHost
+
+    /// Optional internal test seam for Qwen3 batch transcription. Production
+    /// callers always leave this `nil` so `handleQwen3Batch` verifies
+    /// `Qwen3ASRBackend.shared.isLoaded` and invokes
+    /// `YoozSTTEngine.shared.batchTranscribeQwen3Throwing`.
+    private let qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
 
     /// STT batch forensics (yooz-labs/yooz-whisper#280): same
     /// subsystem/category as `XPCServiceHandler`'s request-forensics logger
@@ -79,7 +89,6 @@ public final class InProcessTransport: EngineTransport {
             + sttDownloadEndpoints()
     )
 
-
     /// STT download/cancel table entries (engine#291), gated on the STT
     /// module being linked (the Lite variant ships without it).
     private static func sttDownloadEndpoints() -> [Endpoint] {
@@ -92,6 +101,15 @@ public final class InProcessTransport: EngineTransport {
 
     public init(host: EngineInProcessHost = .shared) {
         self.host = host
+        self.qwen3BatchRunner = nil
+    }
+
+    init(
+        host: EngineInProcessHost = .shared,
+        qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
+    ) {
+        self.host = host
+        self.qwen3BatchRunner = qwen3BatchRunner
     }
 
     /// Dispatch a request through the endpoint table. Returns nil when the
@@ -280,8 +298,12 @@ public final class InProcessTransport: EngineTransport {
             return InProcessSTTStreamSession(backend: .apple(AppleSTTEngine.shared))
 
         case .qwen3ASRPreview:
-            // The preview backend is loopback/dev only (unstable; engine#154).
-            throw YoozEngineError.unsupportedOperation(operation: "streaming qwen3 preview")
+            // Qwen3-ASR uses a non-causal encoder so incremental streaming is
+            // explicitly unsupported in-process / over XPC; callers must use
+            // batch transcription (`/v1/stt/batch`) instead.
+            throw YoozEngineError.unsupportedOperation(
+                operation: "streaming qwen3 preview (non-causal encoder)"
+            )
 
         case .parakeet, .fastConformer:
             // Await any in-flight warmup first (engine#252, PR #255 review
@@ -345,7 +367,7 @@ public final class InProcessTransport: EngineTransport {
         let grammarReady = GrammarEngine.shared.isAvailable
         let llmReady = await TouchUpEngine.shared.isPreloaded
         let vadReady = await VADEngine.shared.isLoaded
-        let sttReady = YoozSTTEngine.shared.isRunning
+        let sttReady = await YoozSTTEngine.shared.isCurrentBackendLoaded()
 
         let status = HealthStatus(
             status: "ok",
@@ -456,6 +478,10 @@ public final class InProcessTransport: EngineTransport {
             + "language=\(request.language) aligned=\(request.aligned == true)"
         Self.sttLogger.log("\(enterMessage, privacy: .public)")
         switch YoozSTTEngine.shared.currentBackend {
+        case .qwen3ASRPreview:
+            return try await handleQwen3Batch(
+                request: request, language: language, start: start
+            )
         case .parakeet, .fastConformer:
             // Await any in-flight warmup first (engine#252, PR #255 review
             // finding C2) — see the matching comment in `openSTTStream`.
@@ -477,7 +503,7 @@ public final class InProcessTransport: EngineTransport {
                 try await YoozSTTEngine.shared.start(language: language)
             }
             try await awaitLoadOrTypedDeadline(loadTask, deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds)
-        default:
+        case .appleSTT:
             try await YoozSTTEngine.shared.start(language: language)
         }
 
@@ -486,10 +512,6 @@ public final class InProcessTransport: EngineTransport {
         // throwing `start()` above normally guarantees a loaded model, but guard
         // explicitly so a load-state inconsistency surfaces as an error instead
         // of a misleading empty transcript.
-        //
-        // (When qwen3 becomes selectable in-process, this path must add the
-        // qwen3 dispatch the loopback server uses; qwen3 is not reachable
-        // in-process in Phase 2a because the backend picker is deferred.)
         guard YoozSTTEngine.shared.isRunning else {
             throw YoozEngineError.serverError(
                 statusCode: 503,
@@ -582,8 +604,36 @@ public final class InProcessTransport: EngineTransport {
             // Apple STT has no HF download/materialize phase; load synchronously.
             try await AppleSTTEngine.shared.start(language: appleLang)
         case .qwen3ASRPreview:
-            // The preview backend is loopback/dev only (unstable; engine#154).
-            throw YoozEngineError.unsupportedOperation(operation: "load qwen3 preview")
+            guard STTBackendID.qwen3ASRPreview.supportedLanguages.contains(language) else {
+                throw YoozEngineError.serverError(
+                    statusCode: 400,
+                    code: "language_not_supported",
+                    message: "Language '\(request.language)' is not supported by Qwen3-ASR"
+                )
+            }
+            let targetDir = Qwen3ASRModelFetcher.defaultModelDir.standardizedFileURL
+            let task = await YoozSTTEngine.shared.enqueueLoad(
+                language: language,
+                loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: targetDir)
+            ) {
+                try await Self.runQwen3Load(
+                    modelDir: targetDir, language: language, allowFetch: allowFetch
+                )
+            }
+            if wait {
+                do {
+                    try await awaitLoadOrTypedDeadline(
+                        task, deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                    )
+                } catch {
+                    throw Self.mapQwen3Error(error)
+                }
+            } else {
+                NSLog(
+                    "InProcessTransport: Qwen3-ASR load dispatched fire-and-forget for %@; poll /v1/stt/status for completion",
+                    language.rawValue
+                )
+            }
         case .parakeet, .fastConformer:
             let task = await YoozSTTEngine.shared.enqueueLoad(language: language) {
                 try await YoozSTTEngine.shared.start(
@@ -606,6 +656,303 @@ public final class InProcessTransport: EngineTransport {
             }
         }
         return try await handleSTTStatus()
+    }
+
+    // MARK: - Qwen3-ASR helpers
+
+    private func handleQwen3Batch(
+        request: BatchSTTRequest,
+        language: STTModule.STTLanguage,
+        start: ContinuousClock.Instant
+    ) async throws -> Data {
+        guard STTBackendID.qwen3ASRPreview.supportedLanguages.contains(language) else {
+            throw YoozEngineError.serverError(
+                statusCode: 400,
+                code: "language_not_supported",
+                message: "Language '\(request.language)' is not supported by Qwen3-ASR"
+            )
+        }
+        guard !request.samples.isEmpty else {
+            throw YoozEngineError.serverError(
+                statusCode: 400,
+                code: "invalid_input",
+                message: "Qwen3ASRPipeline.transcribe: pcm buffer is empty"
+            )
+        }
+
+        let targetDir = Qwen3ASRModelFetcher.defaultModelDir.standardizedFileURL
+        let isLoaded = await Qwen3ASRBackend.shared.isLoaded
+        let loadedDir = await Qwen3ASRBackend.shared.currentModelDirectory?.standardizedFileURL
+        let alreadyLoaded = isLoaded && loadedDir == targetDir
+        if !alreadyLoaded {
+            // Key load coalescing by checkpoint directory rather than language:
+            // Qwen3-ASR is one multilingual checkpoint where language is only a
+            // per-transcription prompt hint, so an Arabic batch arriving while
+            // an English download/load is in flight shares that work instead of
+            // cancelling it.
+            let loadTask = await YoozSTTEngine.shared.enqueueLoad(
+                language: language,
+                loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: targetDir)
+            ) {
+                try await Self.runQwen3Load(
+                    modelDir: targetDir, language: language, allowFetch: false
+                )
+            }
+            do {
+                try await awaitLoadOrTypedDeadline(
+                    loadTask, deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                )
+            } catch {
+                throw Self.mapQwen3Error(error)
+            }
+        }
+
+        let result: ParakeetResult
+        if let qwen3BatchRunner {
+            do {
+                result = try await qwen3BatchRunner(request.samples, language)
+            } catch {
+                throw Self.mapQwen3Error(error)
+            }
+        } else {
+            guard await Qwen3ASRBackend.shared.isLoaded else {
+                throw YoozEngineError.serverError(
+                    statusCode: 503,
+                    code: "pipeline_not_loaded",
+                    message: "Qwen3-ASR pipeline is not loaded; call /v1/stt/load before /v1/stt/batch."
+                )
+            }
+
+            do {
+                result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
+                    samples: request.samples,
+                    language: language
+                )
+            } catch {
+                throw Self.mapQwen3Error(error)
+            }
+        }
+
+        let aligned = request.aligned == true
+        let response = SDKTranscriptionResult(
+            text: result.text,
+            finalized: result.finalized,
+            draft: result.draft,
+            language: request.language,
+            tokens: aligned ? [] : nil
+        )
+        let data = try JSONEncoder().encode(response)
+        let exitMessage = "stt.batch.exit backend=qwen3_asr_preview chars=\(result.text.count) "
+            + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=\(aligned)"
+        Self.sttLogger.log("\(exitMessage, privacy: .public)")
+        return data
+    }
+
+    /// Minimum checkpoint artifacts that must exist in an explicit
+    /// `YOOZ_QWEN3_ASR_DIR` override before tokenizer prep and pipeline load.
+    private static let qwen3OverrideRequiredFiles = [
+        "config.json",
+        "model.safetensors",
+    ]
+
+    /// Materialize (when `allowFetch` is true), validate tokenizer readiness,
+    /// and load the Qwen3-ASR pipeline. Mirrors `APIServer.runSTTLoad` so the
+    /// in-process / XPC transport and loopback server share the same contract.
+    ///
+    /// When `YOOZ_QWEN3_ASR_DIR` is set, the caller explicitly selected a
+    /// local checkpoint directory (for example a pre-staged 0.6B-4bit or
+    /// 1.7B-8bit HF snapshot without the fetcher sentinel). Incomplete
+    /// overrides are rejected immediately with a typed `modelNotFound` error
+    /// before fetching — never silently overwritten by downloading the
+    /// canonical 1.7B-8bit checkpoint into the override path. Complete
+    /// overrides skip the HF download while still running
+    /// `Qwen3ASRTokenizerPrep.prepare(modelDir:)`.
+    static func runQwen3Load(
+        modelDir: URL = Qwen3ASRModelFetcher.defaultModelDir,
+        language: STTModule.STTLanguage,
+        allowFetch: Bool
+    ) async throws {
+        let engine = YoozSTTEngine.shared
+        let fetcher = Qwen3ASRModelFetcher.shared
+        let fm = FileManager.default
+        let hasEnvOverride = ProcessInfo.processInfo.environment["YOOZ_QWEN3_ASR_DIR"] != nil
+
+        if hasEnvOverride {
+            let missingFiles = qwen3OverrideRequiredFiles.filter { fileName in
+                var isDirectory: ObjCBool = false
+                let path = modelDir.appendingPathComponent(fileName).path
+                return !(fm.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue)
+            }
+            if !missingFiles.isEmpty {
+                throw YoozSTTError.modelNotFound(
+                    "YOOZ_QWEN3_ASR_DIR override at \(modelDir.path) is incomplete "
+                        + "(missing: \(missingFiles.joined(separator: ", "))); "
+                        + "refusing to fetch canonical checkpoint into override directory."
+                )
+            }
+            try await Qwen3ASRTokenizerPrep.prepare(modelDir: modelDir)
+        } else {
+            let ready = await fetcher.isModelDirReady(modelDir)
+            if !ready {
+                if !allowFetch {
+                    throw YoozSTTError.modelNotFound(
+                        "Qwen3-ASR model not on disk and allow_fetch=false; "
+                            + "bring the model directory into place first."
+                    )
+                }
+                await engine.setDownloadProgress(0)
+                let stream = await fetcher.download(into: modelDir)
+                var totalBytes: Int64 = 0
+                var perFileWritten: [String: Int64] = [:]
+                var lastPublished: Double = 0
+                let publishStep: Double = 0.005
+                for try await event in stream {
+                    switch event {
+                    case .manifestResolved(let total, _):
+                        totalBytes = total
+                    case .fileStarted(let path, _):
+                        if perFileWritten[path] == nil {
+                            perFileWritten[path] = 0
+                        }
+                    case .fileBytes(let path, let completed, _):
+                        perFileWritten[path] = completed
+                    case .fileFinished(let path, let bytes):
+                        perFileWritten[path] = bytes
+                    case .tokenizerPrepStarted,
+                         .tokenizerPrepFinished,
+                         .done:
+                        break
+                    }
+                    if totalBytes > 0 {
+                        let sumBytes = perFileWritten.values.reduce(0, +)
+                        let fraction = min(Double(sumBytes) / Double(totalBytes), 1.0)
+                        if fraction - lastPublished >= publishStep {
+                            lastPublished = fraction
+                            await engine.setDownloadProgress(fraction)
+                        }
+                    }
+                }
+                await engine.setDownloadProgress(1.0)
+            } else {
+                try await Qwen3ASRTokenizerPrep.prepare(modelDir: modelDir)
+            }
+        }
+
+        try await engine.start(language: language, allowFetch: allowFetch)
+    }
+
+    /// Map Qwen3-ASR / STT load & batch errors into typed `YoozEngineError`
+    /// values so `XPCErrorBridge` preserves status + machine-readable code
+    /// across `NSXPCConnection` instead of collapsing unknown errors to
+    /// `.engineNotReachable`. Mirrors `APIServer.mapQwen3BatchError` and
+    /// `APIServer.mapSTTLoadError`.
+    static func mapQwen3Error(_ error: Error) -> Error {
+        if let engineError = error as? YoozEngineError {
+            return engineError
+        }
+        if error is CancellationError {
+            return YoozEngineError.serverError(
+                statusCode: 499,
+                code: "cancelled",
+                message: "Load cancelled"
+            )
+        }
+        if let asrError = error as? Qwen3ASRError {
+            switch asrError {
+            case .invalidInput(let detail):
+                return YoozEngineError.serverError(
+                    statusCode: 400, code: "invalid_input", message: detail
+                )
+            case .invalidConfig(let detail):
+                return YoozEngineError.serverError(
+                    statusCode: 500, code: "model_config_invalid",
+                    message: "Qwen3 config invalid: \(detail)"
+                )
+            case .pipelineNotLoaded:
+                return YoozEngineError.serverError(
+                    statusCode: 503, code: "pipeline_not_loaded",
+                    message: "Qwen3 pipeline is not loaded; call /v1/stt/load before /v1/stt/batch."
+                )
+            case .fileNotFound, .noAudioTowerWeights:
+                return YoozEngineError.serverError(
+                    statusCode: 503, code: "model_not_loaded", message: asrError.description
+                )
+            case .malformedSafetensors,
+                 .missingTensor,
+                 .shapeMismatch,
+                 .dtypeMismatch,
+                 .unexpectedTensor:
+                return YoozEngineError.serverError(
+                    statusCode: 500, code: "model_load_failed", message: asrError.description
+                )
+            case .fetchFailed(let failure):
+                return mapQwen3FetchFailure(failure, message: asrError.description)
+            case .tokenizerValidationFailed(let detail):
+                return YoozEngineError.serverError(
+                    statusCode: 500, code: "tokenizer_validation_failed", message: detail
+                )
+            }
+        }
+        if let failure = error as? FetchFailure {
+            return mapQwen3FetchFailure(failure, message: failure.description)
+        }
+        if let sttError = error as? YoozSTTError {
+            switch sttError {
+            case .languageNotSupported:
+                return YoozEngineError.serverError(
+                    statusCode: 400, code: "language_not_supported",
+                    message: sttError.errorDescription ?? "Language not supported"
+                )
+            case .modelNotFound(let message):
+                return YoozEngineError.serverError(
+                    statusCode: 404, code: "model_not_found", message: message
+                )
+            case .notReady:
+                return YoozEngineError.serverError(
+                    statusCode: 503, code: "stt_not_loaded",
+                    message: sttError.errorDescription ?? "STT model not loaded"
+                )
+            case .modelLoadFailed, .streamError:
+                return YoozEngineError.serverError(
+                    statusCode: 500, code: "model_load_failed",
+                    message: sttError.errorDescription ?? "Load failed"
+                )
+            }
+        }
+        return YoozEngineError.serverError(
+            statusCode: 500,
+            code: "stt_qwen3_failed",
+            message: error.localizedDescription
+        )
+    }
+
+    private static func mapQwen3FetchFailure(
+        _ failure: FetchFailure,
+        message: String
+    ) -> YoozEngineError {
+        switch failure {
+        case .httpStatus(let code, _):
+            switch code {
+            case 401:
+                return .serverError(statusCode: 401, code: "model_fetch_unauthorized", message: message)
+            case 404:
+                return .serverError(statusCode: 404, code: "model_fetch_not_found", message: message)
+            case 500..<600:
+                return .serverError(statusCode: 502, code: "model_fetch_upstream_5xx", message: message)
+            default:
+                return .serverError(statusCode: 502, code: "model_fetch_failed", message: message)
+            }
+        case .checksumMismatch, .sizeMismatch:
+            return .serverError(statusCode: 422, code: "model_corruption_detected", message: message)
+        case .rangeIgnored:
+            return .serverError(statusCode: 409, code: "model_fetch_resume_failed", message: message)
+        case .manifestDecode:
+            return .serverError(statusCode: 502, code: "model_manifest_invalid", message: message)
+        case .other:
+            return .serverError(statusCode: 500, code: "model_fetch_internal_error", message: message)
+        case .transport:
+            return .serverError(statusCode: 502, code: "model_fetch_failed", message: message)
+        }
     }
 
     private func handleLLM(_ body: Data) async throws -> Data {
@@ -662,7 +1009,7 @@ public final class InProcessTransport: EngineTransport {
             // failed load (state .failed). The in-process path constructs the SDK
             // type directly, so the engine LoadState is bridged by rawValue.
             let engine = YoozSTTEngine.shared
-            let loaded = engine.isRunning
+            let loaded = await engine.isCurrentBackendLoaded()
             // Read the @Published, MainActor-written fields in a single hop so a
             // poll can't observe a torn snapshot (e.g. the stale ~1.0 progress
             // mid-reset alongside an already-advanced state).

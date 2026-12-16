@@ -99,12 +99,12 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     private let sampleRate: Int = 16000
 
     /// In-flight load handle (engine#125). When non-nil, indicates a
-    /// load Task is running; a subsequent `enqueueLoad(language:)`
-    /// for the same language returns this same handle so concurrent
+    /// load Task is running; a subsequent `enqueueLoad(language:loadKey:)`
+    /// for the same effective key returns this same handle so concurrent
     /// callers share one underlying load (idempotent dedup). Mutated
     /// only on MainActor.
     private var inFlightLoadTask: Task<Void, Error>?
-    private var inFlightLoadLanguage: STTLanguage?
+    private var inFlightLoadKey: String?
 
     /// Lock for thread safety
     private let lock = NSLock()
@@ -367,14 +367,41 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
 
     // MARK: - Async load (engine#125)
 
+    /// Canonical checkpoint-scoped dedup key for Qwen3-ASR loads.
+    ///
+    /// Qwen3-ASR is a single multilingual checkpoint shared across all of its
+    /// supported languages (the requested language is only a per-transcription
+    /// prompt hint), so concurrent loads and batches targeting the same
+    /// checkpoint directory share one in-flight load regardless of language.
+    /// Switching checkpoint directories produces a distinct key so a new
+    /// checkpoint still supersedes an older in-flight load.
+    public static func qwen3CheckpointLoadKey(
+        for modelDir: URL = Qwen3ASRModelFetcher.defaultModelDir
+    ) -> String {
+        "qwen3:\(modelDir.standardizedFileURL.path)"
+    }
+
+    @MainActor
+    private func defaultLoadKey(for language: STTLanguage) -> String {
+        if currentBackend == .qwen3ASRPreview {
+            return Self.qwen3CheckpointLoadKey()
+        }
+        return language.rawValue
+    }
+
     /// Enqueue a load on a background Task, return a handle the
     /// caller can either await (`?wait=true`) or drop (HTTP 202
     /// fire-and-forget). Idempotent: a second call with the same
-    /// language while a load is in flight returns the existing
-    /// handle so concurrent callers share one underlying load. A
-    /// call with a different language while loading cancels the
-    /// previous Task and starts a fresh one (last-write-wins so the
-    /// picker's most recent selection always drives behavior).
+    /// effective load key while a load is in flight returns the
+    /// existing handle so concurrent callers share one underlying
+    /// load. A call with a different load key while loading cancels
+    /// the previous Task and starts a fresh one (last-write-wins so
+    /// the picker's most recent selection always drives behavior).
+    ///
+    /// When `loadKey` is `nil`, Parakeet/FastConformer key by
+    /// `language.rawValue` (distinct per-language weights) while
+    /// `.qwen3ASRPreview` keys by `qwen3CheckpointLoadKey()` (one
+    /// multilingual checkpoint shared across languages).
     ///
     /// `body` is the work the Task performs — typically a closure
     /// that wraps `start(language:allowFetch:)` plus any backend-
@@ -392,17 +419,19 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     @discardableResult
     public func enqueueLoad(
         language: STTLanguage,
+        loadKey: String? = nil,
         body: @Sendable @escaping () async throws -> Void
     ) -> Task<Void, Error> {
-        // Idempotent dedup: same language, same in-flight Task.
+        let effectiveKey = loadKey ?? defaultLoadKey(for: language)
+
+        // Idempotent dedup: same effective key, same in-flight Task.
         if loadState == .loading,
-           inFlightLoadLanguage == language,
-           let existing = inFlightLoadTask
-        {
+           inFlightLoadKey == effectiveKey,
+           let existing = inFlightLoadTask {
             return existing
         }
 
-        // Different language while loading → cancel the prior load
+        // Different load key while loading → cancel the prior load
         // before starting the new one. The cancelled Task throws
         // CancellationError to any awaiters; the catch path below
         // settles state back to .idle, but only if the old task is
@@ -414,7 +443,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         }
 
         loadState = .loading
-        inFlightLoadLanguage = language
+        inFlightLoadKey = effectiveKey
         lastLoadError = nil
 
         // Capture the task handle so the settle hop can compare
@@ -466,7 +495,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         loadState = state
         lastLoadError = error
         inFlightLoadTask = nil
-        inFlightLoadLanguage = nil
+        inFlightLoadKey = nil
         // Reset downloadProgress on terminal-not-loaded states so a
         // stalled mid-download fraction does not linger in
         // /v1/stt/status after a failed or cancelled load (the
@@ -532,7 +561,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             self.loadState = .idle
             self.lastLoadError = nil
             self.inFlightLoadTask = nil
-            self.inFlightLoadLanguage = nil
+            self.inFlightLoadKey = nil
         } else {
             DispatchQueue.main.sync {
                 self.isReady = false
@@ -542,7 +571,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
                 self.loadState = .idle
                 self.lastLoadError = nil
                 self.inFlightLoadTask = nil
-                self.inFlightLoadLanguage = nil
+                self.inFlightLoadKey = nil
             }
         }
 
@@ -899,6 +928,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     /// `batchTranscribeQwen3Throwing(...)` and map the typed error.
     @available(
         *, deprecated,
+        // swiftlint:disable:next line_length
         message: "Errors are silently swallowed as `.empty`; SDK consumers see blank text on every failure mode. Prefer batchTranscribeQwen3Throwing(samples:language:) and map the typed Qwen3ASRError."
     )
     public func batchTranscribeQwen3(
@@ -1133,12 +1163,10 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             for candidate in [
                 resourceDir.appendingPathComponent("Models"),
                 resourceDir
-            ] {
-                if FileManager.default.fileExists(
-                    atPath: candidate.appendingPathComponent("config.json").path
-                ) {
-                    return candidate
-                }
+            ] where FileManager.default.fileExists(
+                atPath: candidate.appendingPathComponent("config.json").path
+            ) {
+                return candidate
             }
         }
 
@@ -1208,7 +1236,8 @@ public enum YoozSTTError: Error, LocalizedError {
         case let .streamError(reason):
             "Streaming error: \(reason)"
         case let .languageNotSupported(language):
-            "Language not yet supported: \(language.displayName). Only \(STTLanguage.implemented.map(\.displayName).joined(separator: ", ")) are currently available."
+            "Language not yet supported: \(language.displayName). "
+                + "Only \(STTLanguage.implemented.map(\.displayName).joined(separator: ", ")) are currently available."
         }
     }
 }
