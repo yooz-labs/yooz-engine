@@ -13,7 +13,7 @@
 //! RuleMatch                  →  RuleMatch (struct)
 //! AnalyzedSentence           →  AnalyzedSentence (struct)
 //! AnalyzedTokenReadings      →  POSToken (from pos.rs)
-//! JLanguageTool.check()      →  ProgrammaticRuleEngine.check()
+//! JLanguageTool.check()      →  ProgrammaticRuleEngine.correct()
 //! ```
 //!
 //! ## Implemented Rules
@@ -27,8 +27,9 @@
 //! 2. Add the rule to `ProgrammaticRuleEngine::new()`
 //! 3. Add tests for correct/incorrect examples
 
-use crate::pos::{POSTag, POSToken};
-use std::collections::HashSet;
+use crate::pos::{tokenize_with_pos_heuristic, POSTag, POSToken};
+use crate::Category;
+use std::{borrow::Cow, cmp::Reverse, collections::HashSet};
 
 // ============================================================================
 // Match Types (mirrors LanguageTool's RuleMatch.Type)
@@ -180,7 +181,7 @@ pub struct AnalyzedSentence<'a> {
     /// All tokens including sentence markers
     tokens: &'a [POSToken],
 
-    /// Cached word-only tokens (excludes whitespace, punctuation, markers)
+    /// Cached matching tokens (excludes whitespace, ASCII punctuation, markers)
     word_tokens: Vec<&'a POSToken>,
 
     /// Cached lowercase token set for fast lookup
@@ -190,11 +191,17 @@ pub struct AnalyzedSentence<'a> {
 impl<'a> AnalyzedSentence<'a> {
     /// Create from tokens and original text
     pub fn new(tokens: &'a [POSToken], text: &'a str) -> Self {
-        let word_tokens: Vec<&POSToken> = tokens.iter()
-            .filter(|t| !t.text.is_empty()
-                && t.tag != POSTag::Punctuation
-                && t.tag != POSTag::SentenceStart
-                && t.tag != POSTag::SentenceEnd)
+        let word_tokens: Vec<&POSToken> = tokens
+            .iter()
+            .filter(|t| {
+                !t.text.is_empty()
+                    && match t.tag {
+                        POSTag::SentenceStart | POSTag::SentenceEnd => false,
+                        // Keep Unicode punctuation as a boundary between words.
+                        POSTag::Punctuation => !t.text.is_ascii(),
+                        _ => true,
+                    }
+            })
             .collect();
 
         let token_set: HashSet<String> = word_tokens.iter()
@@ -214,7 +221,7 @@ impl<'a> AnalyzedSentence<'a> {
         self.tokens
     }
 
-    /// Get word tokens only (no whitespace, punctuation, or markers)
+    /// Get matching tokens, including Unicode punctuation boundaries
     pub fn get_tokens_without_whitespace(&self) -> &[&POSToken] {
         &self.word_tokens
     }
@@ -251,6 +258,7 @@ impl<'a> AnalyzedSentence<'a> {
 ///
 /// ## Required Methods (from Java's abstract Rule)
 /// - `id()` - Unique identifier (Java: getId())
+/// - `category()` - Category used to select the rule
 /// - `description()` - Short description (Java: getDescription())
 /// - `check()` - Main matching logic (Java: match(AnalyzedSentence))
 ///
@@ -266,6 +274,9 @@ pub trait ProgrammaticRule: Send + Sync {
     /// Unique identifier for this rule (e.g., "WORD_REPEAT")
     /// Must use only A-Z and underscores, matching LanguageTool conventions.
     fn id(&self) -> &str;
+
+    /// Category that enables this rule during correction.
+    fn category(&self) -> Category;
 
     /// Short description of what this rule checks
     /// Should be in the target language's idiom.
@@ -394,6 +405,10 @@ impl WordRepeatRule {
 impl ProgrammaticRule for WordRepeatRule {
     fn id(&self) -> &str {
         "WORD_REPEAT"
+    }
+
+    fn category(&self) -> Category {
+        Category::Grammar
     }
 
     fn description(&self) -> &str {
@@ -1034,13 +1049,6 @@ impl SpokenNumberConversionRule {
                 word_idx += 1;
                 token_idx += 1;
                 tokens_consumed += 1;
-            }
-            // Skip hyphen/dash punctuation between number words (ASCII and Unicode variants)
-            else if tokens[token_idx].tag == POSTag::Punctuation
-                && (normalized_text == "-" || normalized_text == "–" || normalized_text == "—")
-            {
-                token_idx += 1;
-                tokens_consumed += 1;
             } else {
                 return Some((false, 0));
             }
@@ -1196,6 +1204,10 @@ impl SpokenNumberConversionRule {
 impl ProgrammaticRule for SpokenNumberConversionRule {
     fn id(&self) -> &str {
         "SPOKEN_NUMBER_CONVERSION"
+    }
+
+    fn category(&self) -> Category {
+        Category::Numbers
     }
 
     fn description(&self) -> &str {
@@ -1425,6 +1437,10 @@ impl ProgrammaticRule for CompoundHyphenRule {
         "COMPOUND_HYPHEN_SPACING"
     }
 
+    fn category(&self) -> Category {
+        Category::Grammar
+    }
+
     fn description(&self) -> &str {
         "Removes spaces around hyphens in compound words"
     }
@@ -1522,10 +1538,11 @@ impl Default for ProgrammaticRuleEngine {
 impl ProgrammaticRuleEngine {
     /// Create a new engine with default rules
     pub fn new() -> Self {
+        // Registration order is correction pass order.
         let rules: Vec<Box<dyn ProgrammaticRule>> = vec![
             Box::new(WordRepeatRule::new()),
-            Box::new(SpokenNumberConversionRule::new()),
             Box::new(CompoundHyphenRule::new()),
+            Box::new(SpokenNumberConversionRule::new()),
             // Add more rules here as we implement them:
             // Box::new(AvsAnRule::new()),
             // Box::new(EnglishWordRepeatBeginningRule::new()),
@@ -1541,7 +1558,7 @@ impl ProgrammaticRuleEngine {
         Self { rules: Vec::new() }
     }
 
-    /// Add a rule to the engine
+    /// Append a rule as the final correction pass
     pub fn add_rule(&mut self, rule: Box<dyn ProgrammaticRule>) {
         self.rules.push(rule);
     }
@@ -1566,55 +1583,49 @@ impl ProgrammaticRuleEngine {
         self.rules.iter().map(|r| r.description().to_string()).collect()
     }
 
-    /// Check text and return all matches from all rules
-    pub fn check(&self, tokens: &[POSToken], text: &str) -> Vec<RuleMatch> {
-        let sentence = AnalyzedSentence::new(tokens, text);
-        self.check_sentence(&sentence)
-    }
-
-    /// Check an analyzed sentence and return all matches
-    pub fn check_sentence(&self, sentence: &AnalyzedSentence) -> Vec<RuleMatch> {
-        let mut all_matches = Vec::new();
-
-        for rule in &self.rules {
-            if rule.is_default_on() {
-                let matches = rule.check(sentence);
-                all_matches.extend(matches);
-            }
-        }
-
-        // Sort by position (reverse order for safe application)
-        all_matches.sort_by(|a, b| b.start.cmp(&a.start));
-
-        all_matches
-    }
-
     /// Apply all rules and return corrected text
     pub fn correct(&self, tokens: &[POSToken], text: &str) -> String {
-        let matches = self.check(tokens, text);
+        self.correct_with_categories(tokens, text, &Category::all())
+    }
 
-        if matches.is_empty() {
-            return text.to_string();
-        }
-
+    /// Apply the selected rules in order, using byte spans in each pass's input.
+    pub fn correct_with_categories(
+        &self,
+        tokens: &[POSToken],
+        text: &str,
+        categories: &[Category],
+    ) -> String {
         let mut result = text.to_string();
+        let mut tokens = Some(Cow::Borrowed(tokens));
 
-        // Apply matches from end to start (positions already sorted in reverse)
-        for m in matches {
-            if let Some(suggestion) = m.suggestions.first() {
-                // Ensure valid byte boundaries
-                if m.start <= result.len() && m.end <= result.len() && m.start <= m.end {
-                    // Check that we're at valid UTF-8 boundaries
-                    if result.is_char_boundary(m.start) && result.is_char_boundary(m.end) {
-                        result.replace_range(m.start..m.end, suggestion);
-                    }
+        for rule in &self.rules {
+            if !rule.is_default_on() || !categories.contains(&rule.category()) {
+                continue;
+            }
+
+            let current_tokens =
+                tokens.get_or_insert_with(|| Cow::Owned(tokenize_with_pos_heuristic(&result)));
+            let mut matches = rule.check(&AnalyzedSentence::new(current_tokens, &result));
+            matches.sort_by_key(|m| Reverse(m.start));
+
+            // Walking right to left keeps unedited byte spans valid and lets us
+            // skip overlaps within this pass.
+            let mut unedited_end = result.len();
+            for m in matches {
+                let Some(suggestion) = m.suggestions.first() else {
+                    continue;
+                };
+                let span = m.start..m.end;
+                if m.end <= unedited_end
+                    && result
+                        .get(span.clone())
+                        .is_some_and(|original| original != suggestion)
+                {
+                    result.replace_range(span, suggestion);
+                    unedited_end = m.start;
+                    tokens = None;
                 }
             }
-        }
-
-        // Clean up any double spaces left behind
-        while result.contains("  ") {
-            result = result.replace("  ", " ");
         }
 
         result
@@ -1628,7 +1639,6 @@ impl ProgrammaticRuleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pos::tokenize_with_pos_heuristic;
 
     fn tokens_from_text(text: &str) -> Vec<POSToken> {
         tokenize_with_pos_heuristic(text)
@@ -2468,10 +2478,6 @@ mod tests {
             let result = engine.correct(&tokens, input);
             assert_eq!(result, expected, "Failed multi-rule test: '{}' → '{}'", input, expected);
         }
-
-        // Note: Tests with repeated number words ("five five", "ten ten") are avoided
-        // due to a known WordRepeatRule text replacement bug that causes character
-        // boundary problems. The SpokenNumberConversionRule itself works correctly.
     }
 
     #[test]
@@ -2495,11 +2501,6 @@ mod tests {
             let result = engine.correct(&tokens, input);
             assert_eq!(result, expected, "Failed Unicode hyphen test: '{}' → '{}'", input, expected);
         }
-
-        // Note: Spaced Unicode hyphens ("seventy – six") currently don't work
-        // because the tokenizer treats them as separate punctuation tokens,
-        // and the hyphen-skipping logic at line 918-921 checks for the original
-        // token text, not the normalized text. This is a minor edge case.
     }
 
     #[test]

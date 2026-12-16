@@ -2,7 +2,8 @@
 //!
 //! Maps between NLTagger tags and Penn Treebank tags used by LanguageTool.
 
-use std::str::FromStr;
+use regex::Regex;
+use std::{str::FromStr, sync::OnceLock};
 
 /// Coarse-grained POS tags (NLTagger compatible)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -286,11 +287,13 @@ pub fn tokenize_with_pos_heuristic(text: &str) -> Vec<POSToken> {
     // Add sentence start marker
     tokens.push(POSToken::new(String::new(), POSTag::SentenceStart, 0, 0));
 
-    for word in text.split_whitespace() {
-        let end = start + word.len();
-        let tag = infer_pos_heuristic(word);
-        tokens.push(POSToken::new(word.to_string(), tag, start, end));
-        start = end + 1; // +1 for space
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        let word = chunk.trim_end_matches(char::is_whitespace);
+        if !word.is_empty() {
+            let tag = infer_pos_heuristic(word);
+            tokens.push(POSToken::new(word.to_string(), tag, start, start + word.len()));
+        }
+        start += chunk.len();
     }
 
     // Add sentence end marker
@@ -303,8 +306,13 @@ pub fn tokenize_with_pos_heuristic(text: &str) -> Vec<POSToken> {
 fn infer_pos_heuristic(word: &str) -> POSTag {
     let lower = word.to_lowercase();
 
-    // Check for punctuation
-    if word.chars().all(|c| c.is_ascii_punctuation()) {
+    static UNICODE_PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    if word.chars().all(|c| c.is_ascii_punctuation())
+        || (!word.is_ascii()
+            && UNICODE_PUNCTUATION
+                .get_or_init(|| Regex::new(r"^[\p{P}[:punct:]]+$").unwrap())
+                .is_match(word))
+    {
         return POSTag::Punctuation;
     }
 
