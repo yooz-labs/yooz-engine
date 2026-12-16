@@ -49,7 +49,33 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
     /// list and has no existing precedent for being written to a
     /// persisted, iCloud-synced log.
     public let contextAppName: String?
+    /// Optional coarse scenario hint describing where the dictated text is
+    /// being entered (`"code_editor"`, `"terminal"`, `"chat"`, `"email"`,
+    /// or `"prose"`; engine#320). Nil unless the caller opts in; omitted on
+    /// encode when `nil` for legacy JSON backward compatibility.
+    public let contextScenario: String?
 
+    public init(
+        text: String,
+        mode: TouchUpMode,
+        language: String? = nil,
+        workloadClass: GPUWorkloadClass? = nil,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String?
+    ) {
+        self.text = text
+        self.mode = mode
+        self.language = language
+        self.workloadClass = workloadClass
+        self.contextVocabulary = contextVocabulary
+        self.contextAppName = contextAppName
+        self.contextScenario = contextScenario
+    }
+
+    /// Source-compatible forwarding overload preserving the pre-ENG-201
+    /// initializer signature for typed function references and callers that
+    /// omit `contextScenario`.
     public init(
         text: String,
         mode: TouchUpMode,
@@ -58,12 +84,15 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil
     ) {
-        self.text = text
-        self.mode = mode
-        self.language = language
-        self.workloadClass = workloadClass
-        self.contextVocabulary = contextVocabulary
-        self.contextAppName = contextAppName
+        self.init(
+            text: text,
+            mode: mode,
+            language: language,
+            workloadClass: workloadClass,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: nil
+        )
     }
 }
 
