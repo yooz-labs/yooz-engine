@@ -116,6 +116,39 @@ final class STTContextWireTests: XCTestCase {
         XCTAssertEqual(empty.debugDescription, "STTContext(hotwords: 0, gen: nil)")
     }
 
+    func testSTTContextRedactsVocabularyInDump() {
+        let secretHotwords = ["SuperSecretClientName", "ProjectPhoenix", "InternalCodename99"]
+        let secretDomain = "private_domain_hint"
+        let ctx = STTContext(
+            hotwords: secretHotwords,
+            domainHint: secretDomain,
+            sessionGeneration: 12
+        )
+
+        var directDump = ""
+        dump(ctx, to: &directDump)
+
+        var nestedDump = ""
+        dump(BatchSTTRequest(samples: [0.1], context: ctx), to: &nestedDump)
+
+        XCTAssertTrue(directDump.contains("hotwordCount: 3"), "Unexpected dump: \(directDump)")
+        XCTAssertTrue(directDump.contains("hasDomainHint: true"), "Unexpected dump: \(directDump)")
+        XCTAssertTrue(directDump.contains("12"), "Unexpected dump: \(directDump)")
+
+        for output in [directDump, nestedDump] {
+            for word in secretHotwords {
+                XCTAssertFalse(
+                    output.contains(word),
+                    "dump() leaked hotword '\(word)': \(output)"
+                )
+            }
+            XCTAssertFalse(
+                output.contains(secretDomain),
+                "dump() leaked domainHint '\(secretDomain)': \(output)"
+            )
+        }
+    }
+
     // MARK: - BatchSTTRequest context field
 
     func testBatchSTTRequestWithContextRoundTrip() throws {
@@ -192,6 +225,76 @@ final class STTContextWireTests: XCTestCase {
         XCTAssertEqual(decodedLegacy, STTStreamResetRequest(type: "reset", context: nil))
     }
 
+    func testSTTStreamStartRequestRejectsMissingAndSwappedType() {
+        let missingPayloads = [
+            #"{}"#,
+            #"{"language":"en","mode":"normal"}"#,
+        ]
+        for payload in missingPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(STTStreamStartRequest.self, from: Data(payload.utf8)),
+                "Expected missing type to fail for \(payload)"
+            ) { error in
+                guard case DecodingError.keyNotFound(let key, _) = error else {
+                    XCTFail("Expected keyNotFound for \(payload), got \(error)")
+                    return
+                }
+                XCTAssertEqual(key.stringValue, "type")
+            }
+        }
+
+        let wrongPayloads = [
+            #"{"type":"reset","language":"en","mode":"normal"}"#,
+            #"{"type":"unknown","language":"en"}"#,
+        ]
+        for payload in wrongPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(STTStreamStartRequest.self, from: Data(payload.utf8)),
+                "Expected wrong type to fail for \(payload)"
+            ) { error in
+                guard case DecodingError.dataCorrupted = error else {
+                    XCTFail("Expected dataCorrupted for \(payload), got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testSTTStreamResetRequestRejectsMissingAndSwappedType() {
+        let missingPayloads = [
+            #"{}"#,
+            #"{"context":{"sessionGeneration":1}}"#,
+        ]
+        for payload in missingPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(STTStreamResetRequest.self, from: Data(payload.utf8)),
+                "Expected missing type to fail for \(payload)"
+            ) { error in
+                guard case DecodingError.keyNotFound(let key, _) = error else {
+                    XCTFail("Expected keyNotFound for \(payload), got \(error)")
+                    return
+                }
+                XCTAssertEqual(key.stringValue, "type")
+            }
+        }
+
+        let wrongPayloads = [
+            #"{"type":"config"}"#,
+            #"{"type":"unknown","context":{"sessionGeneration":2}}"#,
+        ]
+        for payload in wrongPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(STTStreamResetRequest.self, from: Data(payload.utf8)),
+                "Expected wrong type to fail for \(payload)"
+            ) { error in
+                guard case DecodingError.dataCorrupted = error else {
+                    XCTFail("Expected dataCorrupted for \(payload), got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
     // MARK: - TouchUpRequest contextScenario field
 
     func testTouchUpRequestContextScenarioRoundTripAllScenarios() throws {
@@ -224,5 +327,51 @@ final class STTContextWireTests: XCTestCase {
         let request = TouchUpRequest(text: "hello world", mode: .standard, language: "en")
         let json = try jsonObject(from: JSONEncoder().encode(request))
         XCTAssertNil(json["contextScenario"], "Nil contextScenario must be omitted on encode")
+    }
+
+    // MARK: - Source-compatible initializer function references
+
+    func testLegacyInitializerFunctionReferencesCompileAndForward() {
+        let legacyBatchInit: ([Float], String, String, Bool?) -> BatchSTTRequest = BatchSTTRequest.init
+        let batch = legacyBatchInit([0.25], "en", "normal", true)
+        XCTAssertEqual(batch.samples, [0.25])
+        XCTAssertEqual(batch.language, "en")
+        XCTAssertEqual(batch.mode, "normal")
+        XCTAssertEqual(batch.aligned, true)
+        XCTAssertNil(batch.context)
+
+        let newBatchInit: ([Float], String, String, Bool?, STTContext?) -> BatchSTTRequest = BatchSTTRequest.init
+        let ctx = STTContext(hotwords: ["Yooz"], sessionGeneration: 3)
+        let batchWithContext = newBatchInit([0.5], "fr", "whispered", nil, ctx)
+        XCTAssertEqual(batchWithContext.context, ctx)
+
+        let legacyTouchUpInit: (
+            String,
+            TouchUpMode,
+            String?,
+            GPUWorkloadClass?,
+            [String]?,
+            String?
+        ) -> TouchUpRequest = TouchUpRequest.init
+        let touchUp = legacyTouchUpInit("hello", .standard, "en", .interactive, ["Yooz"], "Slack")
+        XCTAssertEqual(touchUp.text, "hello")
+        XCTAssertEqual(touchUp.mode, .standard)
+        XCTAssertEqual(touchUp.language, "en")
+        XCTAssertEqual(touchUp.workloadClass, .interactive)
+        XCTAssertEqual(touchUp.contextVocabulary, ["Yooz"])
+        XCTAssertEqual(touchUp.contextAppName, "Slack")
+        XCTAssertNil(touchUp.contextScenario)
+
+        let newTouchUpInit: (
+            String,
+            TouchUpMode,
+            String?,
+            GPUWorkloadClass?,
+            [String]?,
+            String?,
+            String?
+        ) -> TouchUpRequest = TouchUpRequest.init
+        let touchUpWithScenario = newTouchUpInit("hello", .light, nil, nil, nil, nil, "terminal")
+        XCTAssertEqual(touchUpWithScenario.contextScenario, "terminal")
     }
 }

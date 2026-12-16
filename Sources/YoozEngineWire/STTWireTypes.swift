@@ -200,11 +200,11 @@ public struct STTLoadRequest: Codable, Sendable, Equatable {
 /// Optional per-request / per-session contextual biasing metadata for STT
 /// (engine#320, Epic 2 E2.4a).
 ///
-/// Privacy: `CustomStringConvertible` and `CustomDebugStringConvertible`
-/// intentionally redact all raw vocabulary terms and domain hints so
-/// accidental string interpolation or debug dumps never leak user vocabulary
-/// into logs.
-public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+/// Privacy: `CustomStringConvertible`, `CustomDebugStringConvertible`, and
+/// `CustomReflectable` intentionally redact all raw vocabulary terms and domain
+/// hints so accidental string interpolation, debug logs, or `dump(_:)` never
+/// leak user vocabulary into logs.
+public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     /// Maximum number of hotword terms retained by ``validated()``.
     public static let maxHotwords = 50
     /// Maximum character count per hotword term retained by ``validated()``.
@@ -268,6 +268,20 @@ public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible,
         description
     }
 
+    /// Redacted mirror so `dump(_:)` and reflection-based loggers expose
+    /// counts and generation only, never raw vocabulary or domain hints.
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "hotwordCount": hotwords?.count ?? 0,
+                "hasDomainHint": domainHint != nil,
+                "sessionGeneration": sessionGeneration as Any,
+            ],
+            displayStyle: .struct
+        )
+    }
+
     private enum CodingKeys: String, CodingKey {
         case hotwords
         case domainHint
@@ -305,13 +319,31 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         language: String = "en",
         mode: String = "normal",
         aligned: Bool? = nil,
-        context: STTContext? = nil
+        context: STTContext?
     ) {
         self.samples = samples
         self.language = language
         self.mode = mode
         self.aligned = aligned
         self.context = context
+    }
+
+    /// Source-compatible forwarding overload preserving the pre-ENG-201
+    /// initializer signature for typed function references and callers that
+    /// omit `context`.
+    public init(
+        samples: [Float],
+        language: String = "en",
+        mode: String = "normal",
+        aligned: Bool? = nil
+    ) {
+        self.init(
+            samples: samples,
+            language: language,
+            mode: mode,
+            aligned: aligned,
+            context: nil
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -345,13 +377,15 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
 /// `context` is optional and omitted on encode when `nil` so legacy stream
 /// endpoints see byte-identical `"config"` frames.
 public struct STTStreamStartRequest: Codable, Sendable, Equatable {
+    public static let expectedType = "config"
+
     public let type: String
     public let language: String
     public let mode: String
     public let context: STTContext?
 
     public init(
-        type: String = "config",
+        type: String = STTStreamStartRequest.expectedType,
         language: String = "en",
         mode: String = "normal",
         context: STTContext? = nil
@@ -368,7 +402,15 @@ public struct STTStreamStartRequest: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.type = try container.decodeIfPresent(String.self, forKey: .type) ?? "config"
+        let decodedType = try container.decode(String.self, forKey: .type)
+        guard decodedType == Self.expectedType else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: container,
+                debugDescription: "Expected stream frame type '\(Self.expectedType)', got '\(decodedType)'"
+            )
+        }
+        self.type = decodedType
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
@@ -389,11 +431,13 @@ public struct STTStreamStartRequest: Codable, Sendable, Equatable {
 /// Passing `context: nil` clears any previously bound context so prewarmed
 /// streams never bleed vocabulary across recordings.
 public struct STTStreamResetRequest: Codable, Sendable, Equatable {
+    public static let expectedType = "reset"
+
     public let type: String
     public let context: STTContext?
 
     public init(
-        type: String = "reset",
+        type: String = STTStreamResetRequest.expectedType,
         context: STTContext? = nil
     ) {
         self.type = type
@@ -406,7 +450,15 @@ public struct STTStreamResetRequest: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.type = try container.decodeIfPresent(String.self, forKey: .type) ?? "reset"
+        let decodedType = try container.decode(String.self, forKey: .type)
+        guard decodedType == Self.expectedType else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: container,
+                debugDescription: "Expected stream frame type '\(Self.expectedType)', got '\(decodedType)'"
+            )
+        }
+        self.type = decodedType
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
     }
 

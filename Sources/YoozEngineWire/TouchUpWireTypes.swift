@@ -62,7 +62,7 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
         workloadClass: GPUWorkloadClass? = nil,
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil,
-        contextScenario: String? = nil
+        contextScenario: String?
     ) {
         self.text = text
         self.mode = mode
@@ -71,6 +71,28 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
         self.contextVocabulary = contextVocabulary
         self.contextAppName = contextAppName
         self.contextScenario = contextScenario
+    }
+
+    /// Source-compatible forwarding overload preserving the pre-ENG-201
+    /// initializer signature for typed function references and callers that
+    /// omit `contextScenario`.
+    public init(
+        text: String,
+        mode: TouchUpMode,
+        language: String? = nil,
+        workloadClass: GPUWorkloadClass? = nil,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil
+    ) {
+        self.init(
+            text: text,
+            mode: mode,
+            language: language,
+            workloadClass: workloadClass,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: nil
+        )
     }
 }
 
