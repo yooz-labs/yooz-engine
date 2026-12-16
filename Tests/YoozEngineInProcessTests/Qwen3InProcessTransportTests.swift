@@ -282,6 +282,250 @@ final class Qwen3InProcessTransportTests: XCTestCase {
         }
     }
 
+    private actor LoadGate {
+        private var started = false
+        private var released = false
+        private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
+        private(set) var wasCancelled = false
+        private(set) var completedNormally = false
+
+        func markStarted() {
+            started = true
+            let waiters = startedWaiters
+            startedWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
+
+        func waitUntilStarted() async {
+            if started { return }
+            await withCheckedContinuation { continuation in
+                startedWaiters.append(continuation)
+            }
+        }
+
+        func markCancelled() {
+            wasCancelled = true
+            let waiters = releaseWaiters
+            releaseWaiters.removeAll()
+            waiters.forEach { $0.resume(throwing: CancellationError()) }
+        }
+
+        func release() {
+            released = true
+            let waiters = releaseWaiters
+            releaseWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
+
+        func waitForRelease() async throws {
+            markStarted()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if wasCancelled || Task.isCancelled {
+                        wasCancelled = true
+                        continuation.resume(throwing: CancellationError())
+                    } else if released {
+                        continuation.resume()
+                    } else {
+                        releaseWaiters.append(continuation)
+                    }
+                }
+            } onCancel: {
+                Task { await self.markCancelled() }
+            }
+            completedNormally = true
+        }
+    }
+
+    private actor LanguageCapture {
+        private(set) var languages: [STTModule.STTLanguage] = []
+        func record(_ language: STTModule.STTLanguage) {
+            languages.append(language)
+        }
+    }
+
+    // MARK: - Checkpoint-keyed load sharing & incomplete override rejection
+
+    /// Regression (Review Round 1, Finding 1): Qwen3-ASR is one multilingual
+    /// checkpoint shared across supported languages. An Arabic batch arriving
+    /// while an English load/download is in flight must share that checkpoint
+    /// load instead of cancelling it, while still passing the Arabic language
+    /// hint to its own transcription.
+    func testQwen3ArabicBatchSharesInFlightEnglishLoadWithoutCancellingAndKeepsLanguageHint() async throws {
+        let checkpointDir = try makeTempDir(prefix: "qwen3-shared-ckpt")
+        try await withQwen3ModelDir(checkpointDir) {
+            let capture = LanguageCapture()
+            let transport = InProcessTransport(
+                qwen3BatchRunner: { _, language in
+                    await capture.record(language)
+                    return ParakeetResult(
+                        text: "ok-\(language.rawValue)",
+                        finalized: "ok-\(language.rawValue)",
+                        draft: ""
+                    )
+                }
+            )
+            let client = YoozEngineClient(transport: transport)
+            try await client.connect()
+            _ = try await client.stt.setEngine(id: "qwen3_asr_preview", preload: false)
+
+            let gate = LoadGate()
+            let englishLoadTask = await YoozSTTEngine.shared.enqueueLoad(
+                language: .english,
+                loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: checkpointDir)
+            ) {
+                try await gate.waitForRelease()
+            }
+            await gate.waitUntilStarted()
+
+            let arabicBatchTask = Task {
+                try await client.stt.transcribe(
+                    audioSamples: [Float](repeating: 0, count: 1_600),
+                    language: .arabic
+                )
+            }
+
+            // Let the Arabic batch enter handleQwen3Batch and attach to the in-flight load.
+            try await Task.sleep(for: .milliseconds(50))
+            let cancelledWhileWaiting = await gate.wasCancelled
+            XCTAssertFalse(
+                cancelledWhileWaiting,
+                "Arabic batch must share the in-flight English Qwen3 checkpoint load, never cancel it"
+            )
+            let stateWhileWaiting = YoozSTTEngine.shared.loadState
+            XCTAssertEqual(stateWhileWaiting, .loading)
+
+            await gate.release()
+            try await englishLoadTask.value
+            let result = try await arabicBatchTask.value
+
+            let wasCancelled = await gate.wasCancelled
+            let completedNormally = await gate.completedNormally
+            let capturedLanguages = await capture.languages
+            XCTAssertFalse(wasCancelled)
+            XCTAssertTrue(completedNormally)
+            XCTAssertEqual(capturedLanguages, [.arabic])
+            XCTAssertEqual(capturedLanguages.first?.qwen3LanguageHint, "Arabic")
+            XCTAssertEqual(result.text, "ok-ar")
+            XCTAssertEqual(result.language, "ar")
+        }
+    }
+
+    /// Companion to the checkpoint-sharing test above: switching to a different
+    /// Qwen3 checkpoint directory must produce a distinct load key and cancel
+    /// an older in-flight checkpoint load.
+    func testQwen3DifferentCheckpointOverridesProduceDistinctLoadKeys() async throws {
+        let dirA = try makeTempDir(prefix: "qwen3-ckpt-a")
+        let dirB = try makeTempDir(prefix: "qwen3-ckpt-b")
+        XCTAssertNotEqual(
+            YoozSTTEngine.qwen3CheckpointLoadKey(for: dirA),
+            YoozSTTEngine.qwen3CheckpointLoadKey(for: dirB)
+        )
+
+        await YoozSTTEngine.shared.setBackend(.qwen3ASRPreview)
+        let gateA = LoadGate()
+        let taskA = await YoozSTTEngine.shared.enqueueLoad(
+            language: .english,
+            loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: dirA)
+        ) {
+            try await gateA.waitForRelease()
+        }
+        await gateA.waitUntilStarted()
+
+        let taskB = await YoozSTTEngine.shared.enqueueLoad(
+            language: .arabic,
+            loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: dirB)
+        ) {
+            // Immediate no-op load for distinct checkpoint B.
+        }
+        try await taskB.value
+        do {
+            try await taskA.value
+            XCTFail("expected checkpoint A load to be cancelled when checkpoint B superseded it")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let cancelledA = await gateA.wasCancelled
+        XCTAssertTrue(cancelledA)
+    }
+
+    /// Regression (Review Round 1, Finding 2): when `YOOZ_QWEN3_ASR_DIR` is set
+    /// to an incomplete checkpoint directory (missing `config.json` and/or
+    /// `model.safetensors`), `POST /v1/stt/load?wait=true` must reject it with
+    /// a typed `404 model_not_found` BEFORE fetching — even when `allowFetch`
+    /// is `true` (the default) — so the override directory is never overwritten
+    /// by a canonical 1.7B HF download.
+    func testQwen3LoadRejectsIncompleteEnvOverrideBeforeFetchingEvenWhenAllowFetchTrue() async throws {
+        struct IncompleteCase {
+            let label: String
+            let presentFiles: [String]
+            let expectedMissing: [String]
+        }
+        let cases: [IncompleteCase] = [
+            IncompleteCase(
+                label: "missing-weights",
+                presentFiles: ["config.json"],
+                expectedMissing: ["model.safetensors"]
+            ),
+            IncompleteCase(
+                label: "missing-config",
+                presentFiles: ["model.safetensors"],
+                expectedMissing: ["config.json"]
+            ),
+            IncompleteCase(
+                label: "empty-override",
+                presentFiles: [],
+                expectedMissing: ["config.json", "model.safetensors"]
+            ),
+        ]
+
+        let service = AnonymousXPCService()
+        defer { service.invalidate() }
+        let client = service.makeClient()
+        try await client.connect()
+        _ = try await client.stt.setEngine(id: "qwen3_asr_preview", preload: false)
+
+        for testCase in cases {
+            let overrideDir = try makeTempDir(prefix: "qwen3-incomplete-\(testCase.label)")
+            for file in testCase.presentFiles {
+                try Data("{}".utf8).write(to: overrideDir.appendingPathComponent(file))
+            }
+
+            try await withQwen3ModelDir(overrideDir) {
+                do {
+                    // `client.stt.loadModel` sends allowFetch=nil -> true by default.
+                    _ = try await client.stt.loadModel(language: .english)
+                    XCTFail("expected typed 404 model_not_found for incomplete override (\(testCase.label))")
+                } catch let error as YoozEngineError {
+                    guard case .serverError(let status, let code, let message) = error else {
+                        return XCTFail("expected serverError 404 model_not_found (\(testCase.label)), got \(error)")
+                    }
+                    XCTAssertEqual(status, 404, "case \(testCase.label)")
+                    XCTAssertEqual(code, "model_not_found", "case \(testCase.label)")
+                    XCTAssertTrue(
+                        message.contains("YOOZ_QWEN3_ASR_DIR"),
+                        "message should reference YOOZ_QWEN3_ASR_DIR (\(testCase.label)), got '\(message)'"
+                    )
+                    for missing in testCase.expectedMissing {
+                        XCTAssertTrue(
+                            message.contains(missing),
+                            "message should name missing '\(missing)' (\(testCase.label)), got '\(message)'"
+                        )
+                    }
+                }
+
+                // Confirm nothing was fetched or written into the override directory.
+                let remaining = try FileManager.default.contentsOfDirectory(atPath: overrideDir.path).sorted()
+                XCTAssertEqual(
+                    remaining,
+                    testCase.presentFiles.sorted(),
+                    "override dir must stay untouched when rejected before fetch (\(testCase.label))"
+                )
+            }
+        }
+    }
+
     // MARK: - Error mapping contract
 
     func testMapQwen3ErrorPreservesStructuredStatusAndCode() {

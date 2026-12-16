@@ -55,10 +55,18 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         let wavPath: String
     }
 
+    private struct LoadedClip {
+        let samples: [Float]
+        let sourceDurationSec: Double
+        let loopedToTarget: Bool
+    }
+
     private struct RecordInput {
         let model: String
         let language: String
         let clipSec: Int
+        let sourceDurationSec: Double
+        let loopedToTarget: Bool
         let coldMs: Double
         let loadMs: Double
         let firstInferMs: Double
@@ -74,6 +82,8 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         let model: String
         let language: String
         let clip_sec: Int
+        let source_duration_sec: Double
+        let looped_to_target: Bool
         let cold_ms: Double
         let load_ms: Double
         let first_infer_ms: Double
@@ -93,7 +103,56 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         let build_config: String
         let hardware: String
         let ram_gb: Int
+        let hardware_caveat: String
         let tokenizer_parity: [String: String]?
+    }
+
+    func testLoadSlicedPCMRecordsSourceDurationAndLoopedFlag() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eng301-wav-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build a minimal 2.0s 16 kHz mono 16-bit PCM WAV fixture.
+        let sampleCount = 32_000
+        let dataBytes = UInt32(sampleCount * MemoryLayout<Int16>.size)
+        var wav = Data()
+        wav.append(contentsOf: "RIFF".utf8)
+        var riffSize = (36 + dataBytes).littleEndian
+        wav.append(Data(bytes: &riffSize, count: 4))
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        var fmtSize = UInt32(16).littleEndian
+        wav.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        var channels = UInt16(1).littleEndian
+        var sampleRate = UInt32(16_000).littleEndian
+        var byteRate = UInt32(32_000).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        wav.append(Data(bytes: &audioFormat, count: 2))
+        wav.append(Data(bytes: &channels, count: 2))
+        wav.append(Data(bytes: &sampleRate, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bitsPerSample, count: 2))
+        wav.append(contentsOf: "data".utf8)
+        var dataChunkSize = dataBytes.littleEndian
+        wav.append(Data(bytes: &dataChunkSize, count: 4))
+        wav.append(Data(count: Int(dataBytes)))
+
+        let wavURL = dir.appendingPathComponent("two_sec.wav")
+        try wav.write(to: wavURL)
+
+        let shortClip = try Self.loadSlicedPCM(path: wavURL.path, seconds: 1)
+        XCTAssertEqual(shortClip.samples.count, 16_000)
+        XCTAssertEqual(shortClip.sourceDurationSec, 2.0, accuracy: 0.001)
+        XCTAssertFalse(shortClip.loopedToTarget)
+
+        let loopedClip = try Self.loadSlicedPCM(path: wavURL.path, seconds: 5)
+        XCTAssertEqual(loopedClip.samples.count, 80_000)
+        XCTAssertEqual(loopedClip.sourceDurationSec, 2.0, accuracy: 0.001)
+        XCTAssertTrue(loopedClip.loopedToTarget)
     }
 
     func testRunSingleNativeBaseline() async throws {
@@ -174,10 +233,11 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
     // MARK: - Model runners
 
     private func benchParakeet(clipSec: Int, warmTrials: Int) async throws -> BaselineRecord {
-        let pcm = try Self.loadSlicedPCM(
+        let clip = try Self.loadSlicedPCM(
             path: "/Volumes/S1/yooz/stt-test-data/english/test_001.wav",
             seconds: clipSec
         )
+        let pcm = clip.samples
         let service = AnonymousXPCService()
         defer { service.invalidate() }
         let client = service.makeClient()
@@ -222,6 +282,8 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
             model: "parakeet-tdt-0.6b-v3",
             language: "en",
             clipSec: clipSec,
+            sourceDurationSec: clip.sourceDurationSec,
+            loopedToTarget: clip.loopedToTarget,
             coldMs: coldMs,
             loadMs: loadMs,
             firstInferMs: firstInferMs,
@@ -243,10 +305,11 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
     ) async throws -> BaselineRecord {
         let fm = FileManager.default
         let srcURL = URL(fileURLWithPath: snapshotDir)
-        let pcm = try Self.loadSlicedPCM(
+        let clip = try Self.loadSlicedPCM(
             path: "/Volumes/S1/yooz/stt-test-data/english/test_001.wav",
             seconds: clipSec
         )
+        let pcm = clip.samples
 
         // Stage a clean temp symlink dir so we never mutate the research cache.
         let stageDir = fm.temporaryDirectory
@@ -369,6 +432,8 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
             model: modelName,
             language: "en",
             clipSec: clipSec,
+            sourceDurationSec: clip.sourceDurationSec,
+            loopedToTarget: clip.loopedToTarget,
             coldMs: coldMs,
             loadMs: loadMs,
             firstInferMs: firstInferMs,
@@ -386,7 +451,8 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         clipSec: Int,
         warmTrials: Int
     ) throws -> BaselineRecord {
-        let pcm = try Self.loadSlicedPCM(path: spec.wavPath, seconds: clipSec)
+        let clip = try Self.loadSlicedPCM(path: spec.wavPath, seconds: clipSec)
+        let pcm = clip.samples
         Memory.cacheLimit = EngineConfig.mlxCacheBudgetPerCategoryBytes
         Memory.peakMemory = 0
 
@@ -422,6 +488,8 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
             model: spec.modelName,
             language: spec.language,
             clipSec: clipSec,
+            sourceDurationSec: clip.sourceDurationSec,
+            loopedToTarget: clip.loopedToTarget,
             coldMs: coldMs,
             loadMs: loadMs,
             firstInferMs: firstInferMs,
@@ -446,10 +514,14 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         #else
         buildConfig = "release"
         #endif
+        let hardware = Self.cpuBrand()
+        let ramGB = Self.ramGB()
         return BaselineRecord(
             model: input.model,
             language: input.language,
             clip_sec: input.clipSec,
+            source_duration_sec: Self.round2(input.sourceDurationSec),
+            looped_to_target: input.loopedToTarget,
             cold_ms: Self.round2(input.coldMs),
             load_ms: Self.round2(input.loadMs),
             first_infer_ms: Self.round2(input.firstInferMs),
@@ -467,8 +539,9 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
             aligned_tokens_count: input.alignedTokensCount,
             execution_path: input.executionPath,
             build_config: buildConfig,
-            hardware: Self.cpuBrand(),
-            ram_gb: Self.ramGB(),
+            hardware: hardware,
+            ram_gb: ramGB,
+            hardware_caveat: Self.hardwareCaveat(hardware: hardware, ramGB: ramGB),
             tokenizer_parity: input.tokenizerParity
         )
     }
@@ -544,7 +617,16 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         return Int(mem / (1024 * 1024 * 1024))
     }
 
-    private static func loadSlicedPCM(path: String, seconds: Int) throws -> [Float] {
+    private static func hardwareCaveat(hardware: String, ramGB: Int) -> String {
+        if let override = ProcessInfo.processInfo.environment["YOOZ_ENG301_HARDWARE_CAVEAT"],
+           !override.isEmpty {
+            return override
+        }
+        let chip = hardware.hasPrefix("Apple ") ? String(hardware.dropFirst("Apple ".count)) : hardware
+        return "Measured on \(chip) \(ramGB)GB dev host; Air RSS verification deferred to Air host"
+    }
+
+    private static func loadSlicedPCM(path: String, seconds: Int) throws -> LoadedClip {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         var idx = 12
         var base: [Float]?
@@ -571,15 +653,24 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         guard let base, !base.isEmpty else {
             throw NSError(domain: "NativeSTTBaselineBench", code: 1)
         }
+        let sourceDurationSec = Double(base.count) / 16_000.0
         let target = seconds * 16_000
         if target <= base.count {
-            return Array(base[..<target])
+            return LoadedClip(
+                samples: Array(base[..<target]),
+                sourceDurationSec: sourceDurationSec,
+                loopedToTarget: false
+            )
         }
         var out = base
         out.reserveCapacity(target)
         while out.count < target {
             out.append(contentsOf: base)
         }
-        return Array(out[..<target])
+        return LoadedClip(
+            samples: Array(out[..<target]),
+            sourceDurationSec: sourceDurationSec,
+            loopedToTarget: true
+        )
     }
 }

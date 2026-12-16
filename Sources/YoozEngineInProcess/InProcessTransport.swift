@@ -56,6 +56,12 @@ public final class InProcessTransport: EngineTransport {
 
     private let host: EngineInProcessHost
 
+    /// Optional internal test seam for Qwen3 batch transcription. Production
+    /// callers always leave this `nil` so `handleQwen3Batch` verifies
+    /// `Qwen3ASRBackend.shared.isLoaded` and invokes
+    /// `YoozSTTEngine.shared.batchTranscribeQwen3Throwing`.
+    private let qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
+
     /// STT batch forensics (yooz-labs/yooz-whisper#280): same
     /// subsystem/category as `XPCServiceHandler`'s request-forensics logger
     /// so `log stream --predicate 'subsystem == "live.yooz.engine"'` shows
@@ -95,6 +101,15 @@ public final class InProcessTransport: EngineTransport {
 
     public init(host: EngineInProcessHost = .shared) {
         self.host = host
+        self.qwen3BatchRunner = nil
+    }
+
+    init(
+        host: EngineInProcessHost = .shared,
+        qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
+    ) {
+        self.host = host
+        self.qwen3BatchRunner = qwen3BatchRunner
     }
 
     /// Dispatch a request through the endpoint table. Returns nil when the
@@ -596,8 +611,14 @@ public final class InProcessTransport: EngineTransport {
                     message: "Language '\(request.language)' is not supported by Qwen3-ASR"
                 )
             }
-            let task = await YoozSTTEngine.shared.enqueueLoad(language: language) {
-                try await Self.runQwen3Load(language: language, allowFetch: allowFetch)
+            let targetDir = Qwen3ASRModelFetcher.defaultModelDir.standardizedFileURL
+            let task = await YoozSTTEngine.shared.enqueueLoad(
+                language: language,
+                loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: targetDir)
+            ) {
+                try await Self.runQwen3Load(
+                    modelDir: targetDir, language: language, allowFetch: allowFetch
+                )
             }
             if wait {
                 do {
@@ -664,8 +685,18 @@ public final class InProcessTransport: EngineTransport {
         let loadedDir = await Qwen3ASRBackend.shared.currentModelDirectory?.standardizedFileURL
         let alreadyLoaded = isLoaded && loadedDir == targetDir
         if !alreadyLoaded {
-            let loadTask = await YoozSTTEngine.shared.enqueueLoad(language: language) {
-                try await Self.runQwen3Load(language: language, allowFetch: false)
+            // Key load coalescing by checkpoint directory rather than language:
+            // Qwen3-ASR is one multilingual checkpoint where language is only a
+            // per-transcription prompt hint, so an Arabic batch arriving while
+            // an English download/load is in flight shares that work instead of
+            // cancelling it.
+            let loadTask = await YoozSTTEngine.shared.enqueueLoad(
+                language: language,
+                loadKey: YoozSTTEngine.qwen3CheckpointLoadKey(for: targetDir)
+            ) {
+                try await Self.runQwen3Load(
+                    modelDir: targetDir, language: language, allowFetch: false
+                )
             }
             do {
                 try await awaitLoadOrTypedDeadline(
@@ -676,22 +707,30 @@ public final class InProcessTransport: EngineTransport {
             }
         }
 
-        guard await Qwen3ASRBackend.shared.isLoaded else {
-            throw YoozEngineError.serverError(
-                statusCode: 503,
-                code: "pipeline_not_loaded",
-                message: "Qwen3-ASR pipeline is not loaded; call /v1/stt/load before /v1/stt/batch."
-            )
-        }
-
         let result: ParakeetResult
-        do {
-            result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
-                samples: request.samples,
-                language: language
-            )
-        } catch {
-            throw Self.mapQwen3Error(error)
+        if let qwen3BatchRunner {
+            do {
+                result = try await qwen3BatchRunner(request.samples, language)
+            } catch {
+                throw Self.mapQwen3Error(error)
+            }
+        } else {
+            guard await Qwen3ASRBackend.shared.isLoaded else {
+                throw YoozEngineError.serverError(
+                    statusCode: 503,
+                    code: "pipeline_not_loaded",
+                    message: "Qwen3-ASR pipeline is not loaded; call /v1/stt/load before /v1/stt/batch."
+                )
+            }
+
+            do {
+                result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
+                    samples: request.samples,
+                    language: language
+                )
+            } catch {
+                throw Self.mapQwen3Error(error)
+            }
         }
 
         let aligned = request.aligned == true
@@ -709,71 +748,94 @@ public final class InProcessTransport: EngineTransport {
         return data
     }
 
+    /// Minimum checkpoint artifacts that must exist in an explicit
+    /// `YOOZ_QWEN3_ASR_DIR` override before tokenizer prep and pipeline load.
+    private static let qwen3OverrideRequiredFiles = [
+        "config.json",
+        "model.safetensors",
+    ]
+
     /// Materialize (when `allowFetch` is true), validate tokenizer readiness,
     /// and load the Qwen3-ASR pipeline. Mirrors `APIServer.runSTTLoad` so the
     /// in-process / XPC transport and loopback server share the same contract.
     ///
-    /// When `YOOZ_QWEN3_ASR_DIR` explicitly points at a pre-staged checkpoint
-    /// directory containing `config.json` + `model.safetensors` (for example a
-    /// local 0.6B-4bit or 1.7B-8bit HF snapshot without the fetcher sentinel),
-    /// skips the 1.7B HF download so pre-staged weights are never overwritten,
-    /// while still running `Qwen3ASRTokenizerPrep.prepare(modelDir:)`.
+    /// When `YOOZ_QWEN3_ASR_DIR` is set, the caller explicitly selected a
+    /// local checkpoint directory (for example a pre-staged 0.6B-4bit or
+    /// 1.7B-8bit HF snapshot without the fetcher sentinel). Incomplete
+    /// overrides are rejected immediately with a typed `modelNotFound` error
+    /// before fetching — never silently overwritten by downloading the
+    /// canonical 1.7B-8bit checkpoint into the override path. Complete
+    /// overrides skip the HF download while still running
+    /// `Qwen3ASRTokenizerPrep.prepare(modelDir:)`.
     static func runQwen3Load(
+        modelDir: URL = Qwen3ASRModelFetcher.defaultModelDir,
         language: STTModule.STTLanguage,
         allowFetch: Bool
     ) async throws {
         let engine = YoozSTTEngine.shared
-        let modelDir = Qwen3ASRModelFetcher.defaultModelDir
         let fetcher = Qwen3ASRModelFetcher.shared
-        let ready = await fetcher.isModelDirReady(modelDir)
         let fm = FileManager.default
         let hasEnvOverride = ProcessInfo.processInfo.environment["YOOZ_QWEN3_ASR_DIR"] != nil
-        let isPreStagedOverride = hasEnvOverride
-            && fm.fileExists(atPath: modelDir.appendingPathComponent("config.json").path)
-            && fm.fileExists(atPath: modelDir.appendingPathComponent("model.safetensors").path)
 
-        if !ready && !isPreStagedOverride {
-            if !allowFetch {
+        if hasEnvOverride {
+            let missingFiles = qwen3OverrideRequiredFiles.filter { fileName in
+                var isDirectory: ObjCBool = false
+                let path = modelDir.appendingPathComponent(fileName).path
+                return !(fm.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue)
+            }
+            if !missingFiles.isEmpty {
                 throw YoozSTTError.modelNotFound(
-                    "Qwen3-ASR model not on disk and allow_fetch=false; "
-                        + "bring the model directory into place first."
+                    "YOOZ_QWEN3_ASR_DIR override at \(modelDir.path) is incomplete "
+                        + "(missing: \(missingFiles.joined(separator: ", "))); "
+                        + "refusing to fetch canonical checkpoint into override directory."
                 )
             }
-            await engine.setDownloadProgress(0)
-            let stream = await fetcher.download(into: modelDir)
-            var totalBytes: Int64 = 0
-            var perFileWritten: [String: Int64] = [:]
-            var lastPublished: Double = 0
-            let publishStep: Double = 0.005
-            for try await event in stream {
-                switch event {
-                case .manifestResolved(let total, _):
-                    totalBytes = total
-                case .fileStarted(let path, _):
-                    if perFileWritten[path] == nil {
-                        perFileWritten[path] = 0
-                    }
-                case .fileBytes(let path, let completed, _):
-                    perFileWritten[path] = completed
-                case .fileFinished(let path, let bytes):
-                    perFileWritten[path] = bytes
-                case .tokenizerPrepStarted,
-                     .tokenizerPrepFinished,
-                     .done:
-                    break
-                }
-                if totalBytes > 0 {
-                    let sumBytes = perFileWritten.values.reduce(0, +)
-                    let fraction = min(Double(sumBytes) / Double(totalBytes), 1.0)
-                    if fraction - lastPublished >= publishStep {
-                        lastPublished = fraction
-                        await engine.setDownloadProgress(fraction)
-                    }
-                }
-            }
-            await engine.setDownloadProgress(1.0)
-        } else {
             try await Qwen3ASRTokenizerPrep.prepare(modelDir: modelDir)
+        } else {
+            let ready = await fetcher.isModelDirReady(modelDir)
+            if !ready {
+                if !allowFetch {
+                    throw YoozSTTError.modelNotFound(
+                        "Qwen3-ASR model not on disk and allow_fetch=false; "
+                            + "bring the model directory into place first."
+                    )
+                }
+                await engine.setDownloadProgress(0)
+                let stream = await fetcher.download(into: modelDir)
+                var totalBytes: Int64 = 0
+                var perFileWritten: [String: Int64] = [:]
+                var lastPublished: Double = 0
+                let publishStep: Double = 0.005
+                for try await event in stream {
+                    switch event {
+                    case .manifestResolved(let total, _):
+                        totalBytes = total
+                    case .fileStarted(let path, _):
+                        if perFileWritten[path] == nil {
+                            perFileWritten[path] = 0
+                        }
+                    case .fileBytes(let path, let completed, _):
+                        perFileWritten[path] = completed
+                    case .fileFinished(let path, let bytes):
+                        perFileWritten[path] = bytes
+                    case .tokenizerPrepStarted,
+                         .tokenizerPrepFinished,
+                         .done:
+                        break
+                    }
+                    if totalBytes > 0 {
+                        let sumBytes = perFileWritten.values.reduce(0, +)
+                        let fraction = min(Double(sumBytes) / Double(totalBytes), 1.0)
+                        if fraction - lastPublished >= publishStep {
+                            lastPublished = fraction
+                            await engine.setDownloadProgress(fraction)
+                        }
+                    }
+                }
+                await engine.setDownloadProgress(1.0)
+            } else {
+                try await Qwen3ASRTokenizerPrep.prepare(modelDir: modelDir)
+            }
         }
 
         try await engine.start(language: language, allowFetch: allowFetch)
