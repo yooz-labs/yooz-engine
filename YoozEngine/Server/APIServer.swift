@@ -2570,6 +2570,7 @@ final class APIServer: ObservableObject {
                     code: "invalid_request"
                 )
             }
+            let batchContext = body.context?.validated()
 
             switch active {
             case .parakeet, .fastConformer:
@@ -2612,7 +2613,8 @@ final class APIServer: ObservableObject {
                         do {
                             result = try await engine.batchTranscribeQwen3Throwing(
                                 samples: body.samples,
-                                language: language
+                                language: language,
+                                context: batchContext
                             )
                         } catch let asrError as Qwen3ASRError {
                             return mapQwen3BatchError(asrError)
@@ -2640,7 +2642,8 @@ final class APIServer: ObservableObject {
                     do {
                         aligned = try await engine.batchTranscribeAligned(
                             samples: body.samples,
-                            mode: mode
+                            mode: mode,
+                            context: batchContext
                         )
                     } catch YoozSTTError.notReady {
                         // Distinguishable from silent-input 200s: callers
@@ -2689,7 +2692,8 @@ final class APIServer: ObservableObject {
                     do {
                         result = try await engine.batchTranscribeQwen3Throwing(
                             samples: body.samples,
-                            language: language
+                            language: language,
+                            context: batchContext
                         )
                     } catch let asrError as Qwen3ASRError {
                         return mapQwen3BatchError(asrError)
@@ -2707,7 +2711,9 @@ final class APIServer: ObservableObject {
                         language: language.rawValue
                     ))
                 }
-                let result = await engine.batchTranscribe(samples: body.samples, mode: mode)
+                let result = await engine.batchTranscribe(
+                    samples: body.samples, mode: mode, context: batchContext
+                )
                 return try jsonResponse(YoozEngineWire.TranscriptionResult(
                     text: result.text,
                     finalized: result.finalized,
@@ -2743,7 +2749,7 @@ final class APIServer: ObservableObject {
                 let wantsAligned = body.aligned ?? false
                 do {
                     if wantsAligned {
-                        let aligned = try await engine.batchTranscribeAligned(samples: body.samples)
+                        let aligned = try await engine.batchTranscribeAligned(samples: body.samples, context: batchContext)
                         let wireTokens = aligned.tokens.map { tok in
                             AlignedToken(
                                 text: tok.text,
@@ -2759,7 +2765,7 @@ final class APIServer: ObservableObject {
                             tokens: wireTokens
                         ))
                     }
-                    let text = try await engine.batchTranscribe(samples: body.samples)
+                    let text = try await engine.batchTranscribe(samples: body.samples, context: batchContext)
                     return try jsonResponse(YoozEngineWire.TranscriptionResult(
                         text: text,
                         finalized: text,
@@ -2797,7 +2803,7 @@ final class APIServer: ObservableObject {
         )
         #endif
 
-        wsRouter.ws("/v1/stt/stream") { [weak self] inbound, outbound, context in
+        wsRouter.ws("/v1/stt/stream") { [weak self] inbound, outbound, _ in
             let encoder = JSONEncoder()
 
             // Encode a WSSTTError and send it to the client. Used both
@@ -2806,18 +2812,30 @@ final class APIServer: ObservableObject {
             // is optional so this matches the legacy single-arg call
             // sites; new code can pass typed `WSSTTErrorCode` values.
             func sendError(
-                _ message: String, code: WSSTTErrorCode? = nil
+                _ message: String, code: WSSTTErrorCode? = nil, resetID: UUID? = nil
             ) async {
                 do {
                     let json = try encoder.encode(
                         WSSTTError(
-                            type: "error", message: message, code: code
+                            type: "error", message: message, code: code, resetID: resetID
                         )
                     )
                     guard let jsonStr = String(data: json, encoding: .utf8) else { return }
                     try await outbound.write(.text(jsonStr))
                 } catch {
                     sttLogger.error("Failed to send error message: \(error)")
+                }
+            }
+
+            func sendResetAck(_ sessionGeneration: UInt64?, resetID: UUID?) async {
+                do {
+                    let json = try encoder.encode(
+                        WSSTTResetAck(sessionGeneration: sessionGeneration, resetID: resetID)
+                    )
+                    guard let jsonStr = String(data: json, encoding: .utf8) else { return }
+                    try await outbound.write(.text(jsonStr))
+                } catch {
+                    sttLogger.error("Failed to send reset ack: \(error)")
                 }
             }
 
@@ -2881,6 +2899,7 @@ final class APIServer: ObservableObject {
 
                 var appleConfigured = false
                 var appleBuffer: [Float] = []
+                var appleContextState = WSSTTContextState()
                 appleBuffer.reserveCapacity(16_000 * 30)  // ~30 s typical recording
 
                 sttLogger.info("STT WebSocket client connected (apple_stt)")
@@ -2897,20 +2916,21 @@ final class APIServer: ObservableObject {
                     if abort.flag {
                         await sendError("Stream cancelled: STT engine was switched")
                         appleBuffer.removeAll(keepingCapacity: false)
+                        appleContextState.clearBoundContext()
                         abortedDuringLoop = true
                         break
                     }
                     switch message {
                     case .text(let text):
-                        let config: WSSTTConfig
+                        guard let data = text.data(using: .utf8) else {
+                            sttLogger.warning("Received non-UTF8 text message")
+                            continue
+                        }
+                        let frameType: WSSTTFrameType
                         do {
-                            guard let data = text.data(using: .utf8) else {
-                                sttLogger.warning("Received non-UTF8 text message")
-                                continue
-                            }
-                            config = try JSONDecoder().decode(WSSTTConfig.self, from: data)
+                            frameType = try JSONDecoder().decode(WSSTTFrameType.self, from: data)
                         } catch {
-                            sttLogger.warning("Invalid text message: \(error)")
+                            sttLogger.warning("Invalid text message frame (apple_stt)")
                             await sendError(
                                 "Invalid message format",
                                 code: .invalidMessageFormat
@@ -2918,8 +2938,24 @@ final class APIServer: ObservableObject {
                             continue
                         }
 
-                        if config.type == "config" {
-                            let languageCode = config.language ?? "en"
+                        switch frameType.type {
+                        case STTStreamStartRequest.expectedType:
+                            let startRequest: STTStreamStartRequest
+                            do {
+                                startRequest = try JSONDecoder().decode(
+                                    STTStreamStartRequest.self,
+                                    from: data
+                                )
+                            } catch {
+                                sttLogger.warning("Invalid config message frame (apple_stt)")
+                                await sendError(
+                                    "Invalid message format",
+                                    code: .invalidMessageFormat
+                                )
+                                continue
+                            }
+
+                            let languageCode = startRequest.language
                             guard let appleLanguage = AppleSTTLanguage.from(
                                 rawCode: languageCode
                             ) else {
@@ -2939,6 +2975,16 @@ final class APIServer: ObservableObject {
                                 )
                                 continue
                             }
+                            var nextContextState = appleContextState
+                            do {
+                                try nextContextState.bind(startRequest.context)
+                            } catch let bindError as WSSTTContextBindError {
+                                await sendError(
+                                    bindError.message,
+                                    code: .staleSessionGeneration
+                                )
+                                continue
+                            }
                             do {
                                 try await AppleSTTEngine.shared.start(
                                     language: appleLanguage
@@ -2951,6 +2997,7 @@ final class APIServer: ObservableObject {
                                 )
                                 continue
                             }
+                            appleContextState = nextContextState
                             appleConfigured = true
                             // Each `config` resets the transcript — mirrors
                             // the qwen3 session-reset semantics.
@@ -2966,8 +3013,53 @@ final class APIServer: ObservableObject {
                             } catch {
                                 sttLogger.error("Failed to send ready message: \(error)")
                             }
+                            let redactedContext = appleContextState.boundContext?.description ?? "none"
                             sttLogger.info(
-                                "STT stream configured: language=\(languageCode), backend=apple_stt"
+                                "STT stream configured: language=\(languageCode), backend=apple_stt, context=\(redactedContext)"
+                            )
+
+                        case STTStreamResetRequest.expectedType:
+                            let resetRequest: STTStreamResetRequest
+                            do {
+                                resetRequest = try JSONDecoder().decode(
+                                    STTStreamResetRequest.self,
+                                    from: data
+                                )
+                            } catch {
+                                sttLogger.warning("Invalid reset message frame (apple_stt)")
+                                await sendError(
+                                    "Invalid message format",
+                                    code: .invalidMessageFormat,
+                                    resetID: frameType.resetID
+                                )
+                                continue
+                            }
+
+                            do {
+                                try appleContextState.bind(resetRequest.context)
+                            } catch let bindError as WSSTTContextBindError {
+                                await sendError(
+                                    bindError.message,
+                                    code: .staleSessionGeneration,
+                                    resetID: frameType.resetID
+                                )
+                                continue
+                            }
+                            appleBuffer.removeAll(keepingCapacity: true)
+                            await sendResetAck(
+                                appleContextState.boundContext?.sessionGeneration,
+                                resetID: resetRequest.resetID
+                            )
+                            let redactedContext = appleContextState.boundContext?.description ?? "none"
+                            sttLogger.info(
+                                "STT stream reset: backend=apple_stt, context=\(redactedContext)"
+                            )
+
+                        default:
+                            sttLogger.warning("Unsupported text frame type (apple_stt)")
+                            await sendError(
+                                "Invalid message format",
+                                code: .invalidMessageFormat
                             )
                         }
 
@@ -3077,6 +3169,7 @@ final class APIServer: ObservableObject {
                     ))
                 }
                 appleBuffer.removeAll(keepingCapacity: false)
+                appleContextState.clearBoundContext()
                 sttLogger.info("STT WebSocket client disconnected (apple_stt)")
                 await MainActor.run { [weak self] in self?.sttStreamCancel = nil }
                 return
@@ -3090,6 +3183,10 @@ final class APIServer: ObservableObject {
             // backend. Owns its own audio buffer; the underlying
             // backend actor serializes concurrent transcribe calls.
             var qwen3Session: Qwen3ASRStreamingSession?
+            var qwen3LanguageHint: String = "English"
+            // Per-connection contextual biasing state with monotonic
+            // sessionGeneration tracking (ENG-202).
+            var contextState = WSSTTContextState()
             // Wall clock at session start for the telemetry record
             // emitted on `final`. Set when the qwen3 session is
             // configured (matches "stream start" semantics).
@@ -3187,16 +3284,15 @@ final class APIServer: ObservableObject {
                 }
                 switch message {
                 case .text(let text):
-                    // Config message: {"type":"config","language":"en","mode":"normal"}
-                    let config: WSSTTConfig
+                    guard let data = text.data(using: .utf8) else {
+                        sttLogger.warning("Received non-UTF8 text message")
+                        continue
+                    }
+                    let frameType: WSSTTFrameType
                     do {
-                        guard let data = text.data(using: .utf8) else {
-                            sttLogger.warning("Received non-UTF8 text message")
-                            continue
-                        }
-                        config = try JSONDecoder().decode(WSSTTConfig.self, from: data)
+                        frameType = try JSONDecoder().decode(WSSTTFrameType.self, from: data)
                     } catch {
-                        sttLogger.warning("Invalid text message: \(error)")
+                        sttLogger.warning("Invalid text message frame")
                         await sendError(
                             "Invalid message format",
                             code: .invalidMessageFormat
@@ -3204,8 +3300,25 @@ final class APIServer: ObservableObject {
                         continue
                     }
 
-                    if config.type == "config" {
-                        let languageCode = config.language ?? "en"
+                    switch frameType.type {
+                    case STTStreamStartRequest.expectedType:
+                        // Config message: {"type":"config","language":"en","mode":"normal","context":...}
+                        let startRequest: STTStreamStartRequest
+                        do {
+                            startRequest = try JSONDecoder().decode(
+                                STTStreamStartRequest.self,
+                                from: data
+                            )
+                        } catch {
+                            sttLogger.warning("Invalid config message frame")
+                            await sendError(
+                                "Invalid message format",
+                                code: .invalidMessageFormat
+                            )
+                            continue
+                        }
+
+                        let languageCode = startRequest.language
                         guard let language = STTLanguage.fromCode(languageCode) else {
                             await sendError(
                                 "Unknown language: \(languageCode)",
@@ -3218,6 +3331,17 @@ final class APIServer: ObservableObject {
                             await sendError(
                                 "Language not implemented: \(language.displayName)",
                                 code: .languageNotImplemented
+                            )
+                            continue
+                        }
+
+                        var nextContextState = contextState
+                        do {
+                            try nextContextState.bind(startRequest.context)
+                        } catch let bindError as WSSTTContextBindError {
+                            await sendError(
+                                bindError.message,
+                                code: .staleSessionGeneration
                             )
                             continue
                         }
@@ -3256,6 +3380,8 @@ final class APIServer: ObservableObject {
                                 continue
                             }
 
+                            contextState = nextContextState
+
                             // Discard any prior session — clients
                             // sending a second `config` reset the
                             // transcript. Mirrors how the legacy
@@ -3263,8 +3389,9 @@ final class APIServer: ObservableObject {
                             if let existing = qwen3Session {
                                 await existing.discard()
                             }
+                            qwen3LanguageHint = language.qwen3LanguageHint
                             qwen3Session = Qwen3ASRStreamingSession(
-                                languageHint: language.qwen3LanguageHint
+                                languageHint: qwen3LanguageHint
                             )
                             qwen3StreamStartedMs =
                                 DispatchTime.now().uptimeNanoseconds / 1_000_000
@@ -3286,8 +3413,9 @@ final class APIServer: ObservableObject {
                             } catch {
                                 sttLogger.error("Failed to send ready message: \(error)")
                             }
+                            let redactedContext = contextState.boundContext?.description ?? "none"
                             sttLogger.info(
-                                "STT stream configured: language=\(languageCode), backend=qwen3_asr_preview"
+                                "STT stream configured: language=\(languageCode), backend=qwen3_asr_preview, context=\(redactedContext)"
                             )
                             continue
                         }
@@ -3302,7 +3430,8 @@ final class APIServer: ObservableObject {
                             continue
                         }
 
-                        let mode = AudioMode(rawValue: config.mode ?? "normal") ?? .normal
+                        contextState = nextContextState
+                        let mode = AudioMode(rawValue: startRequest.mode) ?? .normal
                         transcriber = sttEngine.createBatchTranscriber(mode: mode)
 
                         do {
@@ -3313,7 +3442,59 @@ final class APIServer: ObservableObject {
                         } catch {
                             sttLogger.error("Failed to send ready message: \(error)")
                         }
-                        sttLogger.info("STT stream configured: language=\(languageCode), mode=\(mode.rawValue)")
+                        let redactedContext = contextState.boundContext?.description ?? "none"
+                        sttLogger.info("STT stream configured: language=\(languageCode), mode=\(mode.rawValue), context=\(redactedContext)")
+
+                    case STTStreamResetRequest.expectedType:
+                        let resetRequest: STTStreamResetRequest
+                        do {
+                            resetRequest = try JSONDecoder().decode(
+                                STTStreamResetRequest.self,
+                                from: data
+                            )
+                        } catch {
+                            sttLogger.warning("Invalid reset message frame")
+                            await sendError(
+                                "Invalid message format",
+                                code: .invalidMessageFormat,
+                                resetID: frameType.resetID
+                            )
+                            continue
+                        }
+
+                        do {
+                            try contextState.bind(resetRequest.context)
+                        } catch let bindError as WSSTTContextBindError {
+                            await sendError(
+                                bindError.message,
+                                code: .staleSessionGeneration,
+                                resetID: frameType.resetID
+                            )
+                            continue
+                        }
+
+                        if let existing = qwen3Session {
+                            await existing.discard()
+                            qwen3Session = Qwen3ASRStreamingSession(
+                                languageHint: qwen3LanguageHint
+                            )
+                            qwen3StreamStartedMs =
+                                DispatchTime.now().uptimeNanoseconds / 1_000_000
+                            qwen3BufferCapWarned = false
+                        } else {
+                            transcriber?.reset()
+                        }
+
+                        await sendResetAck(contextState.boundContext?.sessionGeneration, resetID: resetRequest.resetID)
+                        let redactedContext = contextState.boundContext?.description ?? "none"
+                        sttLogger.info("STT stream reset: context=\(redactedContext)")
+
+                    default:
+                        sttLogger.warning("Unsupported text frame type")
+                        await sendError(
+                            "Invalid message format",
+                            code: .invalidMessageFormat
+                        )
                     }
 
                 case .binary(var buffer):
@@ -3542,6 +3723,7 @@ final class APIServer: ObservableObject {
                 ))
             }
 
+            contextState.clearBoundContext()
             sttLogger.info("STT WebSocket client disconnected")
             await MainActor.run { [weak self] in self?.sttStreamCancel = nil }
             #else

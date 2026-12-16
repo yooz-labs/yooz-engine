@@ -62,6 +62,25 @@ public final class InProcessTransport: EngineTransport {
     /// `YoozSTTEngine.shared.batchTranscribeQwen3Throwing`.
     private let qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
 
+    /// Optional internal test seam capturing resolved `/v1/stt/batch` arguments
+    /// (including sanitized `STTContext?`) after decode & validation.
+    private let batchContextObserver: (@Sendable (BatchSTTCallArguments) async -> Void)?
+
+    /// Optional internal test seam executing a resolved `/v1/stt/batch` call
+    /// headlessly (no GPU / model weights required) after argument decode,
+    /// sanitization, and redacted forensic logging have run.
+    private let batchRunner: (@Sendable (BatchSTTCallArguments) async throws -> SDKTranscriptionResult)?
+
+    /// Optional internal test seam for headless streaming STT session creation
+    /// (no GPU / weights required), exercising the real `InProcessTransport`
+    /// and `InProcessSTTStreamSession` lifecycle.
+    private let streamBackendFactory: (@Sendable (STTModule.STTLanguage, STTModule.AudioMode, STTContext?) -> InProcessSTTStreamSession.Backend)?
+
+    /// Optional internal log sink receiving every formatted STT log line
+    /// emitted by this transport (in addition to `OSLog`) so zero-log
+    /// redaction tests can assert no hotword or domainHint strings ever leak.
+    private let logSink: (@Sendable (String) -> Void)?
+
     /// STT batch forensics (yooz-labs/yooz-whisper#280): same
     /// subsystem/category as `XPCServiceHandler`'s request-forensics logger
     /// so `log stream --predicate 'subsystem == "live.yooz.engine"'` shows
@@ -102,14 +121,31 @@ public final class InProcessTransport: EngineTransport {
     public init(host: EngineInProcessHost = .shared) {
         self.host = host
         self.qwen3BatchRunner = nil
+        self.batchContextObserver = nil
+        self.batchRunner = nil
+        self.streamBackendFactory = nil
+        self.logSink = nil
     }
 
     init(
         host: EngineInProcessHost = .shared,
-        qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)?
+        qwen3BatchRunner: (@Sendable ([Float], STTModule.STTLanguage) async throws -> ParakeetResult)? = nil,
+        batchContextObserver: (@Sendable (BatchSTTCallArguments) async -> Void)? = nil,
+        batchRunner: (@Sendable (BatchSTTCallArguments) async throws -> SDKTranscriptionResult)? = nil,
+        streamBackendFactory: (@Sendable (STTModule.STTLanguage, STTModule.AudioMode, STTContext?) -> InProcessSTTStreamSession.Backend)? = nil,
+        logSink: (@Sendable (String) -> Void)? = nil
     ) {
         self.host = host
         self.qwen3BatchRunner = qwen3BatchRunner
+        self.batchContextObserver = batchContextObserver
+        self.batchRunner = batchRunner
+        self.streamBackendFactory = streamBackendFactory
+        self.logSink = logSink
+    }
+
+    private func emitSTTLog(_ message: String) {
+        Self.sttLogger.log("\(message, privacy: .public)")
+        logSink?(message)
     }
 
     /// Dispatch a request through the endpoint table. Returns nil when the
@@ -273,6 +309,15 @@ public final class InProcessTransport: EngineTransport {
 
     @available(macOS 14.0, iOS 17.0, *)
     public func openSTTStream(language: String, mode: String) async throws -> any STTStreamSession {
+        try await openSTTStream(language: language, mode: mode, context: nil)
+    }
+
+    @available(macOS 14.0, iOS 17.0, *)
+    public func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext?
+    ) async throws -> any STTStreamSession {
         try await connect()
         guard let lang = STTModule.STTLanguage.fromCode(language) else {
             throw YoozEngineError.serverError(
@@ -285,6 +330,31 @@ public final class InProcessTransport: EngineTransport {
         // handler (which also coerces). normal/whispered are the only cases and
         // share rawValues across the SDK and engine enums.
         let audioMode = STTModule.AudioMode(rawValue: mode) ?? .normal
+        let validatedContext = context?.validated()
+        emitSTTLog(
+            Self.formatStreamOpenLogMessage(
+                language: language,
+                mode: audioMode,
+                context: validatedContext
+            )
+        )
+
+        if YoozSTTEngine.shared.currentBackend == .qwen3ASRPreview {
+            // Qwen3-ASR uses a non-causal encoder so incremental streaming is
+            // explicitly unsupported in-process / over XPC; callers must use
+            // batch transcription (`/v1/stt/batch`) instead.
+            throw YoozEngineError.unsupportedOperation(
+                operation: "streaming qwen3 preview (non-causal encoder)"
+            )
+        }
+
+        if let streamBackendFactory {
+            return InProcessSTTStreamSession(
+                backend: streamBackendFactory(lang, audioMode, validatedContext),
+                initialContext: validatedContext,
+                logSink: logSink
+            )
+        }
 
         switch YoozSTTEngine.shared.currentBackend {
         case .appleSTT:
@@ -295,12 +365,13 @@ public final class InProcessTransport: EngineTransport {
                 )
             }
             try await AppleSTTEngine.shared.start(language: appleLang)
-            return InProcessSTTStreamSession(backend: .apple(AppleSTTEngine.shared))
+            return InProcessSTTStreamSession(
+                backend: .apple(AppleSTTEngine.shared),
+                initialContext: validatedContext,
+                logSink: logSink
+            )
 
         case .qwen3ASRPreview:
-            // Qwen3-ASR uses a non-causal encoder so incremental streaming is
-            // explicitly unsupported in-process / over XPC; callers must use
-            // batch transcription (`/v1/stt/batch`) instead.
             throw YoozEngineError.unsupportedOperation(
                 operation: "streaming qwen3 preview (non-causal encoder)"
             )
@@ -330,7 +401,11 @@ public final class InProcessTransport: EngineTransport {
                     message: "STT model failed to load for language '\(language)'"
                 )
             }
-            return InProcessSTTStreamSession(backend: .parakeet(transcriber))
+            return InProcessSTTStreamSession(
+                backend: .parakeet(transcriber),
+                initialContext: validatedContext,
+                logSink: logSink
+            )
         }
     }
 
@@ -452,7 +527,12 @@ public final class InProcessTransport: EngineTransport {
         return try JSONEncoder().encode(response)
     }
 
-    private func handleBatch(_ body: Data) async throws -> Data {
+    /// Decode `body` as `BatchSTTRequest` and resolve the exact arguments
+    /// (including sanitized `STTContext?`) `handleBatch` forwards to the
+    /// active STT backend (ENG-202). Mirrors `resolvedTouchUpCallArguments`
+    /// so regression tests can prove `STTContext` decoding and cap validation
+    /// directly without loading model weights.
+    static func resolvedBatchSTTCallArguments(from body: Data) throws -> BatchSTTCallArguments {
         let request = try JSONDecoder().decode(BatchSTTRequest.self, from: body)
         // A missing `language`/`mode` key decodes as `"en"`/`"normal"` — the
         // defaults live on the canonical `BatchSTTRequest` itself, so this
@@ -468,19 +548,73 @@ public final class InProcessTransport: EngineTransport {
             )
         }
         let mode = STTModule.AudioMode(rawValue: request.mode) ?? .normal
+        return BatchSTTCallArguments(
+            samples: request.samples,
+            language: language,
+            languageCode: request.language,
+            mode: mode,
+            aligned: request.aligned == true,
+            context: request.context?.validated()
+        )
+    }
+
+    /// Format the redacted `stt.batch.enter` forensic line. Uses
+    /// `STTContext.description` (counts and generation only) so raw hotwords
+    /// and `domainHint` can never appear in logs.
+    static func formatBatchEnterLogMessage(
+        samplesCount: Int,
+        mode: STTModule.AudioMode,
+        languageCode: String,
+        aligned: Bool,
+        context: STTContext?
+    ) -> String {
+        let redactedContext = context?.description ?? "none"
+        return "stt.batch.enter samples=\(samplesCount) mode=\(mode.rawValue) "
+            + "language=\(languageCode) aligned=\(aligned) context=\(redactedContext)"
+    }
+
+    /// Format the redacted `stt.stream.open` forensic line.
+    static func formatStreamOpenLogMessage(
+        language: String,
+        mode: STTModule.AudioMode,
+        context: STTContext?
+    ) -> String {
+        let redactedContext = context?.description ?? "none"
+        return "stt.stream.open language=\(language) mode=\(mode.rawValue) context=\(redactedContext)"
+    }
+
+    private func handleBatch(_ body: Data) async throws -> Data {
+        let arguments = try Self.resolvedBatchSTTCallArguments(from: body)
+        let language = arguments.language
+        let mode = arguments.mode
         let start = ContinuousClock.now
         // yooz-labs/yooz-whisper#280 forensics: log the DECODED sample count
         // (post-JSONDecoder), not the raw body byte count — a mismatch
         // against the caller's expected sample count (bodyBytes / ~10 per
         // JSON float) would pinpoint decode-time truncation vs. a downstream
-        // transcription-time loss.
-        let enterMessage = "stt.batch.enter samples=\(request.samples.count) mode=\(mode.rawValue) "
-            + "language=\(request.language) aligned=\(request.aligned == true)"
-        Self.sttLogger.log("\(enterMessage, privacy: .public)")
+        // transcription-time loss. Context is logged via its redacted
+        // description (counts + generation only, never hotwords).
+        let enterMessage = Self.formatBatchEnterLogMessage(
+            samplesCount: arguments.samples.count,
+            mode: mode,
+            languageCode: arguments.languageCode,
+            aligned: arguments.aligned,
+            context: arguments.context
+        )
+        emitSTTLog(enterMessage)
+        await batchContextObserver?(arguments)
+        if let batchRunner {
+            let response = try await batchRunner(arguments)
+            let data = try JSONEncoder().encode(response)
+            let exitMessage = "stt.batch.exit chars=\(response.text.count) "
+                + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=\(arguments.aligned)"
+            emitSTTLog(exitMessage)
+            return data
+        }
         switch YoozSTTEngine.shared.currentBackend {
         case .qwen3ASRPreview:
             return try await handleQwen3Batch(
-                request: request, language: language, start: start
+                arguments: arguments, start: start
             )
         case .parakeet, .fastConformer:
             // Await any in-flight warmup first (engine#252, PR #255 review
@@ -516,14 +650,15 @@ public final class InProcessTransport: EngineTransport {
             throw YoozEngineError.serverError(
                 statusCode: 503,
                 code: "stt_not_loaded",
-                message: "STT model failed to load for language '\(request.language)'"
+                message: "STT model failed to load for language '\(arguments.languageCode)'"
             )
         }
 
-        if request.aligned == true {
+        if arguments.aligned {
             let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
-                samples: request.samples,
-                mode: mode
+                samples: arguments.samples,
+                mode: mode,
+                context: arguments.context
             )
             let tokens = result.tokens.map {
                 SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end)
@@ -532,31 +667,32 @@ public final class InProcessTransport: EngineTransport {
                 text: result.text,
                 finalized: result.text,
                 draft: "",
-                language: request.language,
+                language: arguments.languageCode,
                 tokens: tokens
             )
             let data = try JSONEncoder().encode(response)
             let exitMessage = "stt.batch.exit chars=\(result.text.count) "
                 + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=true"
-            Self.sttLogger.log("\(exitMessage, privacy: .public)")
+            emitSTTLog(exitMessage)
             return data
         }
 
         let result = await YoozSTTEngine.shared.batchTranscribe(
-            samples: request.samples,
-            mode: mode
+            samples: arguments.samples,
+            mode: mode,
+            context: arguments.context
         )
         let response = SDKTranscriptionResult(
             text: result.text,
             finalized: result.finalized,
             draft: result.draft,
-            language: request.language,
+            language: arguments.languageCode,
             tokens: nil
         )
         let data = try JSONEncoder().encode(response)
         let exitMessage = "stt.batch.exit chars=\(result.text.count) "
             + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=false"
-        Self.sttLogger.log("\(exitMessage, privacy: .public)")
+        emitSTTLog(exitMessage)
         return data
     }
 
@@ -661,18 +797,18 @@ public final class InProcessTransport: EngineTransport {
     // MARK: - Qwen3-ASR helpers
 
     private func handleQwen3Batch(
-        request: BatchSTTRequest,
-        language: STTModule.STTLanguage,
+        arguments: BatchSTTCallArguments,
         start: ContinuousClock.Instant
     ) async throws -> Data {
+        let language = arguments.language
         guard STTBackendID.qwen3ASRPreview.supportedLanguages.contains(language) else {
             throw YoozEngineError.serverError(
                 statusCode: 400,
                 code: "language_not_supported",
-                message: "Language '\(request.language)' is not supported by Qwen3-ASR"
+                message: "Language '\(arguments.languageCode)' is not supported by Qwen3-ASR"
             )
         }
-        guard !request.samples.isEmpty else {
+        guard !arguments.samples.isEmpty else {
             throw YoozEngineError.serverError(
                 statusCode: 400,
                 code: "invalid_input",
@@ -710,7 +846,7 @@ public final class InProcessTransport: EngineTransport {
         let result: ParakeetResult
         if let qwen3BatchRunner {
             do {
-                result = try await qwen3BatchRunner(request.samples, language)
+                result = try await qwen3BatchRunner(arguments.samples, language)
             } catch {
                 throw Self.mapQwen3Error(error)
             }
@@ -725,26 +861,27 @@ public final class InProcessTransport: EngineTransport {
 
             do {
                 result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
-                    samples: request.samples,
-                    language: language
+                    samples: arguments.samples,
+                    language: language,
+                    context: arguments.context
                 )
             } catch {
                 throw Self.mapQwen3Error(error)
             }
         }
 
-        let aligned = request.aligned == true
+        let aligned = arguments.aligned
         let response = SDKTranscriptionResult(
             text: result.text,
             finalized: result.finalized,
             draft: result.draft,
-            language: request.language,
+            language: arguments.languageCode,
             tokens: aligned ? [] : nil
         )
         let data = try JSONEncoder().encode(response)
         let exitMessage = "stt.batch.exit backend=qwen3_asr_preview chars=\(result.text.count) "
             + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=\(aligned)"
-        Self.sttLogger.log("\(exitMessage, privacy: .public)")
+        emitSTTLog(exitMessage)
         return data
     }
 
@@ -1367,6 +1504,17 @@ public final class InProcessTransport: EngineTransport {
         )
     }
 
+}
+
+/// Fully-resolved arguments for one `/v1/stt/batch` call (ENG-202), built by
+/// `InProcessTransport.resolvedBatchSTTCallArguments(from:)`.
+struct BatchSTTCallArguments: Equatable, Sendable {
+    let samples: [Float]
+    let language: STTModule.STTLanguage
+    let languageCode: String
+    let mode: STTModule.AudioMode
+    let aligned: Bool
+    let context: STTContext?
 }
 
 /// Fully-resolved arguments for one `/v1/touchup` call (engine#280 review

@@ -385,12 +385,11 @@ public struct STTStreamStartRequest: Codable, Sendable, Equatable {
     public let context: STTContext?
 
     public init(
-        type: String = STTStreamStartRequest.expectedType,
         language: String = "en",
         mode: String = "normal",
         context: STTContext? = nil
     ) {
-        self.type = type
+        self.type = Self.expectedType
         self.language = language
         self.mode = mode
         self.context = context
@@ -410,7 +409,7 @@ public struct STTStreamStartRequest: Codable, Sendable, Equatable {
                 debugDescription: "Expected stream frame type '\(Self.expectedType)', got '\(decodedType)'"
             )
         }
-        self.type = decodedType
+        self.type = Self.expectedType
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
@@ -418,7 +417,7 @@ public struct STTStreamStartRequest: Codable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(type, forKey: .type)
+        try container.encode(Self.expectedType, forKey: .type)
         try container.encode(language, forKey: .language)
         try container.encode(mode, forKey: .mode)
         try container.encodeIfPresent(context, forKey: .context)
@@ -435,17 +434,17 @@ public struct STTStreamResetRequest: Codable, Sendable, Equatable {
 
     public let type: String
     public let context: STTContext?
+    /// Optional correlation ID echoed by newer WebSocket servers in reset replies.
+    public let resetID: UUID?
 
-    public init(
-        type: String = STTStreamResetRequest.expectedType,
-        context: STTContext? = nil
-    ) {
-        self.type = type
+    public init(context: STTContext? = nil, resetID: UUID? = nil) {
+        self.type = Self.expectedType
         self.context = context
+        self.resetID = resetID
     }
 
     private enum CodingKeys: String, CodingKey {
-        case type, context
+        case type, context, resetID
     }
 
     public init(from decoder: Decoder) throws {
@@ -458,14 +457,16 @@ public struct STTStreamResetRequest: Codable, Sendable, Equatable {
                 debugDescription: "Expected stream frame type '\(Self.expectedType)', got '\(decodedType)'"
             )
         }
-        self.type = decodedType
+        self.type = Self.expectedType
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+        self.resetID = try container.decodeIfPresent(UUID.self, forKey: .resetID)
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(type, forKey: .type)
+        try container.encode(Self.expectedType, forKey: .type)
         try container.encodeIfPresent(context, forKey: .context)
+        try container.encodeIfPresent(resetID, forKey: .resetID)
     }
 }
 

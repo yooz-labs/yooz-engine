@@ -16,12 +16,15 @@ public struct STTClient: Sendable {
     public func transcribe(
         audioSamples: [Float],
         language: STTLanguage = .english,
-        mode: AudioMode = .normal
+        mode: AudioMode = .normal,
+        context: STTContext? = nil
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
-            mode: mode.rawValue
+            mode: mode.rawValue,
+            aligned: nil,
+            context: context
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)
@@ -44,13 +47,15 @@ public struct STTClient: Sendable {
     public func batchTranscribeAligned(
         audioSamples: [Float],
         language: STTLanguage = .english,
-        mode: AudioMode = .normal
+        mode: AudioMode = .normal,
+        context: STTContext? = nil
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
             mode: mode.rawValue,
-            aligned: true
+            aligned: true,
+            context: context
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)
@@ -200,7 +205,8 @@ public struct STTClient: Sendable {
     @available(macOS 14.0, iOS 17.0, *)
     public func startStream(
         language: STTLanguage = .english,
-        mode: AudioMode = .normal
+        mode: AudioMode = .normal,
+        context: STTContext? = nil
     ) async throws -> STTStream {
         // The transport opens the stream: the loopback transport performs the
         // WebSocket config/ready handshake; the in-process transport sets up an
@@ -208,7 +214,8 @@ public struct STTClient: Sendable {
         // (epic #192 Phase 2b). Either way the SDK gets a uniform session.
         let session = try await engine.openSTTStream(
             language: language.rawValue,
-            mode: mode.rawValue
+            mode: mode.rawValue,
+            context: context
         )
         return STTStream(session: session)
     }
@@ -217,18 +224,14 @@ public struct STTClient: Sendable {
 // MARK: - Request/Response Types (Client SDK)
 //
 // `BatchSTTRequest`, `STTLoadRequest`, `STTLanguagesResponse`,
-// `STTLanguageInfo`, and `STTStatus` moved to `YoozEngineWire` (#225) —
+// `STTLanguageInfo`, `STTStatus`, `STTStreamStartRequest`, and
+// `STTStreamResetRequest` live in `YoozEngineWire` (#225 / #320) —
 // visible here via `YoozEngineClient`'s `WireReexport.swift`.
-
-struct STTStreamConfig: Codable {
-    let type: String
-    let language: String
-    let mode: String
-}
 
 struct WSReadyResponse: Decodable {
     let type: String
     let message: String?
+    let code: String?
 }
 
 public enum AudioMode: String, Codable, Sendable {
@@ -272,6 +275,13 @@ public final class STTStream: @unchecked Sendable {
         try await session.receive()
     }
 
+    /// Reset accumulated streaming audio/transcript state and bind fresh
+    /// per-recording context (`nil` clears any previously bound context) so
+    /// prewarmed streams never bleed vocabulary across recordings.
+    public func resetSession(context: STTContext? = nil) async throws {
+        try await session.resetSession(context: context)
+    }
+
     /// Close the streaming session.
     public func close() {
         session.close()
@@ -285,10 +295,21 @@ public struct StreamingSTTResult: Codable, Sendable {
     public let text: String
     public let finalized: String
     public let draft: String
+    /// Transport-local recording sequence. An omitted value denotes the initial recording.
+    let recordingID: UInt64?
+
+    func forRecording(_ id: UInt64) -> Self {
+        Self(type: type, text: text, finalized: finalized, draft: draft, recordingID: id)
+    }
 
     public var isFinal: Bool { type == "final" }
 
     public init(type: String, text: String, finalized: String, draft: String) {
+        self.init(type: type, text: text, finalized: finalized, draft: draft, recordingID: nil)
+    }
+
+    private init(type: String, text: String, finalized: String, draft: String, recordingID: UInt64?) {
+        self.recordingID = recordingID
         self.type = type
         self.text = text
         self.finalized = finalized

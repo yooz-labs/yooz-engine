@@ -169,6 +169,15 @@ public final class HTTPTransport: EngineTransport {
 
     @available(macOS 14.0, iOS 17.0, *)
     public func openSTTStream(language: String, mode: String) async throws -> any STTStreamSession {
+        try await openSTTStream(language: language, mode: mode, context: nil)
+    }
+
+    @available(macOS 14.0, iOS 17.0, *)
+    public func openSTTStream(
+        language: String,
+        mode: String,
+        context: STTContext?
+    ) async throws -> any STTStreamSession {
         let wsURL = baseURL.appendingPathComponent("v1/stt/stream")
         guard var components = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) else {
             throw YoozEngineError.invalidResponse
@@ -182,11 +191,19 @@ public final class HTTPTransport: EngineTransport {
         let wsTask = session.webSocketTask(with: url)
         wsTask.resume()
 
+        let sanitizedContext = context?.validated()
+
         do {
             // Send config frame, then wait for the engine's `ready` ack.
-            let config = STTStreamConfig(type: "config", language: language, mode: mode)
+            let config = STTStreamStartRequest(
+                language: language,
+                mode: mode,
+                context: sanitizedContext
+            )
             let configData = try JSONEncoder().encode(config)
-            let configStr = String(data: configData, encoding: .utf8)!
+            guard let configStr = String(data: configData, encoding: .utf8) else {
+                throw YoozEngineError.decodingError("Failed to encode STT stream config frame as UTF-8")
+            }
             try await wsTask.send(.string(configStr))
 
             let readyMsg = try await wsTask.receive()
@@ -195,6 +212,14 @@ public final class HTTPTransport: EngineTransport {
                 if let data = text.data(using: .utf8) {
                     let response = try JSONDecoder().decode(WSReadyResponse.self, from: data)
                     if response.type == "error" {
+                        if let code = response.code {
+                            let status = code == "stale_session_generation" ? 409 : 400
+                            throw YoozEngineError.serverError(
+                                statusCode: status,
+                                code: code,
+                                message: response.message ?? "Unknown error"
+                            )
+                        }
                         throw YoozEngineError.webSocketError(response.message ?? "Unknown error")
                     }
                 }
@@ -209,7 +234,11 @@ public final class HTTPTransport: EngineTransport {
             throw error
         }
 
-        return WebSocketSTTStreamSession(task: wsTask, session: session)
+        return WebSocketSTTStreamSession(
+            task: wsTask,
+            session: session,
+            initialContext: sanitizedContext
+        )
     }
 
     /// `/v1/events` (engine#226): open a WebSocket and decode each frame as

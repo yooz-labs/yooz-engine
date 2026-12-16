@@ -237,7 +237,11 @@ final class RouteParityTests: XCTestCase {
             // backend/model work, regardless of the currently-active STT
             // backend (the guard runs before the backend switch) — cheap and
             // deterministic proof `openSTTStream` is wired.
-            _ = try await transport.openSTTStream(language: "zz-route-parity-invalid", mode: "normal")
+            _ = try await transport.openSTTStream(
+                language: "zz-route-parity-invalid",
+                mode: "normal",
+                context: STTContext(hotwords: ["ParityCheck"], sessionGeneration: 1)
+            )
         }
     }
 
