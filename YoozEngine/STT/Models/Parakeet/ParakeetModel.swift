@@ -16,6 +16,13 @@ public final class ParakeetModel: Module {
     private let preprocessor: AudioPreprocessor
     private let tdtDecoder: TDTDecoder
 
+    /// Optional runtime biasing configuration (default `.off` until DEC-301).
+    public var biasingConfig: ParakeetBiasingConfig = ParakeetBiasingConfig()
+
+    /// Optional active biasing context used when `biasingConfig.isEnabled` is true
+    /// (enables end-to-end `StreamingTranscriber` evaluation without altering its API).
+    public var activeBiasingContext: ParakeetBiasingContext?
+
     public init(config: ParakeetTDTConfig) {
         self.config = config
 
@@ -209,18 +216,79 @@ public final class ParakeetModel: Module {
     }
 
     /// Decode encoder features to tokens using TDT greedy search
+    /// (or active Track C2 biasing when `biasingConfig.isEnabled` and `activeBiasingContext` is set).
     /// - Parameters:
     ///   - features: Encoder output [1, time, hidden]
     ///   - length: Number of valid encoder frames
     /// - Returns: Array of aligned tokens
     public func tdtDecode(features: MLXArray, length: Int) -> [AlignedToken] {
         let lengths = full([features.dim(0)], values: Int32(length))
+        if biasingConfig.isEnabled, let context = activeBiasingContext, !context.isEmpty {
+            return tdtDecoder.decodeBiased(
+                features: features,
+                lengths: lengths,
+                decoder: decoder,
+                joint: joint,
+                context: context,
+                config: biasingConfig
+            ).tokens
+        }
         return tdtDecoder.decode(
             features: features,
             lengths: lengths,
             decoder: decoder,
             joint: joint
         )
+    }
+
+    /// Decode encoder features with explicit Track C2 biasing configuration and telemetry.
+    public func tdtDecodeBiased(
+        features: MLXArray,
+        length: Int,
+        context: ParakeetBiasingContext?,
+        config: ParakeetBiasingConfig
+    ) -> TDTBiasedDecodeResult {
+        let lengths = full([features.dim(0)], values: Int32(length))
+        return tdtDecoder.decodeBiased(
+            features: features,
+            lengths: lengths,
+            decoder: decoder,
+            joint: joint,
+            context: context,
+            config: config
+        )
+    }
+
+    /// Run C2.0 unbiased decoder instrumentation on precomputed encoder features.
+    public func tdtDecodeWithInstrumentation(
+        features: MLXArray,
+        length: Int,
+        queriedTokens: Set<Int> = [],
+        topK: Int = 32
+    ) -> TDTInstrumentationResult {
+        let lengths = full([features.dim(0)], values: Int32(length))
+        return tdtDecoder.decodeWithInstrumentation(
+            features: features,
+            lengths: lengths,
+            decoder: decoder,
+            joint: joint,
+            queriedTokens: queriedTokens,
+            topK: topK
+        )
+    }
+
+    /// Encode audio samples into `(features, totalFrames)` for reuse across biasing comparisons.
+    public func encodeAudio(_ audio: [Float]) -> (features: MLXArray, totalFrames: Int) {
+        let mel = preprocessor.logMelSpectrogram(MLXArray(audio))
+        let (features, lengths) = encoder(mel)
+        eval(features, lengths)
+        let totalFrames = Int(lengths[0].item(Int32.self))
+        return (features, totalFrames)
+    }
+
+    /// Canonical SentencePiece tokenizer backed by this model's vocabulary.
+    public var tokenizer: Tokenizer {
+        Tokenizer(vocabulary: config.joint.vocabulary)
     }
 }
 

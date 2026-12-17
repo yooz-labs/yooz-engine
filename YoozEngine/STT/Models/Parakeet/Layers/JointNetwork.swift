@@ -111,4 +111,39 @@ public class JointNetwork: Module {
 
         return outLinear(x)
     }
+
+    /// Pre-compute prediction network projection for reuse across blank frames or batched beam steps.
+    /// - Parameter pred: Prediction output [batch, pred_time, pred_hidden]
+    /// - Returns: Projected prediction output [batch, pred_time, joint_hidden]
+    public func projectPredictor(_ pred: MLXArray) -> MLXArray {
+        return predProj(pred)
+    }
+
+    /// Compute joint output from pre-projected encoder and predictor tensors.
+    /// Supports batching `B` active hypotheses against a single `[1, 1, joint_hidden]`
+    /// encoder frame slice via broadcasting.
+    /// - Parameters:
+    ///   - encProjected: `[1, 1, joint_hidden]` or `[B, 1, joint_hidden]`
+    ///   - predProjected: `[B, 1, joint_hidden]`
+    /// - Returns: Joint logits `[B, 1, 1, num_classes]`
+    public func forwardWithProjected(
+        encProjected: MLXArray,
+        predProjected: MLXArray
+    ) -> MLXArray {
+        let encExpanded = encProjected.expandedDimensions(axis: 2)
+        let predExpanded = predProjected.expandedDimensions(axis: 1)
+
+        var x = encExpanded + predExpanded
+
+        switch activation {
+        case .relu:
+            x = relu(x)
+        case .sigmoid:
+            x = sigmoid(x)
+        case .tanh:
+            x = tanh(x)
+        }
+
+        return outLinear(x)
+    }
 }
