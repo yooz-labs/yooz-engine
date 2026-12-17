@@ -189,36 +189,31 @@ final class SecondPassRescorerTests: XCTestCase {
 
     // MARK: - 3. Strict Positive Acoustic Margin Gate
 
-    func testPhoneticMatchWithoutPositiveAcousticMarginNeverReplaces() {
+    func testPhoneticMatchBelowDefaultAcousticFloorNeverReplaces() {
         let tokens = Self.makeTokens(from: ["Upload", "to", "Neymar", "today."])
-        let cfg = SecondPassRescoringConfig(
-            secondPassRescoringEnabled: true,
-            minPhoneticSimilarity: 0.62,
-            minAcousticMargin: 0.15,
-            contextPriorBoost: 0.0
-        )
-        // Candidate has negative acoustic margin (-0.40) -> MUST be rejected.
-        let negativeScorer = StubAcousticScorer(
-            scores: [
-                .init(original: "Neymar", candidate: "NEMAR"): Self.makeComparison(
+        let cfg = SecondPassRescoringConfig(secondPassRescoringEnabled: true)
+        for margin: Float in [-0.4, 0, 0.1] {
+            let scorer = StubAcousticScorer(
+                defaultComparison: Self.makeComparison(
                     origJoint: -4.0, origILM: -4.0,
-                    candJoint: -4.4, candILM: -4.0
-                ),
-            ]
-        )
+                    candJoint: -4.0 + margin, candILM: -4.0,
+                    ilmWeight: cfg.ilmWeight
+                )
+            )
+            let res = SecondPassRescorer.rescore(
+                tokens: tokens,
+                context: STTContext(hotwords: ["NEMAR"]),
+                scorer: scorer,
+                config: cfg
+            )
 
-        let res = SecondPassRescorer.rescore(
-            tokens: tokens,
-            context: STTContext(hotwords: ["NEMAR"]),
-            scorer: negativeScorer,
-            config: cfg
-        )
-
-        XCTAssertTrue(res.triggered)
-        XCTAssertEqual(res.candidatesScored, 1)
-        XCTAssertEqual(res.replacementsApplied, 0)
-        XCTAssertEqual(res.text, "Upload to Neymar today.")
-        XCTAssertEqual(res.decisions.first?.outcome, .rejectedInsufficientAcousticMargin)
+            XCTAssertTrue(res.triggered)
+            XCTAssertEqual(res.candidatesScored, 1)
+            XCTAssertEqual(res.replacementsApplied, 0)
+            XCTAssertEqual(res.text, "Upload to Neymar today.")
+            XCTAssertEqual(res.decisions.first?.outcome, .rejectedInsufficientAcousticMargin)
+            XCTAssertEqual(res.decisions.first?.acousticMargin ?? .nan, margin, accuracy: 0.001)
+        }
     }
 
     func testAlreadyExactHotwordSpanIsNotOverwrittenByCompetingHotword() {
@@ -340,12 +335,7 @@ final class SecondPassRescorerTests: XCTestCase {
             ("pair", "pear"),
         ]
 
-        let cfg = SecondPassRescoringConfig(
-            secondPassRescoringEnabled: true,
-            minPhoneticSimilarity: 0.50,
-            minAcousticMargin: 0.01,
-            protectIsolatedCommonHomophones: true
-        )
+        let cfg = SecondPassRescoringConfig(secondPassRescoringEnabled: true)
         // Even with an artificially optimistic scorer, isolated common-word
         // homophones MUST NEVER flip (0 unsupported isolated homophone flips).
         let optimisticScorer = StubAcousticScorer(
@@ -371,7 +361,9 @@ final class SecondPassRescorerTests: XCTestCase {
                 "Isolated homophone '\(pair.original)' must never flip to '\(pair.hotword)'"
             )
             XCTAssertEqual(res.replacementsApplied, 0)
-            if res.triggered {
+            let requiresVeto = ["main", "maine", "there", "their"].contains(pair.original.lowercased())
+            if requiresVeto || res.triggered {
+                XCTAssertTrue(res.triggered, "Expected retrieval for \(pair.original) → \(pair.hotword)")
                 XCTAssertGreaterThanOrEqual(res.blockedHomophoneFlips, 1)
                 XCTAssertTrue(res.decisions.allSatisfy { $0.outcome == .blockedIsolatedHomophone })
             }
@@ -392,8 +384,7 @@ final class SecondPassRescorerTests: XCTestCase {
             minPhoneticSimilarity: 0.62,
             minAcousticMargin: 0.15,
             ilmWeight: 0.35,
-            homophoneJointMargin: 0.50,
-            protectIsolatedCommonHomophones: true
+            homophoneJointMargin: 0.50
         )
         // Realistic transducer scores: raw joint prefers ordinary "main"/"there"/"queen"
         // (jointMargin <= 0), even if ILM subtraction gives a slight positive acousticMargin.
@@ -600,6 +591,7 @@ final class SecondPassRescorerTests: XCTestCase {
         let hypothesis_text: String
         let latency_ms: Double
         let first_pass_latency_ms: Double
+        let scorer_setup_latency_ms: Double
         let rescoring_latency_ms: Double
         let triggered: Bool
         let suppressed_for_silence: Bool
@@ -646,7 +638,7 @@ final class SecondPassRescorerTests: XCTestCase {
     /// Env-gated live corpus runner for Track C0 shootout on `yooz-context-bench-v1`.
     ///
     /// Skips immediately during normal `swift test`.
-    /// Invoke under `/usr/bin/lockf /Volumes/S1/yooz/tmp/metal-gpu.lock`:
+    /// Invoke under `python3 ~/.gpu/gpuq.py run ... -- env`:
     ///   YOOZ_ENG303_BENCH_MODE=corpus \
     ///   YOOZ_ENG303_BENCH_SPLIT=dev \
     ///   YOOZ_ENG303_BENCH_OUT=/path/to/preds.jsonl \
@@ -740,7 +732,7 @@ final class SecondPassRescorerTests: XCTestCase {
             // encoder features across conditions (identical to PTT single-encode).
             let t0 = ContinuousClock.now
             let tokens: [STTModule.AlignedToken]
-            let scorer: any SpanAcousticScoring
+            let makeScorer: () -> ParakeetTDTSpanScorer
             switch loadedBackend {
             case .parakeet(let model):
                 let preprocessor = AudioPreprocessor(config: model.config.preprocessor)
@@ -749,11 +741,9 @@ final class SecondPassRescorerTests: XCTestCase {
                 eval(features, lengths)
                 let totalFrames = Int(lengths[0].item(Int32.self))
                 tokens = model.tdtDecode(features: features, length: totalFrames)
-                scorer = ParakeetTDTSpanScorer(
-                    model: model,
-                    encoderFeatures: features,
-                    totalFrames: totalFrames
-                )
+                makeScorer = {
+                    ParakeetTDTSpanScorer(model: model, encoderFeatures: features, totalFrames: totalFrames)
+                }
             case .fastConformer(let model):
                 let preprocessor = AudioPreprocessor(config: model.config.preprocessor)
                 let mel = preprocessor.logMelSpectrogram(MLXArray(pcm))
@@ -761,23 +751,15 @@ final class SecondPassRescorerTests: XCTestCase {
                 eval(features, lengths)
                 let totalFrames = Int(lengths[0].item(Int32.self))
                 tokens = model.rnntDecode(features: features, length: totalFrames)
-                scorer = ParakeetTDTSpanScorer(
-                    model: model,
-                    encoderFeatures: features,
-                    totalFrames: totalFrames
-                )
+                makeScorer = {
+                    ParakeetTDTSpanScorer(model: model, encoderFeatures: features, totalFrames: totalFrames)
+                }
             }
-            let firstPass = STTModule.TranscriptionResult(tokens: tokens)
+            let firstPassText = STTModule.TranscriptionResult(tokens: tokens).text
             let firstPassMs = Self.elapsedMs(since: t0)
-            let rms = SecondPassRescorer.audioRMS(pcm)
 
             for condName in conditionOrder {
                 guard let cond = row.conditions[condName] else { continue }
-                let sttCtx = STTContext(
-                    hotwords: cond.hotwords.isEmpty ? nil : cond.hotwords,
-                    domainHint: cond.domain_hint
-                )
-
                 // Unbiased baseline record
                 let baseRecord = BenchPredictionRow(
                     utterance_id: row.utterance_id,
@@ -785,9 +767,10 @@ final class SecondPassRescorerTests: XCTestCase {
                     language: row.language,
                     condition: condName,
                     system: baseSystemName,
-                    hypothesis_text: firstPass.text,
+                    hypothesis_text: firstPassText,
                     latency_ms: firstPassMs,
                     first_pass_latency_ms: firstPassMs,
+                    scorer_setup_latency_ms: 0.0,
                     rescoring_latency_ms: 0.0,
                     triggered: false,
                     suppressed_for_silence: false,
@@ -799,7 +782,16 @@ final class SecondPassRescorerTests: XCTestCase {
                 )
                 outputLines.append(String(bytes: try encoder.encode(baseRecord), encoding: .utf8) ?? "")
 
-                // Track C0 rescored record
+                // Offline batch timing charges each condition for a fresh scorer and its own caches.
+                let c0Start = ContinuousClock.now
+                let sttCtx = STTContext(
+                    hotwords: cond.hotwords.isEmpty ? nil : cond.hotwords,
+                    domainHint: cond.domain_hint
+                )
+                let rms = SecondPassRescorer.audioRMS(pcm)
+                let setupStart = ContinuousClock.now
+                let scorer = makeScorer()
+                let scorerSetupMs = Self.elapsedMs(since: setupStart)
                 let c0Res = SecondPassRescorer.rescore(
                     tokens: tokens,
                     context: sttCtx,
@@ -807,6 +799,7 @@ final class SecondPassRescorerTests: XCTestCase {
                     config: c0Config,
                     audioRMS: rms
                 )
+                let c0Ms = Self.elapsedMs(since: c0Start)
                 let decisions = c0Res.decisions.map { d in
                     DecisionTelemetry(
                         word_start: d.wordRange.lowerBound,
@@ -828,8 +821,9 @@ final class SecondPassRescorerTests: XCTestCase {
                     condition: condName,
                     system: c0SystemName,
                     hypothesis_text: c0Res.text,
-                    latency_ms: firstPassMs + c0Res.rescoringLatencyMs,
+                    latency_ms: firstPassMs + c0Ms,
                     first_pass_latency_ms: firstPassMs,
+                    scorer_setup_latency_ms: scorerSetupMs,
                     rescoring_latency_ms: c0Res.rescoringLatencyMs,
                     triggered: c0Res.triggered,
                     suppressed_for_silence: c0Res.suppressedForSilence,

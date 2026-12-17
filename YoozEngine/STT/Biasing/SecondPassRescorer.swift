@@ -17,16 +17,15 @@ public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
     public static let defaultEnabled = false
     /// Default phonetic similarity retrieval threshold in `[0, 1]`.
     public static let defaultMinPhoneticSimilarity = 0.66
-    /// Default minimum strictly-positive context-conditioned acoustic margin
+    /// Default minimum strictly positive acoustic margin before the context prior
     /// required before replacing a span (`acousticMargin > minAcousticMargin`).
     public static let defaultMinAcousticMargin: Float = 0.15
     /// Default length-normalized Internal Language Model (ILM) subtraction
     /// weight for HAT/ILME acoustic evidence estimation.
     public static let defaultILMWeight: Float = 0.25
     /// Default Bayesian contextual log-prior boost (in nats) for an explicit
-    /// hotword in `STTContext.hotwords`. Always bounded by
-    /// `maxJointLogProbDrop` so acoustically unsupported distractors are
-    /// hard-rejected regardless of prior boost.
+    /// hotword in `STTContext.hotwords`. Applied only when ranking candidates
+    /// that pass both acoustic and joint likelihood checks.
     public static let defaultContextPriorBoost: Float = 3.5
     /// Default maximum allowed raw transducer joint log-likelihood drop
     /// (`jointMargin >= -maxJointLogProbDrop`) so an acoustically unsupported
@@ -66,9 +65,6 @@ public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
     public var maxCandidatesPerSpan: Int
     /// Audio RMS floor below which rescoring is suppressed.
     public var silenceRMSThreshold: Float
-    /// When `true` (default), enforces `HomophoneGuard` to block unsupported
-    /// isolated common-word homophone flips (`main`/`Maine`, `there`/`their`).
-    public var protectIsolatedCommonHomophones: Bool
 
     public init(
         secondPassRescoringEnabled: Bool = SecondPassRescoringConfig.defaultEnabled,
@@ -81,8 +77,7 @@ public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
         homophoneJointMargin: Float = SecondPassRescoringConfig.defaultHomophoneJointMargin,
         acousticContextPadFrames: Int = SecondPassRescoringConfig.defaultAcousticContextPadFrames,
         maxCandidatesPerSpan: Int = SecondPassRescoringConfig.defaultMaxCandidatesPerSpan,
-        silenceRMSThreshold: Float = SecondPassRescoringConfig.defaultSilenceRMSThreshold,
-        protectIsolatedCommonHomophones: Bool = true
+        silenceRMSThreshold: Float = SecondPassRescoringConfig.defaultSilenceRMSThreshold
     ) {
         self.secondPassRescoringEnabled = secondPassRescoringEnabled
         self.maxHotwords = max(0, min(maxHotwords, STTContext.maxHotwords))
@@ -95,7 +90,6 @@ public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
         self.acousticContextPadFrames = max(0, min(acousticContextPadFrames, 12))
         self.maxCandidatesPerSpan = max(1, min(maxCandidatesPerSpan, 10))
         self.silenceRMSThreshold = silenceRMSThreshold.isFinite ? max(0.0, silenceRMSThreshold) : Self.defaultSilenceRMSThreshold
-        self.protectIsolatedCommonHomophones = protectIsolatedCommonHomophones
     }
 
     /// Resolve configuration from process environment variables.
@@ -455,8 +449,7 @@ public enum SecondPassRescorer {
             // Pre-scoring isolated common-word homophone block: in a 1-word
             // utterance, exact homophones (main/Maine, there/their) have zero
             // distinguishing acoustic evidence and must never be flipped.
-            if config.protectIsolatedCommonHomophones,
-               cand.isCommonWordHomophonePair,
+            if cand.isCommonWordHomophonePair,
                cand.isIsolatedUtterance {
                 blockedHomophones += 1
                 candidateDecisions.append(SpanRescoringDecision(
@@ -497,7 +490,7 @@ public enum SecondPassRescorer {
             }
 
             let jointMargin = comparison.jointMargin
-            let acousticMargin = comparison.acousticMargin + config.contextPriorBoost
+            let acousticMargin = comparison.acousticMargin
             let origJoint = comparison.originalScore.jointLogProb
             let origILM = comparison.originalScore.ilmLogProb
             let candJoint = comparison.candidateScore.jointLogProb
@@ -506,8 +499,7 @@ public enum SecondPassRescorer {
             // Post-scoring common-word homophone guard (in-sentence lowercase
             // common homophones like "Merge the main branch", "The chess queen").
             // Evaluated strictly on raw jointMargin (never boosted by context prior).
-            if config.protectIsolatedCommonHomophones,
-               HomophoneGuard.isBlockedIsolatedHomophoneFlip(
+            if HomophoneGuard.isBlockedIsolatedHomophoneFlip(
                    original: cand.originalSpanText,
                    candidate: cand.hotword,
                    isIsolatedUtterance: cand.isIsolatedUtterance,
@@ -552,8 +544,8 @@ public enum SecondPassRescorer {
                 continue
             }
 
-            // Require strictly positive acoustic margin (> config.minAcousticMargin).
-            guard acousticMargin.isFinite, acousticMargin > config.minAcousticMargin else {
+            // Require acoustic support before the context prior can affect ranking.
+            guard acousticMargin.isFinite, acousticMargin > max(0, config.minAcousticMargin) else {
                 candidateDecisions.append(SpanRescoringDecision(
                     wordRange: cand.wordRange,
                     tokenRange: cand.tokenRange,
@@ -587,15 +579,15 @@ public enum SecondPassRescorer {
             ))
         }
 
-        // 6. Non-overlapping span conflict resolution: pick highest acoustic
-        //    margin first so overlapping windows never double-rewrite tokens.
+        // 6. Resolve overlapping candidates by their context-adjusted margin.
+        let contextPrior = config.contextPriorBoost.isFinite ? config.contextPriorBoost : 0
         let provisionalAcceptedIndices = candidateDecisions.indices.filter {
             candidateDecisions[$0].outcome == .accepted
         }.sorted { lhs, rhs in
             let a = candidateDecisions[lhs]
             let b = candidateDecisions[rhs]
-            let ma = a.acousticMargin ?? -.infinity
-            let mb = b.acousticMargin ?? -.infinity
+            let ma = (a.acousticMargin ?? -.infinity) + contextPrior
+            let mb = (b.acousticMargin ?? -.infinity) + contextPrior
             if ma != mb { return ma > mb }
             if a.phoneticSimilarity != b.phoneticSimilarity {
                 return a.phoneticSimilarity > b.phoneticSimilarity
