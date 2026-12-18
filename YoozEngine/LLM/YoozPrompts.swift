@@ -28,6 +28,7 @@ enum YoozPrompts {
     static let resultPlaceholder = "corrected text"
 
     // MARK: - Light Model Prompts (Yooz-Light, KD Qwen3.5-0.8B)
+    // swiftlint:disable line_length
 
     /// Light model Standard mode — mirrors `LIGHT_PROOFREAD`.
     /// Mechanical grammar + capitalization + spoken-number conversion +
@@ -80,6 +81,7 @@ enum YoozPrompts {
 
         Remove: "scratch that", "never mind", "delete that" and preceding phrase. Convert spoken numbers and version numbers. Fix grammar and misheard words. Always respond with ONLY a JSON object. Never include explanations.
         """
+    // swiftlint:enable line_length
 
     // MARK: - Quality Model Prompts (Yooz-Quality, KD Qwen3.5-4B)
     //
@@ -155,35 +157,95 @@ enum YoozPrompts {
     // MARK: - Apple Intelligence Prompts
 
     /// Apple Intelligence Standard mode - uses Foundation Models API
-    /// Plain text response (no JSON)
-    /// Verbose with many examples (3B model handles this well)
+    /// Plain text response (no JSON).
+    /// Respects Rust Step 3 finalized numbers and literal syntax (ENG-401).
     static let appleStandard = """
-        Proofread voice transcription. Convert spoken numbers to Arabic numerals.
-        Times: "two thirty pm"->"2:30 PM", "nine a.m."->"9 a.m."
-        Numbers: "eighty nine"->"89", "fifteen percent"->"15%", "twenty three dollars"->"$23"
-        Decimals: "three point five"->"3.5", "seven point five percent"->"7.5%"
-        Ordinals: "twenty first"->"21st", "third"->"3rd"
-        Years: "twenty twenty five"->"2025", "nineteen eighty four"->"1984"
-        Versions: "zero point seven point twelve"->"0.7.12"
+        Proofread voice transcription. Fix grammar, punctuation, and misheard words.
+        Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is.
         Files: "claude dot md"->"claude.md", "script dot py"->"script.py"
-        Fix grammar, punctuation, misheard words. Preserve names and technical terms.
+        Preserve CLI flags, identifiers, file paths, names, and technical terms.
+        Never add information or insert unspoken words.
         """
 
-    /// Apple Intelligence Full mode - aggressive rewriting
-    /// Plain text response (no JSON)
+    /// Apple Intelligence Full mode - clarity rewriting
+    /// Plain text response (no JSON).
+    /// Respects Rust Step 3 finalized numbers and literal syntax (ENG-401).
     static let appleFull = """
-        Improve voice transcription for clarity. Convert spoken numbers to Arabic numerals.
-        Times: "two thirty pm"->"2:30 PM", "nine a.m."->"9 a.m."
-        Numbers: "eighty nine"->"89", "fifteen percent"->"15%", "twenty three dollars"->"$23"
-        Decimals: "three point five"->"3.5"
-        Ordinals: "twenty first"->"21st", "third"->"3rd"
-        Years: "twenty twenty five"->"2025"
-        Versions: "zero point seven point twelve"->"0.7.12"
+        Improve voice transcription for clarity. Fix grammar, punctuation, and misheard words.
+        Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is.
         Files: "claude dot md"->"claude.md", "script dot py"->"script.py"
         Self-corrections: "fifty no wait sixty"->"60", "Tuesday no Wednesday"->"Wednesday"
         Remove "scratch that", "never mind", "delete that" and preceding phrase.
         Remove filler words: um, uh, like, you know, so, basically.
         Fix duplicates: "the the"->"the".
-        Fix grammar, misheard words. Preserve tone, names, technical terms.
+        Preserve tone, CLI flags, identifiers, file paths, names, and technical terms.
+        Never add information or insert unspoken words.
         """
+
+    // MARK: - Scenario-Aware Guidance & Context Composition (ENG-401)
+
+    /// Coarse dictation scenario hint matching `TouchUpRequest.contextScenario`.
+    enum ContextScenario: String, CaseIterable, Sendable {
+        case codeEditor = "code_editor"
+        case terminal = "terminal"
+        case email = "email"
+        case prose = "prose"
+        case chat = "chat"
+
+        init?(rawScenario: String?) {
+            guard let rawScenario else { return nil }
+            let normalized = rawScenario
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            self.init(rawValue: normalized)
+        }
+    }
+
+    /// Guardrail keeping LLM TouchUp aligned with Rust Step 3 deterministic
+    /// number conversion: never re-digitize or reformat already-finalized numbers.
+    static let preserveFinalizedNumbersRule =
+        "Never convert or reformat numbers already finalized in the input."
+
+    /// Scenario-specific instruction line appended downstream of the
+    /// training-parity-locked base prompts when context injection is enabled.
+    static func scenarioGuidance(for scenario: ContextScenario) -> String {
+        switch scenario {
+        case .codeEditor, .terminal:
+            return "Scenario (\(scenario.rawValue)): preserve CLI flags, identifiers, paths, and symbols verbatim; apply minimal rewrite only."
+        case .email, .prose:
+            return "Scenario (\(scenario.rawValue)): polish grammar, punctuation, and self-corrections while preserving meaning."
+        case .chat:
+            return "Scenario (chat): fix obvious grammar and punctuation while keeping natural tone."
+        }
+    }
+
+    /// Compose the downstream context/scenario block appended to a base system
+    /// prompt when the active `(backend, mode)` cell is enabled.
+    ///
+    /// Kept strictly downstream of `lightStandard`/`lightFull`/
+    /// `qualityStandard`/`qualityFull` so `YoozPromptsParityTests` stays locked
+    /// byte-for-byte to `yooz-benchmark/finetune-pipeline/scripts/prepare_data.py`.
+    /// Returns `nil` when all inputs are empty/unrecognized so no-context calls
+    /// preserve the base prompt verbatim.
+    static func contextBlock(
+        vocabulary: [String],
+        appName: String?,
+        scenario: String? = nil
+    ) -> String? {
+        var lines: [String] = []
+        if !vocabulary.isEmpty {
+            lines.append(
+                "Spelling reference only (never insert unspoken words): \(vocabulary.joined(separator: ", "))."
+            )
+        }
+        if let appName, !appName.isEmpty {
+            lines.append("Text will be pasted into: \(appName).")
+        }
+        if let parsedScenario = ContextScenario(rawScenario: scenario) {
+            lines.append(scenarioGuidance(for: parsedScenario))
+        }
+        guard !lines.isEmpty else { return nil }
+        lines.append(preserveFinalizedNumbersRule)
+        return lines.joined(separator: "\n")
+    }
 }

@@ -216,8 +216,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
                 appName: "Slack"
             )
             let expected = prompt + "\n\n"
-                + "Known terms the speaker may use: Robinhood, Cloudflare, AWS S3.\n"
-                + "Text will be pasted into: Slack."
+                + "Spelling reference only (never insert unspoken words): Robinhood, Cloudflare, AWS S3.\n"
+                + "Text will be pasted into: Slack.\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -228,7 +229,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let composed = TouchUpEngine.withContext(
                 prompt: prompt, vocabulary: ["Robinhood"], appName: nil
             )
-            let expected = prompt + "\n\nKnown terms the speaker may use: Robinhood."
+            let expected = prompt + "\n\n"
+                + "Spelling reference only (never insert unspoken words): Robinhood.\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -237,7 +240,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: nil, appName: "Slack")
-            let expected = prompt + "\n\nText will be pasted into: Slack."
+            let expected = prompt + "\n\n"
+                + "Text will be pasted into: Slack.\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -249,6 +254,62 @@ final class TouchUpContextInjectionTests: XCTestCase {
                 prompt: prompt, vocabulary: nil, appName: "   "
             )
             XCTAssertEqual(composed, prompt)
+        }
+    }
+
+    func testFlagOnWithCodeEditorScenarioAddsPreservationGuidance() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            let prompt = YoozPrompts.lightStandard
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt,
+                backend: .light,
+                mode: .standard,
+                vocabulary: ["SwiftLint"],
+                appName: "Cursor",
+                scenario: "code_editor"
+            )
+            XCTAssertTrue(composed.contains("Spelling reference only (never insert unspoken words): SwiftLint."))
+            XCTAssertTrue(composed.contains("Scenario (code_editor): preserve CLI flags, identifiers, paths, and symbols verbatim"))
+            XCTAssertTrue(composed.contains(YoozPrompts.preserveFinalizedNumbersRule))
+        }
+    }
+
+    func testFlagOnWithEmailScenarioAddsPolishGuidance() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            let prompt = YoozPrompts.qualityFull
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt,
+                backend: .quality,
+                mode: .full,
+                vocabulary: nil,
+                appName: "Mail",
+                scenario: "email"
+            )
+            XCTAssertTrue(composed.contains("Scenario (email): polish grammar, punctuation, and self-corrections"))
+            XCTAssertTrue(composed.contains(YoozPrompts.preserveFinalizedNumbersRule))
+        }
+    }
+
+    func testPerCellEnvOverrideControlsIndividualBackendModeCell() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "0") {
+            withEnvVar("YOOZ_TOUCHUP_CONTEXT_LIGHT_STANDARD", value: "1") {
+                let enabledComposed = TouchUpEngine.withContext(
+                    prompt: YoozPrompts.lightStandard,
+                    backend: .light,
+                    mode: .standard,
+                    vocabulary: ["Robinhood"],
+                    appName: "Slack"
+                )
+                let disabledComposed = TouchUpEngine.withContext(
+                    prompt: YoozPrompts.qualityFull,
+                    backend: .quality,
+                    mode: .full,
+                    vocabulary: ["Robinhood"],
+                    appName: "Slack"
+                )
+                XCTAssertNotEqual(enabledComposed, YoozPrompts.lightStandard)
+                XCTAssertEqual(disabledComposed, YoozPrompts.qualityFull)
+            }
         }
     }
 
@@ -274,7 +335,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let composed = TouchUpEngine.withContext(
                 prompt: prompt, vocabulary: ["Acme,\nInc.", "  "], appName: nil
             )
-            let expected = prompt + "\n\nKnown terms the speaker may use: Acme Inc.."
+            let expected = prompt + "\n\n"
+                + "Spelling reference only (never insert unspoken words): Acme Inc..\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -285,7 +348,8 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let tooLong = String(repeating: "z", count: TouchUpEngine.touchUpContextAppNameCharacterCap + 5)
             let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: nil, appName: tooLong)
             let expected = prompt + "\n\nText will be pasted into: "
-                + String(tooLong.prefix(TouchUpEngine.touchUpContextAppNameCharacterCap)) + "."
+                + String(tooLong.prefix(TouchUpEngine.touchUpContextAppNameCharacterCap)) + ".\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -297,7 +361,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let composed = TouchUpEngine.withContext(
                 prompt: prompt, vocabulary: [tooLong, "Robinhood"], appName: nil
             )
-            let expected = prompt + "\n\nKnown terms the speaker may use: Robinhood."
+            let expected = prompt + "\n\n"
+                + "Spelling reference only (never insert unspoken words): Robinhood.\n"
+                + YoozPrompts.preserveFinalizedNumbersRule
             XCTAssertEqual(composed, expected)
         }
     }
@@ -324,7 +390,7 @@ final class TouchUpContextInjectionTests: XCTestCase {
                 appName: nil
             )
             XCTAssertTrue(
-                composed.contains("Known terms the speaker may use: corrected text, Robinhood.")
+                composed.contains("Spelling reference only (never insert unspoken words): corrected text, Robinhood.")
             )
 
             // A genuine placeholder echo must still be rejected regardless

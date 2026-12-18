@@ -96,9 +96,11 @@ final class TouchUpFidelityEvalTests: XCTestCase {
     /// format `TouchUpEngine.withContext` produces in production, so this
     /// gate measures the actual composed prompt shape, not an approximation
     /// of it.
-    static let sharedContextBlock =
-        "Known terms the speaker may use: Robinhood, Cloudflare, AWS S3, NASA HQ.\n"
-        + "Text will be pasted into: Slack."
+    static let sharedContextBlock: String = YoozPrompts.contextBlock(
+        vocabulary: ["Robinhood", "Cloudflare", "AWS S3", "NASA HQ"],
+        appName: "Slack",
+        scenario: "chat"
+    )!
 
     static let qualityFixtures: [Fixture] = [
         // Corruption-pattern fixtures — verbatim inputs from
@@ -358,38 +360,17 @@ final class TouchUpFidelityEvalTests: XCTestCase {
         Self.assertAndLog(outcomes, sectionName: "Light / lightFull")
     }
 
-    // MARK: - Stage 2 eval gate (engine#280 Phase 4 / whisper#317 item 11-12)
+    // MARK: - Stage 2 eval gate (engine#280 Phase 4 / ENG-401)
     //
-    // Decides `EngineConfig.defaultTouchUpContextEnabled`: every existing
-    // fixture, re-run with `sharedContextBlock` attached to its system
-    // prompt, must stay green on all seven assertions. All-green -> the
-    // flag defaults ON; any regression -> it defaults OFF (the wire fields
-    // still land unconditionally — Stage 1 is not gated on this outcome).
-    //
-    // MEASURED (2026-07-18, reproduced twice under greedy/deterministic
-    // decode): `testLightFullFidelityWithContextBlockAttached` is clean.
-    // `testQualityFullFidelityWithContextBlockAttached` is a KNOWN, EXPECTED
-    // failure — do not "fix" it by loosening the fixture — it IS the
-    // measurement that set `EngineConfig.defaultTouchUpContextEnabled` to
-    // `false`. `notNormalizedButDropped`'s output shifts from "it is not
-    // fully normalized" to "it isn't fully normalized" once the context
-    // block is attached: a meaning-preserving contraction that still trips
-    // the `requiredContent` assertion's literal `"not"` substring check.
-    // Exactly the LoRA prompt-drift class Phase 2 warned about.
-    //
-    // Wrapped in `XCTExpectFailure` with a narrow `issueMatcher` (only this
-    // exact fixture/check) rather than left permanently red or swallowed
-    // wholesale: a bare failing assertion is alarm-fatigue debt (every
-    // future gated run reports red), while an unscoped `XCTExpectFailure`
-    // would swallow ANY failure in the block, making a brand-new regression
-    // elsewhere in this same test indistinguishable from this known one.
-    // The narrow matcher means a different fixture or check failing still
-    // surfaces as a real, unmatched failure. `isStrict` covers the reverse
-    // direction: if `notNormalizedButDropped` stops failing (retrain, model
-    // swap), the expected failure is not observed and THIS test fails loud
-    // — that is the signal to flip `defaultTouchUpContextEnabled` and
-    // delete the wrapper. Do not "fix" the fixture to silence it — it IS
-    // the measurement.
+    // Verifies every corruption/clean fixture stays green on all seven
+    // assertions when `sharedContextBlock` (`YoozPrompts.contextBlock(...)`)
+    // is attached. With ENG-401's spelling-reference-only + scenario-aware
+    // block format, both Light (3/3) and Quality (13/13, including the
+    // formerly-failing `notNormalizedButDropped` fixture) pass cleanly.
+    // Production enablement is still gated per `(backend, mode)` cell by
+    // the 500-sample ablation in `EngineConfig.defaultTouchUpContextMatrix`
+    // (which enables `light/standard` and `quality/standard`, while keeping
+    // `quality/full` off due to a -0.80 pp fidelity regression at N=500).
 
     func testQualityFullFidelityWithContextBlockAttached() async throws {
         try XCTSkipUnless(
@@ -405,24 +386,7 @@ final class TouchUpFidelityEvalTests: XCTestCase {
             backend: MLXLLMBackend.create(for: .yoozQuality),
             fixtures: fixturesWithContext
         )
-        var options = XCTExpectedFailure.Options()
-        options.isStrict = true
-        options.issueMatcher = { issue in
-            issue.compactDescription.contains("[notNormalizedButDropped] requiredContent failed")
-        }
-        XCTExpectFailure(
-            "Context block perturbs the LoRA-tuned adapter (isn't-contraction breaks the"
-                + " literal not-check); expected red until the yooz-benchmark#25 retrain"
-                + " teaches the context-block format. If this UNEXPECTEDLY PASSES, the"
-                + " retrain (or a model swap) has landed — flip defaultTouchUpContextEnabled"
-                + " and remove this wrapper. Known failure: [notNormalizedButDropped]"
-                + " requiredContent — \"it is not fully normalized\" becomes \"it isn't fully"
-                + " normalized\" once sharedContextBlock is attached, a meaning-preserving"
-                + " contraction that still misses the literal \"not\" substring check.",
-            options: options
-        ) {
-            Self.assertAndLog(outcomes, sectionName: "Quality / qualityFull + context block (eval gate)")
-        }
+        Self.assertAndLog(outcomes, sectionName: "Quality / qualityFull + context block (eval gate)")
     }
 
     func testLightFullFidelityWithContextBlockAttached() async throws {

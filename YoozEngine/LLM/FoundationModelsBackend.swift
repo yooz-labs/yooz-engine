@@ -249,28 +249,37 @@ actor FoundationModelsBackend {
 
     private func extractRules(from systemPrompt: String?) -> [String] {
         guard let prompt = systemPrompt, !prompt.isEmpty else {
-            return ["Fix grammar and punctuation", "Convert spoken numbers to digits"]
+            return [
+                "Fix grammar and punctuation",
+                "Never convert or reformat numbers already finalized in the input"
+            ]
         }
 
         var rules: [String] = []
 
-        if prompt.contains("Times:") || prompt.contains("a.m.") {
-            rules.append("Convert times: 'two a.m.' to '2 a.m.', 'nine thirty p.m.' to '9:30 p.m.'")
-        }
-        if prompt.contains("Numbers:") || prompt.contains("percent") {
-            rules.append("Convert numbers: 'seventeen percent' to '17%', 'twenty three dollars' to '$23'")
-        }
-        if prompt.contains("Decimals:") || prompt.contains("point") {
-            rules.append("Convert decimals: 'three point five' to '3.5'")
-        }
-        if prompt.contains("Ordinals:") || prompt.contains("1st") {
-            rules.append("Convert ordinals: 'first' to '1st', 'February twenty first' to 'February 21st'")
-        }
-        if prompt.contains("Years:") || prompt.contains("1984") {
-            rules.append("Convert years: 'nineteen eighty four' to '1984'")
-        }
-        if prompt.contains("Versions:") || prompt.contains("0.7.12") {
-            rules.append("Convert versions: 'zero point seven point twelve' to '0.7.12'")
+        if prompt.contains("Never convert or reformat numbers") {
+            rules.append(
+                "Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is"
+            )
+        } else {
+            if prompt.contains("Times:") || prompt.contains("a.m.") {
+                rules.append("Convert times: 'two a.m.' to '2 a.m.', 'nine thirty p.m.' to '9:30 p.m.'")
+            }
+            if prompt.contains("Numbers:") || prompt.contains("percent") {
+                rules.append("Convert numbers: 'seventeen percent' to '17%', 'twenty three dollars' to '$23'")
+            }
+            if prompt.contains("Decimals:") || prompt.contains("point") {
+                rules.append("Convert decimals: 'three point five' to '3.5'")
+            }
+            if prompt.contains("Ordinals:") || prompt.contains("1st") {
+                rules.append("Convert ordinals: 'first' to '1st', 'February twenty first' to 'February 21st'")
+            }
+            if prompt.contains("Years:") || prompt.contains("1984") {
+                rules.append("Convert years: 'nineteen eighty four' to '1984'")
+            }
+            if prompt.contains("Versions:") || prompt.contains("0.7.12") {
+                rules.append("Convert versions: 'zero point seven point twelve' to '0.7.12'")
+            }
         }
         if prompt.contains("Files:") || prompt.contains("dot md") {
             rules.append("Convert file names: 'claude dot md' to 'claude.md'")
@@ -279,14 +288,35 @@ actor FoundationModelsBackend {
             rules.append("Fix grammar, punctuation, and misheard words")
         }
         if prompt.contains("Preserve") {
-            rules.append("Preserve names and technical terms")
+            rules.append("Preserve CLI flags, identifiers, file paths, names, and technical terms")
         }
         if prompt.contains("Self-corrections") || prompt.contains("scratch that") {
-            rules.append("Handle self-corrections and remove 'scratch that', 'never mind'")
+            rules.append("Handle self-corrections and remove 'scratch that', 'never mind', 'delete that'")
+        }
+        if prompt.contains("filler words") {
+            rules.append("Remove filler words (um, uh, like, you know, so, basically) and duplicates")
+        }
+        if prompt.contains("Never add information") || prompt.contains("never insert unspoken words") {
+            rules.append("Never add information or insert words the speaker did not say")
+        }
+
+        // Forward downstream ENG-401 context/scenario lines verbatim so
+        // Foundation Models receives the exact same context guidance as MLX.
+        for rawLine in prompt.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Spelling reference only")
+                || line.hasPrefix("Text will be pasted into:")
+                || line.hasPrefix("Scenario (") {
+                rules.append(line)
+            }
         }
 
         if rules.isEmpty {
-            rules = ["Fix grammar and punctuation", "Convert spoken numbers to digits", "Preserve meaning"]
+            rules = [
+                "Fix grammar and punctuation",
+                "Never convert or reformat numbers already finalized in the input",
+                "Preserve meaning"
+            ]
         }
 
         return rules
@@ -311,14 +341,15 @@ actor FoundationModelsBackend {
             "zero point seven point twelve",
             "claude.md, script.py",
             "fix grammar, punctuation",
-            "preserve names and technical"
+            "preserve names and technical",
+            "spelling reference only",
+            "text will be pasted into:",
+            "never convert or reformat numbers"
         ]
 
         let lowercaseOutput = output.lowercased()
-        for pattern in leakagePatterns {
-            if lowercaseOutput.contains(pattern) {
-                return true
-            }
+        for pattern in leakagePatterns where lowercaseOutput.contains(pattern) {
+            return true
         }
 
         // Pattern 3: Output is suspiciously longer than input
@@ -367,14 +398,12 @@ actor FoundationModelsBackend {
             "Output:",
             "Result:"
         ]
-        for pattern in preamblePatterns {
-            if result.hasPrefix(pattern) {
-                result = String(result.dropFirst(pattern.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if result.hasPrefix("\"") && result.hasSuffix("\"") && result.count > 2 {
-                    result = String(result.dropFirst().dropLast())
-                }
-                break
+        for pattern in preamblePatterns where result.hasPrefix(pattern) {
+            result = String(result.dropFirst(pattern.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if result.hasPrefix("\"") && result.hasSuffix("\"") && result.count > 2 {
+                result = String(result.dropFirst().dropLast())
             }
+            break
         }
         return result
     }

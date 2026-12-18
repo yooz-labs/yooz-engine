@@ -1424,7 +1424,8 @@ public final class InProcessTransport: EngineTransport {
             mode: mode,
             workloadClass: try resolveWorkloadClass(request.workloadClass),
             contextVocabulary: request.contextVocabulary,
-            contextAppName: request.contextAppName
+            contextAppName: request.contextAppName,
+            contextScenario: request.contextScenario
         )
     }
 
@@ -1441,7 +1442,8 @@ public final class InProcessTransport: EngineTransport {
             mode: arguments.mode,
             workloadClass: arguments.workloadClass,
             contextVocabulary: arguments.contextVocabulary,
-            contextAppName: arguments.contextAppName
+            contextAppName: arguments.contextAppName,
+            contextScenario: arguments.contextScenario
         )
         let response = TouchUpResponse(
             result: result.text,
@@ -1533,6 +1535,23 @@ struct TouchUpCallArguments: Equatable {
     let workloadClass: MLXWorkloadClass
     let contextVocabulary: [String]?
     let contextAppName: String?
+    let contextScenario: String?
+
+    init(
+        text: String,
+        mode: TouchUpMode,
+        workloadClass: MLXWorkloadClass,
+        contextVocabulary: [String]?,
+        contextAppName: String?,
+        contextScenario: String? = nil
+    ) {
+        self.text = text
+        self.mode = mode
+        self.workloadClass = workloadClass
+        self.contextVocabulary = contextVocabulary
+        self.contextAppName = contextAppName
+        self.contextScenario = contextScenario
+    }
 }
 
 // MARK: - TouchUp mode decode shim
@@ -1556,13 +1575,9 @@ private struct TouchUpBody: Decodable {
     /// a plain `String?` at the decode layer; `resolveWorkloadClass` maps
     /// nil/empty to `.background` and rejects unknown values with a 400.
     let workloadClass: String?
-    /// Mirrors `TouchUpRequest.contextVocabulary`/`contextAppName`
-    /// (engine#280 Phase 4). This decode shim is a SEPARATE type from the
-    /// canonical `TouchUpRequest` (#225 — see the doc above), so adding a
-    /// field to one does not add it to the other: without these two
-    /// fields, `handleTouchUp` below would silently drop whisper's
-    /// in-process context payload even though the loopback route decodes
-    /// it fine — the "two-struct trap".
+    /// Mirrors `TouchUpRequest.contextVocabulary`/`contextAppName`/
+    /// `contextScenario` (engine#280 Phase 4 / ENG-201 / ENG-401).
     let contextVocabulary: [String]?
     let contextAppName: String?
+    let contextScenario: String?
 }

@@ -73,4 +73,49 @@ final class EngineConfigTouchUpContextTests: XCTestCase {
             XCTAssertEqual(EngineConfig.touchUpContextEnabled, EngineConfig.defaultTouchUpContextEnabled)
         }
     }
+
+    func testPerCellMatrixHasAllSixCells() {
+        for backend in EngineConfig.TouchUpContextBackend.allCases {
+            for mode in EngineConfig.TouchUpContextMode.allCases {
+                XCTAssertNotNil(
+                    EngineConfig.defaultTouchUpContextMatrix[backend]?[mode],
+                    "defaultTouchUpContextMatrix must explicitly specify \(backend.rawValue)/\(mode.rawValue)"
+                )
+            }
+        }
+    }
+
+    func testPerCellEnvVarOverridesGlobalEnvVar() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "0") {
+            withEnvVar("YOOZ_TOUCHUP_CONTEXT_QUALITY_STANDARD", value: "1") {
+                XCTAssertTrue(EngineConfig.isTouchUpContextEnabled(backend: .quality, mode: .standard))
+                XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .quality, mode: .full))
+            }
+        }
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            withEnvVar("YOOZ_TOUCHUP_CONTEXT_APPLE_FULL", value: "0") {
+                XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .apple, mode: .full))
+                XCTAssertTrue(EngineConfig.isTouchUpContextEnabled(backend: .apple, mode: .standard))
+            }
+        }
+    }
+
+    func testPerCellMatrixMatchesENG401AblationVerdicts() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: nil) {
+            XCTAssertTrue(EngineConfig.isTouchUpContextEnabled(backend: .light, mode: .standard))
+            XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .light, mode: .full))
+            XCTAssertTrue(EngineConfig.isTouchUpContextEnabled(backend: .quality, mode: .standard))
+            XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .quality, mode: .full))
+            XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .apple, mode: .standard))
+            XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: .apple, mode: .full))
+        }
+    }
+
+    func testOffTouchUpModeAlwaysDisablesContextInjection() {
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            for backend in EngineConfig.TouchUpContextBackend.allCases {
+                XCTAssertFalse(EngineConfig.isTouchUpContextEnabled(backend: backend, touchUpMode: .off))
+            }
+        }
+    }
 }

@@ -467,8 +467,7 @@ public actor TouchUpEngine {
     ) -> Task<Void, Error> {
         // Idempotent dedup: same tier, return existing handle.
         if loadStates[modelType] == .loading,
-           let existing = inFlightLoadTasks[modelType]
-        {
+           let existing = inFlightLoadTasks[modelType] {
             return existing
         }
 
@@ -599,13 +598,17 @@ public actor TouchUpEngine {
     ///     `.background` — TouchUp generation is throughput work per the
     ///     issue's classification.
     ///   - contextVocabulary: Optional dictation vocabulary hint
-    ///     (engine#280 Phase 4). Sanitized, deduped, and capped
-    ///     (`cappedContextVocabulary`) and, when
-    ///     `EngineConfig.touchUpContextEnabled` is on, appended to the
-    ///     selected prompt via `withContext`. Nil is a no-op.
+    ///     (engine#280 Phase 4 / ENG-401). Sanitized, deduped, and capped
+    ///     (`cappedContextVocabulary`) and, when the per-`(backend, mode)`
+    ///     matrix (`EngineConfig.isTouchUpContextEnabled(backend:mode:)`)
+    ///     enables this cell, appended to the selected prompt via `withContext`.
+    ///     Nil is a no-op.
     ///   - contextAppName: Optional frontmost-app display name for the
     ///     same eval-gated injection, sanitized and length-capped
     ///     (`sanitizedContextAppName`). Nil is a no-op.
+    ///   - contextScenario: Optional coarse scenario hint (`code_editor`,
+    ///     `terminal`, `chat`, `email`, `prose`) for scenario-aware guidance.
+    ///     Nil is a no-op.
     /// - Returns: ProcessResult with cleaned text and metadata
     public func process(
         text: String,
@@ -613,7 +616,8 @@ public actor TouchUpEngine {
         replacements: [(original: String, replacement: String)] = [],
         workloadClass: MLXWorkloadClass = .background,
         contextVocabulary: [String]? = nil,
-        contextAppName: String? = nil
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         let replacementStructs = replacements.map {
             TouchUpProcessor.Replacement(original: $0.original, replacement: $0.replacement)
@@ -634,8 +638,11 @@ public actor TouchUpEngine {
         // Only fall back to regex-only if creation/load genuinely fails.
         let light = backend(for: .yoozLight)
         if await !light.isLoaded {
-            do { try await light.load() }
-            catch { logger.error("Light model load failed: \(error.localizedDescription)") }
+            do {
+                try await light.load()
+            } catch {
+                logger.error("Light model load failed: \(error.localizedDescription)")
+            }
         }
         guard await light.isLoaded else {
             logger.warning("Light model unavailable, using regex-only processing")
@@ -661,12 +668,15 @@ public actor TouchUpEngine {
             qualityAvailable = false
         }
 
-
         // Select the proofread prompt based on mode and available model
+        let contextBackend: EngineConfig.TouchUpContextBackend = qualityAvailable ? .quality : .light
         let proofreadPrompt = Self.withContext(
             prompt: selectPrompt(for: mode, qualityAvailable: qualityAvailable),
+            backend: contextBackend,
+            mode: mode,
             vocabulary: cappedVocabulary,
-            appName: contextAppName
+            appName: contextAppName,
+            scenario: contextScenario
         )
 
         // Route to appropriate processing
@@ -718,18 +728,18 @@ public actor TouchUpEngine {
     ///
     /// - Parameters:
     ///   - contextVocabulary: Optional dictation vocabulary hint
-    ///     (engine#280 Phase 4). Only reaches the model when this method
-    ///     falls back to `process(...)` (MLX Light) — the successful Apple
-    ///     Intelligence branch below composes `systemPrompt` directly from
-    ///     `YoozPrompts.appleStandard`/`appleFull`, not `selectPrompt`, so it
-    ///     stays context-free by design (disclosed scope: MLX Light/Quality
-    ///     get context, Apple Intelligence does not).
-    ///   - contextAppName: Same scope note as `contextVocabulary`.
+    ///     (engine#280 Phase 4 / ENG-401). Appended via `withContext` when the
+    ///     `(.apple, mode)` cell is enabled in `EngineConfig.defaultTouchUpContextMatrix`
+    ///     (or forwarded to `process(...)` on MLX fallback).
+    ///   - contextAppName: Same per-cell gating as `contextVocabulary`.
+    ///   - contextScenario: Optional coarse scenario hint (`code_editor`,
+    ///     `terminal`, `chat`, `email`, `prose`).
     public func processWithFoundationModels(
         text: String,
         mode: TouchUpMode,
         contextVocabulary: [String]? = nil,
-        contextAppName: String? = nil
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -743,7 +753,8 @@ public actor TouchUpEngine {
             logger.warning("Foundation Models not available, falling back to MLX")
             var result = await process(
                 text: text, mode: mode,
-                contextVocabulary: contextVocabulary, contextAppName: contextAppName
+                contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                contextScenario: contextScenario
             )
             result = TouchUpProcessor.ProcessResult(
                 text: result.text,
@@ -755,15 +766,24 @@ public actor TouchUpEngine {
             return result
         }
 
-        let systemPrompt: String
+        let basePrompt: String
         switch mode {
         case .off:
             return processRegexOnly(text: text)
         case .light, .standard:
-            systemPrompt = YoozPrompts.appleStandard
+            basePrompt = YoozPrompts.appleStandard
         case .full:
-            systemPrompt = YoozPrompts.appleFull
+            basePrompt = YoozPrompts.appleFull
         }
+
+        let systemPrompt = Self.withContext(
+            prompt: basePrompt,
+            backend: .apple,
+            mode: mode,
+            vocabulary: Self.cappedContextVocabulary(contextVocabulary),
+            appName: contextAppName,
+            scenario: contextScenario
+        )
 
         do {
             let result = try await backend.generate(prompt: text, systemPrompt: systemPrompt)
@@ -918,31 +938,38 @@ public actor TouchUpEngine {
         return result
     }
 
-    /// Append a compact context block to `prompt` when injection is enabled
-    /// (`EngineConfig.touchUpContextEnabled`) and at least one of
-    /// `vocabulary`/`appName` is non-empty after sanitizing. Applied to
-    /// `selectPrompt`'s RETURN VALUE, never to the `YoozPrompts` constants
-    /// themselves — `YoozPromptsParityTests` locks those verbatim against
-    /// the fine-tuned weights' training data, so this composition step must
-    /// stay strictly downstream of them. Disabling the flag, or omitting
-    /// both fields, reproduces `prompt` byte-for-byte. Sanitizes each term
-    /// and the app name itself (via the shared helpers above) so this
-    /// function is safe even when called directly with un-sanitized input
-    /// (as the pure-function tests do) — the count cap (30 terms) is
-    /// `cappedContextVocabulary`'s job upstream, not re-applied here.
+    /// Append a compact context/scenario block to `prompt` when injection is
+    /// enabled for `(backend, mode)` (`EngineConfig.isTouchUpContextEnabled`)
+    /// and at least one of `vocabulary`/`appName`/`scenario` is non-empty
+    /// after sanitizing. Applied to `selectPrompt`'s RETURN VALUE, never to
+    /// the `YoozPrompts` constants themselves — `YoozPromptsParityTests` locks
+    /// those verbatim against the fine-tuned weights' training data, so this
+    /// composition step must stay strictly downstream of them. Disabling the
+    /// cell, or omitting all fields, reproduces `prompt` byte-for-byte.
+    /// Sanitizes each term and the app name itself (via the shared helpers
+    /// above) so this function is safe even when called directly with
+    /// un-sanitized input (as the pure-function tests do) — the count cap
+    /// (30 terms) is `cappedContextVocabulary`'s job upstream, not re-applied
+    /// here.
     static func withContext(
         prompt: String,
+        backend: EngineConfig.TouchUpContextBackend = .quality,
+        mode: TouchUpMode = .full,
         vocabulary: [String]?,
-        appName: String?
+        appName: String?,
+        scenario: String? = nil
     ) -> String {
-        guard EngineConfig.touchUpContextEnabled else {
+        guard EngineConfig.isTouchUpContextEnabled(backend: backend, touchUpMode: mode) else {
             // One-line breadcrumb (engine#280 review item 5), counts only —
             // no term/app-name CONTENT in the log — so a future "why isn't
             // context showing up in the prompt" investigation doesn't need
-            // a source dive to learn the flag is simply off.
-            if vocabulary != nil || appName != nil {
+            // a source dive to learn the cell is simply off.
+            if vocabulary != nil || appName != nil || scenario != nil {
+                let vocabCount = vocabulary?.count ?? 0
+                let hasApp = appName != nil
+                let hasScenario = scenario != nil
                 logger.debug(
-                    "TouchUp context received but injection disabled (vocabularyCount=\(vocabulary?.count ?? 0), appNameAttached=\(appName != nil))"
+                    "TouchUp context disabled for \(backend.rawValue)/\(mode.rawValue) (vocab=\(vocabCount), app=\(hasApp), scenario=\(hasScenario))"
                 )
             }
             return prompt
@@ -951,15 +978,14 @@ public actor TouchUpEngine {
             .map(Self.sanitizedContextTerm)
             .filter { !$0.isEmpty && $0.count <= touchUpContextTermCharacterCap }
         let sanitizedAppName = Self.sanitizedContextAppName(appName)
-        var lines: [String] = []
-        if !terms.isEmpty {
-            lines.append("Known terms the speaker may use: \(terms.joined(separator: ", ")).")
+        guard let block = YoozPrompts.contextBlock(
+            vocabulary: terms,
+            appName: sanitizedAppName,
+            scenario: scenario
+        ) else {
+            return prompt
         }
-        if let sanitizedAppName {
-            lines.append("Text will be pasted into: \(sanitizedAppName).")
-        }
-        guard !lines.isEmpty else { return prompt }
-        return prompt + "\n\n" + lines.joined(separator: "\n")
+        return prompt + "\n\n" + block
     }
 
     // MARK: - Model Info
@@ -1239,7 +1265,7 @@ public actor TouchUpEngine {
             // hide why a user's tier changed after an upgrade — fail loudly
             // instead (PR #239 review precedent, PR #283 review).
             logger.error(
-                "TouchUp persisted selection \(storedId, privacy: .public) has no TouchUpModelSelection; keeping default \(self._activeModel.rawValue, privacy: .public)"
+                "Persisted TouchUp selection \(storedId, privacy: .public) invalid; keeping \(self._activeModel.rawValue, privacy: .public)"
             )
             return
         }
@@ -1607,19 +1633,22 @@ public actor TouchUpEngine {
         replacements: [(original: String, replacement: String)] = [],
         workloadClass: MLXWorkloadClass = .background,
         contextVocabulary: [String]? = nil,
-        contextAppName: String? = nil
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         await restorePersistedSelectionIfNeeded()
         switch await activeModel {
         case .foundationModels:
             return await processWithFoundationModels(
                 text: text, mode: mode,
-                contextVocabulary: contextVocabulary, contextAppName: contextAppName
+                contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                contextScenario: contextScenario
             )
         case .yoozLight:
             return await process(
                 text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
-                contextVocabulary: contextVocabulary, contextAppName: contextAppName
+                contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                contextScenario: contextScenario
             )
         case .yoozQuality:
             // Force the quality backend on both routing slots so the
@@ -1634,19 +1663,24 @@ public actor TouchUpEngine {
                 // surfaces the load failure as a warning string.
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
-                    contextVocabulary: contextVocabulary, contextAppName: contextAppName
+                    contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                    contextScenario: contextScenario
                 )
             }
             guard let quality = backends[.yoozQuality], await quality.isLoaded else {
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
-                    contextVocabulary: contextVocabulary, contextAppName: contextAppName
+                    contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                    contextScenario: contextScenario
                 )
             }
             let proofreadPrompt = Self.withContext(
                 prompt: selectPrompt(for: mode, qualityAvailable: true),
+                backend: .quality,
+                mode: mode,
                 vocabulary: Self.cappedContextVocabulary(contextVocabulary),
-                appName: contextAppName
+                appName: contextAppName,
+                scenario: contextScenario
             )
             let replacementStructs = replacements.map {
                 TouchUpProcessor.Replacement(
