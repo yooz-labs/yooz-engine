@@ -4,18 +4,26 @@ import Foundation
 
 /// Aho-Corasick prefix-trie biasing automaton over Parakeet SentencePiece token IDs.
 ///
-/// Implements potential-based shaping with completion reward and exact EOS refund:
+/// Implements potential-based shaping with word-boundary-guarded completion reward and exact EOS refund:
 /// - Root state `0` has `Φ(0) = 0`.
-/// - Partial state `s` at depth `d` has bounded shaping potential
+/// - Every trie state `s` at depth `d` has bounded shaping potential
 ///   `Φ(s) = β * min(d, maxPotentialDepth)`.
+/// - Reaching a terminal node defers paying `λ * R_complete` until a trailing word boundary
+///   (SentencePiece `"▁"` word-start, punctuation/symbol separator, or EOS) is observed.
+///   If instead a non-boundary continuation subword follows (e.g. `al` after `▁cat` in `catalog`),
+///   the pending completion is revoked and `-Φ(s)` refunds the temporary shaping potential to `0.0`.
 /// - Transition `(s, t) -> s'` yields:
 ///   `Δ_t = λ * R_complete(s, t) + Φ(s') - Φ(s)`
-///   where `R_complete(s, t) > 0` iff emitting token `t` completes a hotword phrase.
-/// - At end-of-utterance, every hypothesis in state `s_T` receives EOS refund `-Φ(s_T)`.
+///   where `R_complete(s, t) > 0` iff `s` is a pending terminal state and `t` is a trailing word boundary.
+/// - At end-of-utterance, every hypothesis in state `s_T` receives `eosTransition(for: s_T)`:
+///   `Δ_EOS = λ * R_complete_EOS(s_T) - Φ(s_T)` (EOS acts as a valid trailing word boundary).
 ///
 /// Telescoping invariants (verified by unit tests):
 /// - Any incomplete/abandoned partial match yields exact net reward `0.0`.
-/// - Any completed phrase of length `L` yields exact net reward `+λ * min(L, maxPotentialDepth)`.
+/// - Any hotword matched only as a non-boundary prefix of a longer word (e.g. `cat` inside `catalog`)
+///   yields exact net reward `0.0` and `0` completed tokens.
+/// - Any whole-word completed phrase of length `L` followed by a word boundary or EOS yields
+///   exact net reward `+λ * min(L, maxPotentialDepth)`.
 public struct ParakeetBiasingAutomaton: Sendable {
     public struct Node: Sendable {
         public let depth: Int
@@ -28,8 +36,10 @@ public struct ParakeetBiasingAutomaton: Sendable {
         /// Potential `Φ(s)` for this state.
         public var potential: Float
         /// Cumulative reward already awarded on an ancestor prefix of this state
-        /// (prevents double-counting when one hotword is a strict prefix of another).
+        /// (prevents double-counting when one hotword is a word-boundary prefix of another).
         public var awardedPrefixReward: Float
+        /// Cumulative completed tokens already credited on an ancestor prefix of this state.
+        public var awardedPrefixTokens: Int
     }
 
     public struct Transition: Sendable, Equatable {
@@ -40,7 +50,7 @@ public struct ParakeetBiasingAutomaton: Sendable {
         public let completionReward: Float
         /// Number of biased tokens credited upon completion (`0` if not a completion).
         public let completedTokens: Int
-        /// True if this transition advanced along a hotword edge (depth increased or completed).
+        /// True if this transition advanced along a hotword edge (depth increased or matched trie).
         public let isTrieMatch: Bool
     }
 
@@ -52,8 +62,26 @@ public struct ParakeetBiasingAutomaton: Sendable {
     /// Fast-lookup set of all token IDs that can start a hotword from root state `0`.
     public let rootTokenIDs: Set<Int>
 
+    /// Optional dense O(1) mask of trailing word-boundary tokens (from `Tokenizer`).
+    private let wordBoundaryMask: [Bool]?
+    /// Optional explicit set of trailing word-boundary token IDs (for synthetic tests).
+    private let wordBoundaryTokenSet: Set<Int>?
+
     public var isEmpty: Bool {
         phraseCount == 0
+    }
+
+    /// Returns true if emitting `tokenID` counts as a trailing word boundary for confirming
+    /// a pending hotword completion.
+    @inline(__always)
+    public func isWordBoundary(token tokenID: Int) -> Bool {
+        if let mask = wordBoundaryMask {
+            return tokenID >= 0 && tokenID < mask.count && mask[tokenID]
+        }
+        if let set = wordBoundaryTokenSet {
+            return set.contains(tokenID)
+        }
+        return true
     }
 
     /// Build an Aho-Corasick biasing automaton from already-encoded token ID sequences.
@@ -61,11 +89,42 @@ public struct ParakeetBiasingAutomaton: Sendable {
         encodedPhrases: [[Int]],
         completionLambda: Float = 1.2,
         potentialBeta: Float = 0.6,
-        maxPotentialDepth: Int = 8
+        maxPotentialDepth: Int = 8,
+        wordBoundaryTokenIDs: Set<Int>? = nil
+    ) {
+        self.init(
+            encodedPhrases: encodedPhrases,
+            completionLambda: completionLambda,
+            potentialBeta: potentialBeta,
+            maxPotentialDepth: maxPotentialDepth,
+            wordBoundaryMask: nil,
+            wordBoundaryTokenSet: wordBoundaryTokenIDs
+        )
+    }
+
+    private init(
+        encodedPhrases: [[Int]],
+        completionLambda: Float,
+        potentialBeta: Float,
+        maxPotentialDepth: Int,
+        wordBoundaryMask: [Bool]?,
+        wordBoundaryTokenSet: Set<Int>?
     ) {
         self.completionLambda = completionLambda
         self.potentialBeta = min(max(0, potentialBeta), max(0, completionLambda))
         self.maxPotentialDepth = max(1, maxPotentialDepth)
+        self.wordBoundaryMask = wordBoundaryMask
+        self.wordBoundaryTokenSet = wordBoundaryTokenSet
+
+        let checkBoundary: (Int) -> Bool = { tokenID in
+            if let mask = wordBoundaryMask {
+                return tokenID >= 0 && tokenID < mask.count && mask[tokenID]
+            }
+            if let set = wordBoundaryTokenSet {
+                return set.contains(tokenID)
+            }
+            return true
+        }
 
         var builtNodes: [Node] = [
             Node(
@@ -75,7 +134,8 @@ public struct ParakeetBiasingAutomaton: Sendable {
                 terminalReward: 0,
                 terminalLength: 0,
                 potential: 0,
-                awardedPrefixReward: 0
+                awardedPrefixReward: 0,
+                awardedPrefixTokens: 0
             )
         ]
 
@@ -107,7 +167,8 @@ public struct ParakeetBiasingAutomaton: Sendable {
                             terminalReward: 0,
                             terminalLength: 0,
                             potential: pot,
-                            awardedPrefixReward: 0
+                            awardedPrefixReward: 0,
+                            awardedPrefixTokens: 0
                         )
                     )
                     builtNodes[state].children[tokenID] = nextState
@@ -122,7 +183,9 @@ public struct ParakeetBiasingAutomaton: Sendable {
         }
 
         // 2. Build Aho-Corasick failure links via BFS and propagate awardedPrefixReward
-        //    so nested hotwords (e.g. "Yooz" prefix of "Yooz Whisper Dev") never double-count.
+        //    only across word-boundary edges (so nested multi-word hotwords like "Yooz" ->
+        //    "Yooz Dev" never double-count, while non-boundary extensions like "cat" -> "catalog"
+        //    keep awardedPrefixReward = 0 because "cat" was not confirmed on "al").
         var queue: [Int] = []
         queue.reserveCapacity(builtNodes.count)
         for (_, child) in builtNodes[0].children {
@@ -135,13 +198,15 @@ public struct ParakeetBiasingAutomaton: Sendable {
             let current = queue[head]
             head += 1
 
-            let parentAwarded = max(
-                builtNodes[current].awardedPrefixReward,
-                builtNodes[current].terminalReward
-            )
-
             for (tokenID, child) in builtNodes[current].children {
-                builtNodes[child].awardedPrefixReward = parentAwarded
+                if checkBoundary(tokenID)
+                    && builtNodes[current].terminalReward > builtNodes[current].awardedPrefixReward {
+                    builtNodes[child].awardedPrefixReward = builtNodes[current].terminalReward
+                    builtNodes[child].awardedPrefixTokens = builtNodes[current].terminalLength
+                } else {
+                    builtNodes[child].awardedPrefixReward = builtNodes[current].awardedPrefixReward
+                    builtNodes[child].awardedPrefixTokens = builtNodes[current].awardedPrefixTokens
+                }
 
                 var fail = builtNodes[current].failure
                 while fail != 0 && builtNodes[fail].children[tokenID] == nil {
@@ -153,13 +218,6 @@ public struct ParakeetBiasingAutomaton: Sendable {
                     builtNodes[child].failure = 0
                 }
                 queue.append(child)
-            }
-        }
-
-        // Leaf terminals immediately return to root upon completion (so their potential is 0).
-        for idx in 1..<builtNodes.count {
-            if builtNodes[idx].terminalReward > 0 && builtNodes[idx].children.isEmpty {
-                builtNodes[idx].potential = 0
             }
         }
 
@@ -201,11 +259,21 @@ public struct ParakeetBiasingAutomaton: Sendable {
             }
         }
 
+        let vocabCount = tokenizer.vocabulary.count
+        var mask = [Bool](repeating: false, count: vocabCount)
+        if !encoded.isEmpty {
+            for id in 0..<vocabCount {
+                mask[id] = tokenizer.isTrailingWordBoundary(token: id)
+            }
+        }
+
         self.init(
             encodedPhrases: encoded,
             completionLambda: config.completionLambda,
             potentialBeta: config.potentialBeta,
-            maxPotentialDepth: config.maxPotentialDepth
+            maxPotentialDepth: config.maxPotentialDepth,
+            wordBoundaryMask: mask,
+            wordBoundaryTokenSet: nil
         )
     }
 
@@ -216,10 +284,43 @@ public struct ParakeetBiasingAutomaton: Sendable {
         return nodes[state].potential
     }
 
-    /// Exact EOS refund `-Φ(s_T)` applied to a hypothesis terminating in state `s_T`.
+    /// Exact EOS potential refund `-Φ(s_T)` for state `s_T` (excluding any EOS completion reward).
     @inline(__always)
     public func eosRefund(for state: Int) -> Float {
         -potential(of: state)
+    }
+
+    /// Exact EOS transition from `state` to root `0`.
+    ///
+    /// Because EOS is a valid trailing word boundary:
+    /// - Incomplete non-terminal states receive pure potential refund `-Φ(s_T)`.
+    /// - Pending terminal states receive `λ * R_complete(s_T) - Φ(s_T)` and credit their
+    ///   remaining completed tokens.
+    public func eosTransition(for state: Int) -> Transition {
+        guard !isEmpty, state > 0, state < nodes.count else {
+            return Transition(
+                nextState: 0,
+                delta: 0,
+                completionReward: 0,
+                completedTokens: 0,
+                isTrieMatch: false
+            )
+        }
+        let node = nodes[state]
+        var rComplete: Float = 0
+        var completedTokens = 0
+        if node.terminalReward > 0 {
+            rComplete = max(0, node.terminalReward - node.awardedPrefixReward)
+            completedTokens = max(0, node.terminalLength - node.awardedPrefixTokens)
+        }
+        let delta = completionLambda * rComplete - node.potential
+        return Transition(
+            nextState: 0,
+            delta: delta,
+            completionReward: rComplete,
+            completedTokens: completedTokens,
+            isTrieMatch: false
+        )
     }
 
     /// Return the direct continuation token IDs reachable from `state` (including failure-link
@@ -245,7 +346,7 @@ public struct ParakeetBiasingAutomaton: Sendable {
     }
 
     /// Advance the automaton from `state` on non-blank token `tokenID`, returning the
-    /// next state and exact shaping + completion reward delta:
+    /// next state and exact shaping + boundary-guarded completion reward delta:
     /// `Δ_t = λ * R_complete(s, t) + Φ(s') - Φ(s)`.
     public func step(from state: Int, token tokenID: Int) -> Transition {
         guard !isEmpty, state >= 0, state < nodes.count else {
@@ -258,43 +359,36 @@ public struct ParakeetBiasingAutomaton: Sendable {
             )
         }
 
-        let phiBefore = nodes[state].potential
+        let currentNode = nodes[state]
+        let phiBefore = currentNode.potential
+        let isBoundary = isWordBoundary(token: tokenID)
 
-        // Walk failure links until a child edge for `tokenID` is found or root is reached.
+        // 1. Confirm a pending completion at `state` ONLY if `tokenID` is a trailing word boundary.
+        //    Non-boundary subword continuations (e.g. `al` after `▁cat` in `catalog`) never confirm it.
+        var rComplete: Float = 0
+        var completedTokens = 0
+        if currentNode.terminalReward > 0 && isBoundary {
+            rComplete = max(0, currentNode.terminalReward - currentNode.awardedPrefixReward)
+            completedTokens = max(0, currentNode.terminalLength - currentNode.awardedPrefixTokens)
+        }
+
+        // 2. Walk failure links until a child edge for `tokenID` is found or root is reached.
         var cursor = state
         while cursor != 0 && nodes[cursor].children[tokenID] == nil {
             cursor = nodes[cursor].failure
         }
 
-        guard let matched = nodes[cursor].children[tokenID] else {
-            // No continuation matches: return to root `0` (`Φ(0) = 0`), refunding `-Φ(state)`.
-            return Transition(
-                nextState: 0,
-                delta: -phiBefore,
-                completionReward: 0,
-                completedTokens: 0,
-                isTrieMatch: false
-            )
+        let nextState: Int
+        let isTrieMatch: Bool
+        if let matched = nodes[cursor].children[tokenID] {
+            nextState = matched
+            isTrieMatch = true
+        } else {
+            nextState = 0
+            isTrieMatch = false
         }
 
-        let matchedNode = nodes[matched]
-        var rComplete: Float = 0
-        var completedTokens = 0
-
-        if matchedNode.terminalReward > 0 {
-            // Only award incremental reward beyond any already-awarded strict prefix.
-            let incremental = max(0, matchedNode.terminalReward - matchedNode.awardedPrefixReward)
-            rComplete = incremental
-            completedTokens = matchedNode.terminalLength
-        }
-
-        // Leaf terminals transition cleanly back to root `0` (with `Φ(0) = 0`)
-        // so subsequent words can immediately match new hotwords from root.
-        let nextState: Int = (matchedNode.terminalReward > 0 && matchedNode.children.isEmpty)
-            ? 0
-            : matched
         let phiAfter = nodes[nextState].potential
-
         let delta = completionLambda * rComplete + (phiAfter - phiBefore)
 
         return Transition(
@@ -302,7 +396,7 @@ public struct ParakeetBiasingAutomaton: Sendable {
             delta: delta,
             completionReward: rComplete,
             completedTokens: completedTokens,
-            isTrieMatch: true
+            isTrieMatch: isTrieMatch
         )
     }
 }

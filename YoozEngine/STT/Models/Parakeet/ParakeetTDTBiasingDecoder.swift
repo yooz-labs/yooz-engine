@@ -976,11 +976,16 @@ public enum ParakeetTDTBiasingAlgorithms {
                                 && (topNB.value - tokenLP[candTok]) <= config.beamMaxTokenMargin
                             if !withinAcoustic {
                                 effectiveNextState = 0
-                                effectiveDelta = -automaton.potential(of: hyp.automatonState)
-                                effectiveCompleted = 0
+                                // Preserve any word-boundary completion earned by leaving `hyp.automatonState`,
+                                // while declining to enter a new out-of-margin trie state.
+                                effectiveDelta = automaton.completionLambda * tr.completionReward
+                                    - automaton.potential(of: hyp.automatonState)
+                                effectiveCompleted = tr.completedTokens
                             } else if effectiveDelta > 0 {
                                 boostedSteps += 1
                             }
+                        } else if effectiveDelta > 0 {
+                            boostedSteps += 1
                         }
 
                         // Expand second-best duration ONLY on active trie-matching transitions
@@ -1028,58 +1033,115 @@ public enum ParakeetTDTBiasingAlgorithms {
                     }
                 }
 
-                // Pre-prune biased non-blank expansions before invoking batched PredictNetwork,
-                // always keeping the unbiased expansion + top biased expansions per target frame.
+                // Pre-prune non-blank expansions before invoking batched PredictNetwork.
+                // Terminal expansions (`nextFrame >= maxLen`) are separated and ranked by their
+                // exact EOS-adjusted score (including `-Φ(s_T)` refund and EOS boundary completion)
+                // BEFORE expansion-cap pruning so unfinished matches with temporary potential
+                // cannot evict a completed phrase.
                 if !pendingNonBlank.isEmpty {
-                    let surviving = prePrunePendingExpansions(
-                        pendingNonBlank,
-                        beamWidth: config.beamWidth
-                    )
-                    let predStates = evaluator.advancePredictors(
-                        requests: surviving.map { ($0.parentState, $0.emittedToken) }
-                    )
+                    var nonTerminal: [PendingNonBlankExpansion<E.PredictorState>] = []
+                    var terminal: [PendingNonBlankExpansion<E.PredictorState>] = []
+                    nonTerminal.reserveCapacity(pendingNonBlank.count)
+                    for exp in pendingNonBlank {
+                        if exp.nextFrame >= maxLen {
+                            terminal.append(exp)
+                        } else {
+                            nonTerminal.append(exp)
+                        }
+                    }
 
-                    for (idx, exp) in surviving.enumerated() {
-                        var newTokens = exp.parentTokens
-                        newTokens.append(
-                            AlignedToken(
-                                id: exp.emittedToken,
-                                text: tokenizer.decode(token: exp.emittedToken),
-                                start: exp.startTime,
-                                duration: exp.tokenDuration
-                            )
+                    if !nonTerminal.isEmpty {
+                        let surviving = prePrunePendingExpansions(
+                            nonTerminal,
+                            beamWidth: config.beamWidth
                         )
-                        buckets[exp.nextFrame].append(
-                            Hyp(
-                                predictorState: predStates[idx],
-                                lastToken: exp.emittedToken,
-                                frameIdx: exp.nextFrame,
-                                duration: exp.durationFrames,
-                                zeroDurCount: exp.nextZeroDurCount,
-                                automatonState: exp.nextAutomatonState,
-                                logProb: exp.logProb,
-                                acousticLogProb: exp.acousticLogProb,
-                                biasingScore: exp.biasingScore,
-                                completedBiasedTokens: exp.completedBiasedTokens,
-                                isUnbiased: exp.isUnbiased,
-                                tokens: newTokens
-                            )
+                        let predStates = evaluator.advancePredictors(
+                            requests: surviving.map { ($0.parentState, $0.emittedToken) }
                         )
+
+                        for (idx, exp) in surviving.enumerated() {
+                            var newTokens = exp.parentTokens
+                            newTokens.append(
+                                AlignedToken(
+                                    id: exp.emittedToken,
+                                    text: tokenizer.decode(token: exp.emittedToken),
+                                    start: exp.startTime,
+                                    duration: exp.tokenDuration
+                                )
+                            )
+                            buckets[exp.nextFrame].append(
+                                Hyp(
+                                    predictorState: predStates[idx],
+                                    lastToken: exp.emittedToken,
+                                    frameIdx: exp.nextFrame,
+                                    duration: exp.durationFrames,
+                                    zeroDurCount: exp.nextZeroDurCount,
+                                    automatonState: exp.nextAutomatonState,
+                                    logProb: exp.logProb,
+                                    acousticLogProb: exp.acousticLogProb,
+                                    biasingScore: exp.biasingScore,
+                                    completedBiasedTokens: exp.completedBiasedTokens,
+                                    isUnbiased: exp.isUnbiased,
+                                    tokens: newTokens
+                                )
+                            )
+                        }
+                    }
+
+                    if !terminal.isEmpty {
+                        let survivingTerminal = prePruneTerminalExpansions(
+                            terminal,
+                            beamWidth: config.beamWidth,
+                            automaton: automaton
+                        )
+                        for exp in survivingTerminal {
+                            var newTokens = exp.parentTokens
+                            newTokens.append(
+                                AlignedToken(
+                                    id: exp.emittedToken,
+                                    text: tokenizer.decode(token: exp.emittedToken),
+                                    start: exp.startTime,
+                                    duration: exp.tokenDuration
+                                )
+                            )
+                            // Hypotheses in `buckets[maxLen]` never evaluate PredictNetwork again.
+                            buckets[maxLen].append(
+                                Hyp(
+                                    predictorState: exp.parentState,
+                                    lastToken: exp.emittedToken,
+                                    frameIdx: maxLen,
+                                    duration: exp.durationFrames,
+                                    zeroDurCount: exp.nextZeroDurCount,
+                                    automatonState: exp.nextAutomatonState,
+                                    logProb: exp.logProb,
+                                    acousticLogProb: exp.acousticLogProb,
+                                    biasingScore: exp.biasingScore,
+                                    completedBiasedTokens: exp.completedBiasedTokens,
+                                    isUnbiased: exp.isUnbiased,
+                                    tokens: newTokens
+                                )
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // End of utterance: apply exact `-Φ(s_T)` EOS refund to every finished hypothesis.
+        // End of utterance: apply exact EOS transition (`λ * R_complete_EOS(s_T) - Φ(s_T)`)
+        // to every finished hypothesis (EOS acts as a trailing word boundary and refunds `-Φ(s_T)`).
         var finished = buckets[maxLen]
+        var rawStates = [Int](repeating: 0, count: finished.count)
         var unbiasedHyp: Hyp?
         var bestHyp: Hyp?
         var bestRefund: Float = 0
 
         for i in 0..<finished.count {
-            let refund = automaton.eosRefund(for: finished[i].automatonState)
-            finished[i].biasingScore += refund
+            let rawState = finished[i].automatonState
+            rawStates[i] = rawState
+            let eosTr = automaton.eosTransition(for: rawState)
+            finished[i].biasingScore += eosTr.delta
             finished[i].logProb = finished[i].acousticLogProb + finished[i].biasingScore
+            finished[i].completedBiasedTokens += eosTr.completedTokens
             finished[i].automatonState = 0
 
             if finished[i].isUnbiased {
@@ -1108,7 +1170,7 @@ public enum ParakeetTDTBiasingAlgorithms {
 
             if bestHyp == nil || hyp.logProb > bestHyp!.logProb {
                 bestHyp = hyp
-                bestRefund = automaton.eosRefund(for: buckets[maxLen][i].automatonState)
+                bestRefund = automaton.eosRefund(for: rawStates[i])
             }
         }
 
@@ -1281,5 +1343,29 @@ public enum ParakeetTDTBiasingAlgorithms {
         biased.sort { $0.logProb > $1.logProb }
         let limit = max(0, cap - unbiased.count)
         return unbiased + biased.prefix(limit)
+    }
+
+    private static func prePruneTerminalExpansions<S>(
+        _ terminal: [PendingNonBlankExpansion<S>],
+        beamWidth: Int,
+        automaton: ParakeetBiasingAutomaton
+    ) -> [PendingNonBlankExpansion<S>] {
+        let cap = max(4, beamWidth * 2)
+        guard terminal.count > cap else { return terminal }
+
+        var unbiased: [PendingNonBlankExpansion<S>] = []
+        var biased: [(exp: PendingNonBlankExpansion<S>, eosScore: Float)] = []
+        biased.reserveCapacity(terminal.count)
+        for item in terminal {
+            if item.isUnbiased {
+                unbiased.append(item)
+            } else {
+                let eosDelta = automaton.eosTransition(for: item.nextAutomatonState).delta
+                biased.append((item, item.logProb + eosDelta))
+            }
+        }
+        biased.sort { $0.eosScore > $1.eosScore }
+        let limit = max(0, cap - unbiased.count)
+        return unbiased + biased.prefix(limit).map(\.exp)
     }
 }

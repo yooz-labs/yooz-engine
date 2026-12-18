@@ -197,7 +197,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertEqual(totalDelta + abandon.delta, 0.0, accuracy: 1e-5)
         XCTAssertEqual(automaton.eosRefund(for: abandon.nextState), 0.0, accuracy: 1e-5)
 
-        // 3c. Completed phrase [13, 14, 15] -> returns to root, net reward == +lambda * 3.0
+        // 3c. Completed phrase [13, 14, 15] defers completion until trailing boundary or EOS.
         state = 0
         totalDelta = 0
         for tok in [13, 14, 15] {
@@ -205,22 +205,36 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             totalDelta += tr.delta
             state = tr.nextState
         }
-        XCTAssertEqual(state, 0)
-        XCTAssertEqual(totalDelta + automaton.eosRefund(for: state), lambda * 3.0, accuracy: 1e-5)
+        XCTAssertNotEqual(state, 0, "Pending terminal stays active until trailing boundary or EOS")
+        let eosComplete = automaton.eosTransition(for: state)
+        XCTAssertEqual(eosComplete.nextState, 0)
+        XCTAssertEqual(eosComplete.completedTokens, 3)
+        XCTAssertEqual(totalDelta + eosComplete.delta, lambda * 3.0, accuracy: 1e-5)
 
-        // 3d. Nested prefix phrases: [24] alone + EOS refund == +lambda * 1.0
+        // Trailing boundary token (20 = "▁to") also confirms [13, 14, 15] cleanly.
+        let boundaryComplete = automaton.step(from: state, token: 20)
+        XCTAssertEqual(boundaryComplete.nextState, 0)
+        XCTAssertEqual(boundaryComplete.completedTokens, 3)
+        XCTAssertEqual(totalDelta + boundaryComplete.delta, lambda * 3.0, accuracy: 1e-5)
+
+        // 3d. Nested prefix phrases: [24] alone + EOS == +lambda * 1.0
         let trPrefix = automaton.step(from: 0, token: 24)
         XCTAssertNotEqual(trPrefix.nextState, 0, "Prefix with children remains active")
+        let eosPrefix = automaton.eosTransition(for: trPrefix.nextState)
+        XCTAssertEqual(eosPrefix.completedTokens, 1)
         XCTAssertEqual(
-            trPrefix.delta + automaton.eosRefund(for: trPrefix.nextState),
+            trPrefix.delta + eosPrefix.delta,
             lambda * 1.0,
             accuracy: 1e-5
         )
-        // Extending [24] -> [24, 25] awards incremental reward only -> total == +lambda * 2.0 (no double count!)
+        // Extending [24] -> [24, 25] confirms [24] on boundary token 25 ("▁Dev"), then EOS confirms
+        // incremental [24, 25] -> total == +lambda * 2.0 (no double count!)
         let trExtend = automaton.step(from: trPrefix.nextState, token: 25)
-        XCTAssertEqual(trExtend.nextState, 0)
+        XCTAssertEqual(trExtend.completedTokens, 1)
+        let eosExtend = automaton.eosTransition(for: trExtend.nextState)
+        XCTAssertEqual(eosExtend.completedTokens, 1)
         XCTAssertEqual(
-            trPrefix.delta + trExtend.delta + automaton.eosRefund(for: trExtend.nextState),
+            trPrefix.delta + trExtend.delta + eosExtend.delta,
             lambda * 2.0,
             accuracy: 1e-5
         )
@@ -767,6 +781,477 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         }
     }
 
+    // MARK: - 10. Default .off Zero-Overhead Invariant (No Encoder Table Allocation)
+
+    func testDefaultOffPathSkipsEncoderTableInitializationAndMatchesUnbiased() {
+        // Pure decode-only Tokenizer usage must never scan the vocabulary or allocate encoding tables.
+        let tok = Tokenizer(vocabulary: Self.miniVocab)
+        XCTAssertFalse(tok.hasInitializedEncodingTables)
+        XCTAssertEqual(tok.decode(token: 13), " N")
+        XCTAssertEqual(tok.decode(tokens: [13, 14, 15]), " NEMAR")
+        XCTAssertEqual(tok.decodeNormalized(tokens: [13, 14, 15]), "NEMAR")
+        XCTAssertTrue(tok.isWordStart(token: 13))
+        XCTAssertTrue(tok.isSpecial(token: 0))
+        XCTAssertTrue(tok.isSpecial(token: 1))
+        XCTAssertFalse(tok.isPunctuation(token: 13))
+        XCTAssertTrue(tok.isTrailingWordBoundary(token: 13))
+        XCTAssertFalse(
+            tok.hasInitializedEncodingTables,
+            "Decode-only Tokenizer calls must not initialize encoding tables"
+        )
+
+        Device.withDefaultDevice(.cpu) {
+            let vocab = Self.miniVocab
+            let predCfg = PredictConfig(
+                vocabSize: vocab.count,
+                predHidden: 16,
+                rnnHiddenSize: 16,
+                predRnnLayers: 2,
+                blankAsLastToken: true
+            )
+            let jointCfg = JointConfig(
+                encoderHidden: 16,
+                predHidden: 16,
+                jointHidden: 16,
+                numClasses: vocab.count,
+                numExtraOutputs: 5,
+                activation: "relu",
+                vocabulary: vocab
+            )
+            let predictNet = PredictNetwork(config: predCfg, blankAsPad: true)
+            let jointNet = JointNetwork(config: jointCfg)
+            let features = MLXArray.zeros([1, 4, 16], dtype: .float32)
+            let lengths = MLXArray([Int32(4)])
+            eval(predictNet, jointNet, features, lengths)
+
+            let tdt = TDTDecoder(
+                vocabulary: vocab,
+                durations: [0, 1, 2, 3, 4],
+                subsamplingFactor: 8,
+                sampleRate: 16_000,
+                hopLength: 160,
+                maxSymbols: 5
+            )
+            XCTAssertFalse(tdt.tokenizer.hasInitializedEncodingTables)
+
+            let unbiasedTokens = tdt.decode(
+                features: features,
+                lengths: lengths,
+                decoder: predictNet,
+                joint: jointNet
+            )
+            XCTAssertFalse(
+                tdt.tokenizer.hasInitializedEncodingTables,
+                "Unbiased greedy decode must not initialize encoding tables"
+            )
+
+            // Populated hotwords with mode == .off must produce identical output and keep tables nil.
+            let populatedCtx = ParakeetBiasingContext(
+                hotwords: ["NEMAR", "Yooz", "Yooz Dev", "to NEMAR"],
+                audioRMS: 0.05
+            )
+            let offResult = tdt.decodeBiased(
+                features: features,
+                lengths: lengths,
+                decoder: predictNet,
+                joint: jointNet,
+                context: populatedCtx,
+                config: ParakeetBiasingConfig(mode: .off)
+            )
+            XCTAssertEqual(offResult.tokens.map(\.id), unbiasedTokens.map(\.id))
+            XCTAssertEqual(offResult.tokens.map(\.text), unbiasedTokens.map(\.text))
+            XCTAssertFalse(offResult.biasingActive)
+            XCTAssertTrue(offResult.usedUnbiasedFallback)
+            XCTAssertFalse(
+                tdt.tokenizer.hasInitializedEncodingTables,
+                "mode == .off with populated hotwords must not initialize encoding tables"
+            )
+
+            // Enabling biasing initializes encoding tables lazily on first biased decode.
+            _ = tdt.decodeBiased(
+                features: features,
+                lengths: lengths,
+                decoder: predictNet,
+                joint: jointNet,
+                context: populatedCtx,
+                config: ParakeetBiasingConfig(mode: .blankGuardedGreedy)
+            )
+            XCTAssertTrue(tdt.tokenizer.hasInitializedEncodingTables)
+        }
+    }
+
+    // MARK: - 11. SentencePiece nmt_nfkc Normalization Parity & Reference Token-ID Fixtures
+
+    func testSentencePieceNmtNFKCNormalizationAndReferenceTokenIDs() throws {
+        // Synthetic miniVocab verification of nmt_nfkc control removal & invisible-space mapping.
+        let miniTok = Tokenizer(vocabulary: Self.miniVocab)
+        XCTAssertEqual(miniTok.encodeStrict("NE\u{0001}MAR"), [13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("NE\u{0008}MAR"), [13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("NE\u{000B}MAR"), [13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("NE\u{001F}MAR"), [13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("NE\u{007F}MAR"), [13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("to\u{200B}NEMAR"), [20, 13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("to\u{200C}NEMAR"), [20, 13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("to\u{FEFF}NEMAR"), [20, 13, 14, 15])
+        XCTAssertEqual(miniTok.encodeStrict("to\u{00A0}NEMAR"), [20, 13, 14, 15])
+        // U+0085 (NEL) is NOT mapped to space in nmt_nfkc -> OOV in encodeStrict, <unk> in encode.
+        XCTAssertNil(miniTok.encodeStrict("NE\u{0085}MAR"))
+        XCTAssertTrue(miniTok.encode("NE\u{0085}MAR").contains(0))
+        // Control-only string encodes to empty under trimWhitespace: true, and "▁" under trimWhitespace: false.
+        XCTAssertNil(miniTok.encodeStrict("\u{0001}\u{001F}"))
+        XCTAssertEqual(miniTok.encode("\u{0001}", addDummyPrefix: true, trimWhitespace: false), [26])
+        XCTAssertEqual(
+            Tokenizer.normalizeForSentencePiece("to  NEMAR", addDummyPrefix: true, trimWhitespace: false),
+            "▁to▁▁NEMAR"
+        )
+        // Fullwidth tilde U+FF5E is preserved verbatim by nmt_nfkc (not mapped to ASCII '~').
+        XCTAssertEqual(
+            Tokenizer.normalizeForSentencePiece("a\u{FF5E}b", addDummyPrefix: true, trimWhitespace: true),
+            "▁a\u{FF5E}b"
+        )
+
+        // Exact reference token-ID fixtures verified directly against the shipped Parakeet
+        // `tokenizer.model` via SentencePieceProcessor (C++ sentencepiece).
+        guard let dir = Self.resolveCachedParakeetDir() else {
+            return
+        }
+        let cfgURL = URL(fileURLWithPath: dir).appendingPathComponent("config.json")
+        let cfg = try NeMoConfigParser.parse(from: cfgURL)
+        let realTok = Tokenizer(vocabulary: cfg.joint.vocabulary)
+
+        let referenceStrictFixtures: [(String, [Int])] = [
+            ("NEMAR", [382, 7936, 7937, 7924, 7991]),
+            ("FastAPI", [515, 534, 7924, 7946, 7945]),
+            ("Cloudflare", [417, 630, 376, 6276, 490]),
+            ("Cloud\u{0001}flare", [417, 630, 376, 6276, 490]),
+            ("Cloud\u{001F}flare", [417, 630, 376, 6276, 490]),
+            ("Cloud\u{007F}flare", [417, 630, 376, 6276, 490]),
+            ("Cloud\u{000B}flare", [417, 630, 376, 6276, 490]),
+            ("Cloud\u{200B}flare", [417, 630, 376, 1592, 490]),
+            ("Cloud\u{200C}flare", [417, 630, 376, 1592, 490]),
+            ("Cloud\u{FEFF}flare", [417, 630, 376, 1592, 490]),
+            ("LiteLLM", [439, 582, 7968, 7968, 7937]),
+            ("Qwen", [1182, 7898, 274]),
+            ("48", [7863, 238, 242]),
+            ("Yooz Whisper Dev", [990, 7869, 1822, 6572, 290, 847, 838, 7879]),
+            ("UC Santa Barbara", [517, 7960, 343, 4913, 426, 2528, 885]),
+            ("café", [298, 1389, 7906]),
+            ("cafe\u{0301}", [298, 1389, 7906]),
+            ("ﬁle", [309, 787]),
+            ("A\u{00A0}B", [346, 426]),
+            ("cat", [6911]),
+            ("catalog", [6911, 295, 396]),
+            ("CoreML", [417, 916, 7937, 7968]),
+            ("PostgreSQL", [373, 487, 7881, 306, 7923, 8047, 7968]),
+            ("kubectl", [708, 770, 1075, 7872]),
+            ("Oaxaca", [452, 7865, 7950, 566, 7865]),
+            ("Krakow", [430, 314, 5017]),
+            ("Tbilisi", [357, 1526, 1214]),
+        ]
+        for (input, expectedIDs) in referenceStrictFixtures {
+            let actual = realTok.encodeStrict(input)
+            XCTAssertEqual(actual, expectedIDs, "Reference token-ID mismatch for \(input.debugDescription)")
+        }
+
+        // Exact `NormalizerSpec(remove_extra_whitespaces: false)` parity when trimWhitespace == false.
+        let referenceUntrimmedFixtures: [(String, [Int])] = [
+            ("Cloud  flare", [417, 630, 376, 7863, 1592, 490]),
+            ("Cloud\r\nflare", [417, 630, 376, 7863, 1592, 490]),
+            ("  Cloudflare  ", [7863, 7863, 417, 630, 376, 6276, 490, 7863, 7863]),
+            ("\u{0001}", [7863]),
+            ("Cloud\u{0085}flare", [417, 630, 376, 0, 6276, 490]),
+            ("a\u{FF5E}b", [279, 0, 7886]),
+        ]
+        for (input, expectedIDs) in referenceUntrimmedFixtures {
+            let actual = realTok.encode(input, addDummyPrefix: true, trimWhitespace: false)
+            XCTAssertEqual(actual, expectedIDs, "Untrimmed reference token-ID mismatch for \(input.debugDescription)")
+        }
+        XCTAssertNil(realTok.encodeStrict("Cloud\u{0085}flare"))
+    }
+
+    // MARK: - 12. C2.2 Word-Boundary Completion Guard (`cat` vs `catalog`)
+
+    func testC22WordBoundaryGuardCatVsCatalog() {
+        // Mirrors Parakeet's real vocabulary segmentation: "catalog" -> ["▁cat", "al", "og"].
+        let vocab: [String] = [
+            "<unk>",   // 0
+            "▁cat",    // 1
+            "al",      // 2 (non-boundary subword continuation!)
+            "og",      // 3 (non-boundary subword continuation!)
+            "▁bat",    // 4
+            "▁to",     // 5 (word-start boundary)
+            ".",       // 6 (punctuation boundary)
+            "▁Yooz",   // 7
+            "▁Dev",    // 8
+            "elop",    // 9 (non-boundary continuation for "Yooz Develop")
+            "▁",       // 10
+            // Intermediate BPE merge pieces so "cat", "Yooz", and "Dev" merge cleanly to [1], [7], [8]:
+            "▁c", "▁ca", "▁Y", "▁Yo", "▁Yoo", "▁D", "▁De",
+            "c", "a", "t", "l", "o", "g", "b", "Y", "z", "D", "e", "v", "p"
+        ]
+        let tok = Tokenizer(vocabulary: vocab)
+        let blank = vocab.count
+        let cfg = ParakeetBiasingConfig(
+            mode: .completionRewardBeam,
+            beamWidth: 4,
+            topKNonBlank: 8,
+            completionLambda: 2.0,
+            potentialBeta: 1.0,
+            beamMaxBlankMargin: 3.0,
+            beamMaxTokenMargin: 4.0,
+            maxAcousticDropPerBiasedToken: 3.0
+        )
+
+        // 12a. Automaton-level verification of `cat` inside `catalog` ([1, 2, 3]) vs valid boundaries.
+        let catAutomaton = ParakeetBiasingAutomaton(hotwords: ["cat"], tokenizer: tok, config: cfg)
+        XCTAssertEqual(tok.encodeStrict("cat"), [1])
+
+        // `catalog` = [▁cat, al, og] -> net reward MUST be 0.0 and 0 completed tokens!
+        var state = 0
+        var netDelta: Float = 0
+        var totalCompleted = 0
+        for id in [1, 2, 3] {
+            let tr = catAutomaton.step(from: state, token: id)
+            netDelta += tr.delta
+            totalCompleted += tr.completedTokens
+            state = tr.nextState
+        }
+        let eosCatLog = catAutomaton.eosTransition(for: state)
+        netDelta += eosCatLog.delta
+        totalCompleted += eosCatLog.completedTokens
+        XCTAssertEqual(netDelta, 0.0, accuracy: 1e-5, "`cat` inside `catalog` must yield 0.0 net reward")
+        XCTAssertEqual(totalCompleted, 0, "`cat` inside `catalog` must credit 0 completed tokens")
+
+        // `cat.` = [▁cat, .] -> punctuation boundary confirms completion (+lambda).
+        let s1 = catAutomaton.step(from: 0, token: 1)
+        let s2Punct = catAutomaton.step(from: s1.nextState, token: 6)
+        XCTAssertEqual(s1.delta + s2Punct.delta, 2.0, accuracy: 1e-5)
+        XCTAssertEqual(s2Punct.completedTokens, 1)
+
+        // Nested multi-word hotwords ["Yooz", "Yooz Dev"] on "Yooz Develop" ([7, 8, 9]):
+        // "Yooz" IS confirmed on boundary token "▁Dev" (+lambda), while "Yooz Dev" is revoked on "elop".
+        let nestedAutomaton = ParakeetBiasingAutomaton(
+            hotwords: ["Yooz", "Yooz Dev"],
+            tokenizer: tok,
+            config: cfg
+        )
+        let n1 = nestedAutomaton.step(from: 0, token: 7)
+        let n2 = nestedAutomaton.step(from: n1.nextState, token: 8)
+        let n3 = nestedAutomaton.step(from: n2.nextState, token: 9)
+        let nEOS = nestedAutomaton.eosTransition(for: n3.nextState)
+        XCTAssertEqual(n1.delta + n2.delta + n3.delta + nEOS.delta, 2.0, accuracy: 1e-5)
+        XCTAssertEqual(n1.completedTokens + n2.completedTokens + n3.completedTokens + nEOS.completedTokens, 1)
+
+        // 12b. Decoder-level test: speaker says "batalog" ([▁bat, al, og]) where `▁cat` trails `▁bat`
+        //      by -0.4 on frame 0. Without the word-boundary guard, `cat` would fire on frame 0 and
+        //      corrupt "batalog" -> "catalog". With the guard, `al` revokes `cat` -> "batalog" wins!
+        let batalogEval = SyntheticTDTStepEvaluator(
+            maxLength: 3,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            switch frame {
+            case 0:
+                logits[4] = 5.0 // ▁bat (true unbiased token)
+                logits[1] = 4.6 // ▁cat (hotword prefix, trailing by -0.4)
+            case 1:
+                logits[2] = 6.0 // al (non-boundary continuation!)
+            default:
+                logits[3] = 6.0 // og (non-boundary continuation!)
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let batalogRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: batalogEval,
+            tokenizer: tok,
+            automaton: catAutomaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: batalogRes.tokens.map(\.id)), "batalog")
+        XCTAssertEqual(batalogRes.winningBiasingScore, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(batalogRes.completedBiasedTokens, 0)
+
+        // 12c. Speaker says "catalog" directly -> outputs "catalog" with 0 biasing reward (no false credit).
+        let catalogEval = SyntheticTDTStepEvaluator(
+            maxLength: 3,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            logits[frame == 0 ? 1 : (frame == 1 ? 2 : 3)] = 6.0
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let catalogRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: catalogEval,
+            tokenizer: tok,
+            automaton: catAutomaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: catalogRes.tokens.map(\.id)), "catalog")
+        XCTAssertEqual(catalogRes.winningBiasingScore, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(catalogRes.completedBiasedTokens, 0)
+
+        // 12d. Speaker says "cat to" (word-start boundary) -> `cat` IS rescued and rewarded (+lambda)!
+        let catToEval = SyntheticTDTStepEvaluator(
+            maxLength: 2,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            if frame == 0 {
+                logits[4] = 5.0 // ▁bat
+                logits[1] = 4.6 // ▁cat
+            } else {
+                logits[5] = 6.0 // ▁to (word-start boundary!)
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let catToRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: catToEval,
+            tokenizer: tok,
+            automaton: catAutomaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: catToRes.tokens.map(\.id)), "cat to")
+        XCTAssertEqual(catToRes.winningBiasingScore, 2.0, accuracy: 1e-4)
+        XCTAssertEqual(catToRes.completedBiasedTokens, 1)
+
+        // 12e. Speaker says "cat" ending at EOS -> EOS boundary confirms `cat` (+lambda)!
+        let catEOSEval = SyntheticTDTStepEvaluator(
+            maxLength: 1,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { _, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            logits[4] = 5.0 // ▁bat
+            logits[1] = 4.6 // ▁cat
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let catEOSRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: catEOSEval,
+            tokenizer: tok,
+            automaton: catAutomaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: catEOSRes.tokens.map(\.id)), "cat")
+        XCTAssertEqual(catEOSRes.winningBiasingScore, 2.0, accuracy: 1e-4)
+        XCTAssertEqual(catEOSRes.completedBiasedTokens, 1)
+    }
+
+    // MARK: - 13. C2.2 Terminal EOS Refund Before Expansion-Cap Pruning (Saturated Cap)
+
+    func testC22SaturatedCapTerminalEOSPruningPreservesCompletedPhrase() {
+        // Vocabulary with:
+        // - Unbiased tokens: ▁u0 (1), ▁u1 (2)
+        // - Completed 1-token hotword: ▁cat (3) + trailing boundary ▁to (4)
+        // - Shared prefix ▁pre (5) branching into 8 unfinished 3-token hotwords [5, 6+k, 14+k]
+        //   whose depth-2 temporary potential (+2 * beta = +2.8) exceeds the completed phrase's
+        //   pre-refund score BEFORE EOS refund, saturating the expansion cap (`max(4, beamWidth * 2) = 6`).
+        let vocab: [String] = [
+            "<unk>", // 0
+            "▁u0",   // 1
+            "▁u1",   // 2
+            "▁cat",  // 3
+            "▁to",   // 4
+            "▁pre",  // 5
+            "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", // 6..13
+            "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", // 14..21
+        ]
+        let tok = Tokenizer(vocabulary: vocab)
+        let blank = vocab.count
+
+        // beamWidth = 3 -> terminal expansion cap = 6 (1 unbiased slot + 5 biased slots).
+        // 8 unfinished depth-2 expansions outnumber the 5 biased slots!
+        let cfg = ParakeetBiasingConfig(
+            mode: .completionRewardBeam,
+            beamWidth: 3,
+            topKNonBlank: 16,
+            completionLambda: 1.5,
+            potentialBeta: 1.4,
+            beamMaxBlankMargin: 3.0,
+            beamMaxTokenMargin: 4.0,
+            beamScorePruneMargin: 10.0,
+            maxAcousticDropPerBiasedToken: 3.0,
+            topKDurations: 1
+        )
+
+        var phrases: [[Int]] = [[3]] // "cat" (completed length-1 hotword)
+        for k in 0..<8 {
+            phrases.append([5, 6 + k, 14 + k]) // 8 unfinished 3-token decoy hotwords
+        }
+        let boundaryIDs: Set<Int> = [1, 2, 3, 4, 5]
+        let automaton = ParakeetBiasingAutomaton(
+            encodedPhrases: phrases,
+            completionLambda: cfg.completionLambda,
+            potentialBeta: cfg.potentialBeta,
+            maxPotentialDepth: cfg.maxPotentialDepth,
+            wordBoundaryTokenIDs: boundaryIDs
+        )
+
+        let evaluator = SyntheticTDTStepEvaluator(
+            maxLength: 2,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            if frame == 0 {
+                logits[1] = 5.0 // ▁u0 (unbiased winner)
+                logits[5] = 4.9 // ▁pre (enters trie at depth 1)
+                logits[3] = 4.3 // ▁cat (enters pending terminal at depth 1, acoustic -0.7)
+            } else {
+                // Last frame (nextFrame == maxLength == 2 -> ALL expansions are terminal!):
+                // - Unbiased emits ▁u1 (5.0).
+                // - hypPre emits 8 unfinished children c0..c7 (each 4.9 -> raw score ~ +2.4 with 2*beta=2.8,
+                //   but EOS-refunded score drops by -2.8 to ~ -0.4!).
+                // - hypCat emits ▁to (4.9 -> confirms "cat", score ~ +0.5 with EOS refund 0!).
+                // Because cap = 6 (5 biased slots) < 8 unfinished expansions, ranking BEFORE EOS refund
+                // would fill all 5 biased slots with c0..c4 and EVICT [▁cat, ▁to]!
+                logits[2] = 5.0 // ▁u1
+                logits[4] = 4.9 // ▁to (trailing boundary confirming ▁cat)
+                for k in 0..<8 {
+                    logits[6 + k] = 4.9 // c0..c7 (unfinished depth-2 partial matches)
+                }
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+
+        let res = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: evaluator,
+            tokenizer: tok,
+            automaton: automaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertFalse(
+            res.usedUnbiasedFallback,
+            "Completed phrase must survive saturated-cap terminal pruning once EOS refunds are ranked first"
+        )
+        XCTAssertEqual(res.tokens.map(\.id), [3, 2])
+        XCTAssertEqual(tok.decodeNormalized(tokens: res.tokens.map(\.id)), "cat u1")
+        XCTAssertEqual(res.winningBiasingScore, 1.5, accuracy: 1e-4)
+        XCTAssertEqual(res.completedBiasedTokens, 1)
+    }
+
     // MARK: - Live Env-Gated Benchmark Runners (Skipped in Normal `swift test`)
 
     private struct ManifestEntitySpan: Decodable {
@@ -1189,11 +1674,47 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let finalized_emissions: Int
         let committed_prefix_stable: Bool
         let committed_prefix_breaks: Int
-        let duplicate_pastes: Int
+        let duplicate_pastes: Int?
+        let duplicate_pastes_status: String
+        let duplicate_pastes_note: String
         let final_text: String
+
+        enum CodingKeys: String, CodingKey {
+            case utterance_id
+            case variant
+            case chunk_count
+            case finalized_emissions
+            case committed_prefix_stable
+            case committed_prefix_breaks
+            case duplicate_pastes
+            case duplicate_pastes_status
+            case duplicate_pastes_note
+            case final_text
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(utterance_id, forKey: .utterance_id)
+            try container.encode(variant, forKey: .variant)
+            try container.encode(chunk_count, forKey: .chunk_count)
+            try container.encode(finalized_emissions, forKey: .finalized_emissions)
+            try container.encode(committed_prefix_stable, forKey: .committed_prefix_stable)
+            try container.encode(committed_prefix_breaks, forKey: .committed_prefix_breaks)
+            if let duplicatePastes = duplicate_pastes {
+                try container.encode(duplicatePastes, forKey: .duplicate_pastes)
+            } else {
+                try container.encodeNil(forKey: .duplicate_pastes)
+            }
+            try container.encode(duplicate_pastes_status, forKey: .duplicate_pastes_status)
+            try container.encode(duplicate_pastes_note, forKey: .duplicate_pastes_note)
+            try container.encode(final_text, forKey: .final_text)
+        }
     }
 
-    /// Env-gated live `StreamingTranscriber` prefix-stability & duplicate-paste probe.
+    /// Env-gated live `StreamingTranscriber` committed-prefix stability probe.
+    ///
+    /// Note: observes `StreamingTranscriber`'s finalized prefix strings only; downstream
+    /// app paste-consumer duplicate pastes are explicitly marked `null` / `"unmeasured"`.
     func testRunENG304StreamingPrefixStability() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["YOOZ_ENG304_BENCH_MODE"] == "streaming" else {
@@ -1227,6 +1748,8 @@ final class ParakeetTDTBiasingTests: XCTestCase {
 
         var records: [StreamingProbeUtterance] = []
         let chunkSamples = 16_000 // 1.0s chunks
+        let unmeasuredNote = "StreamingTranscriber probe observes finalized prefix strings only "
+            + "and does not observe the downstream app paste consumer."
 
         for (variantName, mode) in variants {
             var cfg = baseCfg
@@ -1251,7 +1774,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
                 var committed = ""
                 var finalizedEmissions = 0
                 var prefixBreaks = 0
-                var duplicatePastes = 0
                 var chunkCount = 0
 
                 var offset = 0
@@ -1263,20 +1785,19 @@ final class ParakeetTDTBiasingTests: XCTestCase {
 
                     if !res.finalized.isEmpty {
                         finalizedEmissions += 1
-                        if !committed.isEmpty && !res.finalized.hasPrefix(committed) {
-                            prefixBreaks += 1
-                            duplicatePastes += 1
-                        }
-                        if res.finalized.count > committed.count && res.finalized.hasPrefix(committed) {
-                            committed = res.finalized
-                        }
+                    }
+                    // Also catch empty finalized results after a prior non-empty commit.
+                    if !committed.isEmpty && !res.finalized.hasPrefix(committed) {
+                        prefixBreaks += 1
+                    }
+                    if res.finalized.count > committed.count && res.finalized.hasPrefix(committed) {
+                        committed = res.finalized
                     }
                 }
 
                 let finalRes = transcriber.finalize()
                 if !committed.isEmpty && !finalRes.text.hasPrefix(committed) {
                     prefixBreaks += 1
-                    duplicatePastes += 1
                 }
 
                 records.append(
@@ -1287,7 +1808,9 @@ final class ParakeetTDTBiasingTests: XCTestCase {
                         finalized_emissions: finalizedEmissions,
                         committed_prefix_stable: prefixBreaks == 0,
                         committed_prefix_breaks: prefixBreaks,
-                        duplicate_pastes: duplicatePastes,
+                        duplicate_pastes: nil,
+                        duplicate_pastes_status: "unmeasured",
+                        duplicate_pastes_note: unmeasuredNote,
                         final_text: finalRes.text
                     )
                 )

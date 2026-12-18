@@ -13,6 +13,8 @@ public struct TDTDecoder {
     public let sampleRate: Int
     public let hopLength: Int
     public let maxSymbols: Int?
+    /// Reusable tokenizer whose encoding tables remain lazily uninitialized on decode-only paths.
+    internal let tokenizer: Tokenizer
 
     public init(
         vocabulary: [String],
@@ -28,6 +30,7 @@ public struct TDTDecoder {
         self.sampleRate = sampleRate
         self.hopLength = hopLength
         self.maxSymbols = maxSymbols
+        self.tokenizer = Tokenizer(vocabulary: vocabulary)
     }
 
     /// Decode encoded features using TDT greedy search
@@ -57,8 +60,6 @@ public struct TDTDecoder {
         var time = 0
         var newSymbols = 0
         var decoderHidden: (MLXArray, MLXArray)?
-
-        let tokenizer = Tokenizer(vocabulary: vocabulary)
 
         // Pre-compute time conversion factor (H7: avoid repeated computation)
         let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
@@ -161,7 +162,6 @@ public struct TDTDecoder {
             decoder: decoder,
             joint: joint
         )
-        let tokenizer = Tokenizer(vocabulary: vocabulary)
         return ParakeetTDTBiasingAlgorithms.decodeWithInstrumentation(
             evaluator: evaluator,
             tokenizer: tokenizer,
@@ -211,7 +211,6 @@ public struct TDTDecoder {
         let maxLength = Int(lengths[0].item(Int32.self))
         let blankToken = vocabulary.count
         let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
-        let tokenizer = Tokenizer(vocabulary: vocabulary)
         let automaton = ParakeetBiasingAutomaton(
             hotwords: context.hotwords,
             tokenizer: tokenizer,

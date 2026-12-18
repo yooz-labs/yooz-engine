@@ -288,7 +288,7 @@ public final class ParakeetModel: Module {
 
     /// Canonical SentencePiece tokenizer backed by this model's vocabulary.
     public var tokenizer: Tokenizer {
-        Tokenizer(vocabulary: config.joint.vocabulary)
+        tdtDecoder.tokenizer
     }
 }
 
