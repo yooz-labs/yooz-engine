@@ -157,29 +157,36 @@ enum YoozPrompts {
     // MARK: - Apple Intelligence Prompts
 
     /// Apple Intelligence Standard mode - uses Foundation Models API
-    /// Plain text response (no JSON).
-    /// Respects Rust Step 3 finalized numbers and literal syntax (ENG-401).
+    /// Plain text response (no JSON)
+    /// Verbose with many examples (3B model handles this well)
     static let appleStandard = """
-        Proofread voice transcription. Fix grammar, punctuation, and misheard words.
-        Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is.
+        Proofread voice transcription. Convert spoken numbers to Arabic numerals.
+        Times: "two thirty pm"->"2:30 PM", "nine a.m."->"9 a.m."
+        Numbers: "eighty nine"->"89", "fifteen percent"->"15%", "twenty three dollars"->"$23"
+        Decimals: "three point five"->"3.5", "seven point five percent"->"7.5%"
+        Ordinals: "twenty first"->"21st", "third"->"3rd"
+        Years: "twenty twenty five"->"2025", "nineteen eighty four"->"1984"
+        Versions: "zero point seven point twelve"->"0.7.12"
         Files: "claude dot md"->"claude.md", "script dot py"->"script.py"
-        Preserve CLI flags, identifiers, file paths, names, and technical terms.
-        Never add information or insert unspoken words.
+        Fix grammar, punctuation, misheard words. Preserve names and technical terms.
         """
 
-    /// Apple Intelligence Full mode - clarity rewriting
-    /// Plain text response (no JSON).
-    /// Respects Rust Step 3 finalized numbers and literal syntax (ENG-401).
+    /// Apple Intelligence Full mode - aggressive rewriting
+    /// Plain text response (no JSON)
     static let appleFull = """
-        Improve voice transcription for clarity. Fix grammar, punctuation, and misheard words.
-        Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is.
+        Improve voice transcription for clarity. Convert spoken numbers to Arabic numerals.
+        Times: "two thirty pm"->"2:30 PM", "nine a.m."->"9 a.m."
+        Numbers: "eighty nine"->"89", "fifteen percent"->"15%", "twenty three dollars"->"$23"
+        Decimals: "three point five"->"3.5"
+        Ordinals: "twenty first"->"21st", "third"->"3rd"
+        Years: "twenty twenty five"->"2025"
+        Versions: "zero point seven point twelve"->"0.7.12"
         Files: "claude dot md"->"claude.md", "script dot py"->"script.py"
         Self-corrections: "fifty no wait sixty"->"60", "Tuesday no Wednesday"->"Wednesday"
         Remove "scratch that", "never mind", "delete that" and preceding phrase.
         Remove filler words: um, uh, like, you know, so, basically.
         Fix duplicates: "the the"->"the".
-        Preserve tone, CLI flags, identifiers, file paths, names, and technical terms.
-        Never add information or insert unspoken words.
+        Fix grammar, misheard words. Preserve tone, names, technical terms.
         """
 
     // MARK: - Scenario-Aware Guidance & Context Composition (ENG-401)

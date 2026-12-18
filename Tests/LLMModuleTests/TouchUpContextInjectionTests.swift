@@ -27,25 +27,48 @@ import XCTest
 
 final class TouchUpContextInjectionTests: XCTestCase {
 
+    private static var clearedContextEnv: [String: String?] {
+        var env: [String: String?] = ["YOOZ_TOUCHUP_CONTEXT_ENABLED": nil]
+        for backend in EngineConfig.TouchUpContextBackend.allCases {
+            for mode in EngineConfig.TouchUpContextMode.allCases {
+                env[EngineConfig.touchUpContextEnvVar(backend: backend, mode: mode)] = nil
+            }
+        }
+        return env
+    }
+
+    private func withEnvVars(
+        _ overrides: [String: String?],
+        _ body: () throws -> Void
+    ) rethrows {
+        let priors = overrides.keys.reduce(into: [String: String?]()) { acc, key in
+            acc[key] = ProcessInfo.processInfo.environment[key]
+        }
+        defer {
+            for (key, prior) in priors {
+                if let prior {
+                    setenv(key, prior, 1)
+                } else {
+                    unsetenv(key)
+                }
+            }
+        }
+        for (key, value) in overrides {
+            if let value {
+                setenv(key, value, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+        try body()
+    }
+
     private func withEnvVar(
         _ name: String,
         value: String?,
         _ body: () throws -> Void
     ) rethrows {
-        let prior = ProcessInfo.processInfo.environment[name]
-        defer {
-            if let prior {
-                setenv(name, prior, 1)
-            } else {
-                unsetenv(name)
-            }
-        }
-        if let value {
-            setenv(name, value, 1)
-        } else {
-            unsetenv(name)
-        }
-        try body()
+        try withEnvVars([name: value], body)
     }
 
     // MARK: - cappedContextVocabulary
@@ -409,5 +432,217 @@ final class TouchUpContextInjectionTests: XCTestCase {
             XCTAssertTrue(legitimateSuccess)
             XCTAssertEqual(parsedText, "Please return the corrected text field only.")
         }
+    }
+
+    // MARK: - ContextScenario parsing & scenario-only blocks (ENG-401 R1 S5)
+
+    func testContextScenarioParsingNormalizesCaseAndWhitespace() {
+        XCTAssertEqual(YoozPrompts.ContextScenario(rawScenario: "  CODE_EDITOR \n"), .codeEditor)
+        XCTAssertEqual(YoozPrompts.ContextScenario(rawScenario: " Terminal "), .terminal)
+        XCTAssertEqual(YoozPrompts.ContextScenario(rawScenario: "EMAIL"), .email)
+        XCTAssertEqual(YoozPrompts.ContextScenario(rawScenario: "Prose"), .prose)
+        XCTAssertEqual(YoozPrompts.ContextScenario(rawScenario: "\tchat "), .chat)
+    }
+
+    func testContextScenarioParsingReturnsNilForUnknownBlankOrNil() {
+        XCTAssertNil(YoozPrompts.ContextScenario(rawScenario: nil))
+        XCTAssertNil(YoozPrompts.ContextScenario(rawScenario: ""))
+        XCTAssertNil(YoozPrompts.ContextScenario(rawScenario: "   \n\t "))
+        XCTAssertNil(YoozPrompts.ContextScenario(rawScenario: "spreadsheet"))
+        XCTAssertNil(YoozPrompts.ContextScenario(rawScenario: "code-editor"))
+    }
+
+    func testContextBlockScenarioOnlyOmitsVocabularyAndAppName() {
+        let block = YoozPrompts.contextBlock(
+            vocabulary: [],
+            appName: nil,
+            scenario: "  TERMINAL "
+        )
+        let expected = YoozPrompts.scenarioGuidance(for: .terminal)
+            + "\n"
+            + YoozPrompts.preserveFinalizedNumbersRule
+        XCTAssertEqual(block, expected)
+
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            let composed = TouchUpEngine.withContext(
+                prompt: YoozPrompts.lightStandard,
+                backend: .light,
+                mode: .standard,
+                vocabulary: nil,
+                appName: nil,
+                scenario: "  TERMINAL "
+            )
+            XCTAssertEqual(composed, YoozPrompts.lightStandard + "\n\n" + expected)
+        }
+    }
+
+    func testContextBlockUnknownScenarioOnlyReturnsNilAndLeavesPromptUnchanged() {
+        XCTAssertNil(YoozPrompts.contextBlock(vocabulary: [], appName: nil, scenario: "spreadsheet"))
+
+        withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
+            let composed = TouchUpEngine.withContext(
+                prompt: YoozPrompts.lightStandard,
+                backend: .light,
+                mode: .standard,
+                vocabulary: nil,
+                appName: nil,
+                scenario: "spreadsheet"
+            )
+            XCTAssertEqual(composed, YoozPrompts.lightStandard)
+        }
+    }
+
+    // MARK: - FoundationModelsBackend.extractRules (ENG-401 R1 B1/S5)
+
+    func testExtractRulesBaseApplePromptsPreserveSpokenNumberRules() {
+        let standardRules = FoundationModelsBackend.extractRules(from: YoozPrompts.appleStandard)
+        XCTAssertTrue(standardRules.contains(where: { $0.hasPrefix("Convert times:") }))
+        XCTAssertTrue(standardRules.contains(where: { $0.hasPrefix("Convert numbers:") }))
+        XCTAssertTrue(standardRules.contains(where: { $0.hasPrefix("Convert versions:") }))
+        XCTAssertTrue(standardRules.contains("Preserve names and technical terms"))
+        XCTAssertFalse(standardRules.contains(where: { $0.contains("Never convert or reformat numbers") }))
+
+        let fullRules = FoundationModelsBackend.extractRules(from: YoozPrompts.appleFull)
+        XCTAssertTrue(fullRules.contains(where: { $0.hasPrefix("Convert numbers:") }))
+        XCTAssertTrue(fullRules.contains("Handle self-corrections and remove 'scratch that', 'never mind'"))
+        XCTAssertFalse(fullRules.contains(where: { $0.contains("Never convert or reformat numbers") }))
+
+        XCTAssertEqual(
+            FoundationModelsBackend.extractRules(from: nil),
+            ["Fix grammar and punctuation", "Convert spoken numbers to digits"]
+        )
+        XCTAssertEqual(
+            FoundationModelsBackend.extractRules(from: ""),
+            ["Fix grammar and punctuation", "Convert spoken numbers to digits"]
+        )
+    }
+
+    func testExtractRulesPassesThroughContextLinesVerbatim() {
+        var env = Self.clearedContextEnv
+        env["YOOZ_TOUCHUP_CONTEXT_APPLE_STANDARD"] = "1"
+        withEnvVars(env) {
+            let composed = TouchUpEngine.withContext(
+                prompt: YoozPrompts.appleStandard,
+                backend: .apple,
+                mode: .standard,
+                vocabulary: ["SwiftLint", "Cloudflare"],
+                appName: "Cursor",
+                scenario: "code_editor"
+            )
+            let rules = FoundationModelsBackend.extractRules(from: composed)
+            XCTAssertTrue(
+                rules.contains("Spelling reference only (never insert unspoken words): SwiftLint, Cloudflare.")
+            )
+            XCTAssertTrue(rules.contains("Text will be pasted into: Cursor."))
+            XCTAssertTrue(rules.contains(YoozPrompts.scenarioGuidance(for: .codeEditor)))
+            XCTAssertTrue(rules.contains(YoozPrompts.preserveFinalizedNumbersRule))
+            XCTAssertFalse(
+                rules.contains(where: { $0.hasPrefix("Convert numbers:") || $0.hasPrefix("Convert times:") }),
+                "conflicting spoken-number conversion rules must be suppressed when the gated context block is active"
+            )
+        }
+    }
+
+    // MARK: - Apple gating inside processWithFoundationModels & S1 backend resolution (ENG-401 R1 S1/S5)
+
+    func testFoundationModelsSystemPromptRespectsPerCellAppleGating() {
+        withEnvVars(Self.clearedContextEnv) {
+            // Default ENG-401 matrix keeps both apple/standard and apple/full off.
+            let standardPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .standard,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "chat"
+            )
+            let lightPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .light,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "chat"
+            )
+            let fullPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .full,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "chat"
+            )
+            XCTAssertEqual(standardPrompt, YoozPrompts.appleStandard)
+            XCTAssertEqual(lightPrompt, YoozPrompts.appleStandard)
+            XCTAssertEqual(fullPrompt, YoozPrompts.appleFull)
+        }
+
+        // Mode `.off` always returns nil even when global context flag is forced on.
+        var globalOn = Self.clearedContextEnv
+        globalOn["YOOZ_TOUCHUP_CONTEXT_ENABLED"] = "1"
+        withEnvVars(globalOn) {
+            XCTAssertNil(
+                TouchUpEngine.foundationModelsSystemPrompt(
+                    for: .off,
+                    contextVocabulary: ["Robinhood"],
+                    contextAppName: "Slack",
+                    contextScenario: "chat"
+                )
+            )
+        }
+
+        // Enabling only apple/standard gates .standard/.light on while keeping .full off.
+        var appleStandardOn = Self.clearedContextEnv
+        appleStandardOn["YOOZ_TOUCHUP_CONTEXT_APPLE_STANDARD"] = "1"
+        withEnvVars(appleStandardOn) {
+            let overCapVocab = (0..<35).map { "term\($0)" }
+            let standardPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .standard,
+                contextVocabulary: overCapVocab,
+                contextAppName: "Slack",
+                contextScenario: "chat"
+            )
+            let fullPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .full,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "chat"
+            )
+            XCTAssertNotNil(standardPrompt)
+            XCTAssertTrue(standardPrompt?.contains("term29") == true)
+            XCTAssertFalse(standardPrompt?.contains("term30") == true)
+            XCTAssertTrue(standardPrompt?.contains("Text will be pasted into: Slack.") == true)
+            XCTAssertTrue(standardPrompt?.contains(YoozPrompts.preserveFinalizedNumbersRule) == true)
+            XCTAssertEqual(fullPrompt, YoozPrompts.appleFull)
+        }
+
+        // Enabling only apple/full gates .full on while keeping .standard off.
+        var appleFullOn = Self.clearedContextEnv
+        appleFullOn["YOOZ_TOUCHUP_CONTEXT_APPLE_FULL"] = "1"
+        withEnvVars(appleFullOn) {
+            let standardPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .standard,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "email"
+            )
+            let fullPrompt = TouchUpEngine.foundationModelsSystemPrompt(
+                for: .full,
+                contextVocabulary: ["Robinhood"],
+                contextAppName: "Slack",
+                contextScenario: "email"
+            )
+            XCTAssertEqual(standardPrompt, YoozPrompts.appleStandard)
+            XCTAssertNotEqual(fullPrompt, YoozPrompts.appleFull)
+            XCTAssertTrue(fullPrompt?.contains("Scenario (email):") == true)
+        }
+    }
+
+    func testContextBackendDerivesFromActualExecutingModel() {
+        // Replacement-free requests always execute on Light even if Quality is resident.
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .light, usesQualityModel: false), .light)
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .standard, usesQualityModel: false), .light)
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .full, usesQualityModel: false), .light)
+
+        // `.light` mode selects `lightStandard` regardless of Quality residency.
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .light, usesQualityModel: true), .light)
+
+        // Only requests that actually run on Quality in standard/full map to `.quality`.
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .standard, usesQualityModel: true), .quality)
+        XCTAssertEqual(TouchUpEngine.contextBackend(for: .full, usesQualityModel: true), .quality)
     }
 }

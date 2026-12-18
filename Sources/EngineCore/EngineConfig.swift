@@ -393,10 +393,11 @@ public enum EngineConfig {
 
     /// Compiled default per-`(backend, mode)` matrix for TouchUp context
     /// injection (ENG-401). Populated strictly from the 500-sample 6-cell
-    /// ablation (`/Volumes/S1/yooz/benchmarks/nextgen-accuracy/ENG-401/touchup-ablation.json`);
-    /// ONLY cells passing BOTH fidelity (no regression, no extra literal-span
-    /// drops) AND `<= 0.3%` distractor insertion are enabled:
-    /// - `light/standard`: PASS (fidelity 95.80% -> 95.80%, 0.000% distractors) -> `true`
+    /// ablation (`ENG-401` `touchup-ablation.json`); ONLY cells passing BOTH
+    /// fidelity (no regression, no extra literal-span drops) AND `<= 0.3%`
+    /// distractor insertion are enabled:
+    /// - `light/standard`: PASS (fidelity 95.80% -> 95.80%, 0.000% distractors;
+    ///   marginal gold sim -0.0028 vs -0.003 floor, P95 +285 ms / +16%) -> `true`
     /// - `light/full`: FAIL (literal-span drops +1, 9 -> 10) -> `false`
     /// - `quality/standard`: PASS (fidelity 96.80% -> 97.20%, 0.000% distractors) -> `true`
     /// - `quality/full`: FAIL (fidelity -0.80 pp, 93.20% -> 92.40%) -> `false`
@@ -463,6 +464,7 @@ public enum EngineConfig {
     /// Legacy aggregate compiled default: `true` iff at least one cell in
     /// `defaultTouchUpContextMatrix` is enabled. Prefer
     /// `defaultTouchUpContextMatrix` and `isTouchUpContextEnabled(backend:mode:)`.
+    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
     public static var defaultTouchUpContextEnabled: Bool {
         defaultTouchUpContextMatrix.values.contains { modes in
             modes.values.contains(true)
@@ -473,6 +475,7 @@ public enum EngineConfig {
     /// `"1"`/`"true"` forces on, `"0"`/`"false"` forces off; unset or any
     /// other value falls back to `defaultTouchUpContextEnabled`. Prefer
     /// `isTouchUpContextEnabled(backend:mode:)`.
+    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
     public static var touchUpContextEnabled: Bool {
         switch ProcessInfo.processInfo.environment["YOOZ_TOUCHUP_CONTEXT_ENABLED"] {
         case "1", "true": return true

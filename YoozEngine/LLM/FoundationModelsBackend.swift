@@ -217,7 +217,7 @@ actor FoundationModelsBackend {
 
     @available(macOS 26.0, *)
     private func formatAsJSON(text: String, systemPrompt: String?) -> String {
-        let rules = extractRules(from: systemPrompt)
+        let rules = Self.extractRules(from: systemPrompt)
         let input = ProofreadInput(text: text, rules: rules)
 
         let encoder = JSONEncoder()
@@ -247,21 +247,14 @@ actor FoundationModelsBackend {
         """
     }
 
-    private func extractRules(from systemPrompt: String?) -> [String] {
+    static func extractRules(from systemPrompt: String?) -> [String] {
         guard let prompt = systemPrompt, !prompt.isEmpty else {
-            return [
-                "Fix grammar and punctuation",
-                "Never convert or reformat numbers already finalized in the input"
-            ]
+            return ["Fix grammar and punctuation", "Convert spoken numbers to digits"]
         }
 
         var rules: [String] = []
 
-        if prompt.contains("Never convert or reformat numbers") {
-            rules.append(
-                "Never convert or reformat numbers already finalized in the input; keep existing digits and spelled-out single digits as-is"
-            )
-        } else {
+        if !prompt.contains("Never convert or reformat numbers") {
             if prompt.contains("Times:") || prompt.contains("a.m.") {
                 rules.append("Convert times: 'two a.m.' to '2 a.m.', 'nine thirty p.m.' to '9:30 p.m.'")
             }
@@ -288,35 +281,27 @@ actor FoundationModelsBackend {
             rules.append("Fix grammar, punctuation, and misheard words")
         }
         if prompt.contains("Preserve") {
-            rules.append("Preserve CLI flags, identifiers, file paths, names, and technical terms")
+            rules.append("Preserve names and technical terms")
         }
         if prompt.contains("Self-corrections") || prompt.contains("scratch that") {
-            rules.append("Handle self-corrections and remove 'scratch that', 'never mind', 'delete that'")
-        }
-        if prompt.contains("filler words") {
-            rules.append("Remove filler words (um, uh, like, you know, so, basically) and duplicates")
-        }
-        if prompt.contains("Never add information") || prompt.contains("never insert unspoken words") {
-            rules.append("Never add information or insert words the speaker did not say")
+            rules.append("Handle self-corrections and remove 'scratch that', 'never mind'")
         }
 
         // Forward downstream ENG-401 context/scenario lines verbatim so
-        // Foundation Models receives the exact same context guidance as MLX.
+        // Foundation Models receives the exact same context guidance as MLX
+        // when the gated context block is attached.
         for rawLine in prompt.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("Spelling reference only")
                 || line.hasPrefix("Text will be pasted into:")
-                || line.hasPrefix("Scenario (") {
+                || line.hasPrefix("Scenario (")
+                || line.hasPrefix("Never convert or reformat numbers") {
                 rules.append(line)
             }
         }
 
         if rules.isEmpty {
-            rules = [
-                "Fix grammar and punctuation",
-                "Never convert or reformat numbers already finalized in the input",
-                "Preserve meaning"
-            ]
+            rules = ["Fix grammar and punctuation", "Convert spoken numbers to digits", "Preserve meaning"]
         }
 
         return rules

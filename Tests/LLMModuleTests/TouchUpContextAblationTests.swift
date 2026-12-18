@@ -249,10 +249,14 @@ final class TouchUpContextAblationTests: XCTestCase {
             "Set YOOZ_TOUCHUP_ABLATION=1 to run the 500-sample 6-cell TouchUp context ablation"
         )
 
-        let datasetPath = env["YOOZ_TOUCHUP_ABLATION_DATASET"]
-            ?? "/Volumes/S1/yooz/benchmarks/nextgen-accuracy/ENG-401/ablation-dataset-500.jsonl"
-        let outputPath = env["YOOZ_TOUCHUP_ABLATION_OUTPUT"]
-            ?? "/Volumes/S1/yooz/benchmarks/nextgen-accuracy/ENG-401/touchup-ablation.json"
+        guard let datasetPath = env["YOOZ_TOUCHUP_ABLATION_DATASET"], !datasetPath.isEmpty else {
+            XCTFail("YOOZ_TOUCHUP_ABLATION_DATASET must be set when YOOZ_TOUCHUP_ABLATION=1")
+            return
+        }
+        guard let outputPath = env["YOOZ_TOUCHUP_ABLATION_OUTPUT"], !outputPath.isEmpty else {
+            XCTFail("YOOZ_TOUCHUP_ABLATION_OUTPUT must be set when YOOZ_TOUCHUP_ABLATION=1")
+            return
+        }
         let limit = env["YOOZ_TOUCHUP_ABLATION_LIMIT"].flatMap(Int.init)
 
         let rawLines = try String(contentsOfFile: datasetPath, encoding: .utf8)
@@ -327,8 +331,18 @@ final class TouchUpContextAblationTests: XCTestCase {
 
             case .apple:
                 let backend = FoundationModelsBackend()
-                XCTAssertTrue(backend.isAvailable(), "Apple FoundationModels must be available on macOS 26+")
-                try await backend.load()
+                guard backend.isAvailable() else {
+                    let skippedModes = modesForBackend.map(\.rawValue).joined(separator: ", ")
+                    print("[ENG-401] Skipping apple cells (\(skippedModes)): Apple Intelligence unavailable")
+                    continue
+                }
+                do {
+                    try await backend.load()
+                } catch {
+                    let skippedModes = modesForBackend.map(\.rawValue).joined(separator: ", ")
+                    print("[ENG-401] Skipping apple cells (\(skippedModes)): load failed (\(error.localizedDescription))")
+                    continue
+                }
                 for mode in modesForBackend {
                     let report = try await runAppleCell(
                         backend: backend,
@@ -343,6 +357,10 @@ final class TouchUpContextAblationTests: XCTestCase {
             }
         }
 
+        try XCTSkipIf(
+            cellReports.isEmpty,
+            "No requested ablation cells were available on this host"
+        )
         try writeReport(cellReports, datasetPath: datasetPath, sampleCount: samples.count, outputPath: outputPath)
         print("=== ENG-401 Ablation Complete: \(outputPath) ===")
     }

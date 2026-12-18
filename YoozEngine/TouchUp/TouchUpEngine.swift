@@ -668,8 +668,11 @@ public actor TouchUpEngine {
             qualityAvailable = false
         }
 
-        // Select the proofread prompt based on mode and available model
-        let contextBackend: EngineConfig.TouchUpContextBackend = qualityAvailable ? .quality : .light
+        // Select the proofread prompt and derive the context-matrix column from
+        // the model that actually runs it (replacement-free requests and `.light`
+        // mode always execute on Light even when Quality weights are resident).
+        let usesQualityModel = !replacements.isEmpty && qualityAvailable && backends[.yoozQuality] != nil
+        let contextBackend = Self.contextBackend(for: mode, usesQualityModel: usesQualityModel)
         let proofreadPrompt = Self.withContext(
             prompt: selectPrompt(for: mode, qualityAvailable: qualityAvailable),
             backend: contextBackend,
@@ -766,24 +769,14 @@ public actor TouchUpEngine {
             return result
         }
 
-        let basePrompt: String
-        switch mode {
-        case .off:
+        guard let systemPrompt = Self.foundationModelsSystemPrompt(
+            for: mode,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: contextScenario
+        ) else {
             return processRegexOnly(text: text)
-        case .light, .standard:
-            basePrompt = YoozPrompts.appleStandard
-        case .full:
-            basePrompt = YoozPrompts.appleFull
         }
-
-        let systemPrompt = Self.withContext(
-            prompt: basePrompt,
-            backend: .apple,
-            mode: mode,
-            vocabulary: Self.cappedContextVocabulary(contextVocabulary),
-            appName: contextAppName,
-            scenario: contextScenario
-        )
 
         do {
             let result = try await backend.generate(prompt: text, systemPrompt: systemPrompt)
@@ -822,6 +815,48 @@ public actor TouchUpEngine {
     }
 
     // MARK: - Prompt Selection
+
+    /// Resolve the context-matrix backend column from the model that actually
+    /// executes `proofreadPrompt` and the prompt tier selected for `mode`
+    /// (ENG-401 R1 S1). `.light` mode always selects `YoozPrompts.lightStandard`,
+    /// and `process(...)` routes replacement-free requests to the Light backend
+    /// even when Quality weights are resident, so both map to `.light`.
+    static func contextBackend(
+        for mode: TouchUpMode,
+        usesQualityModel: Bool
+    ) -> EngineConfig.TouchUpContextBackend {
+        guard usesQualityModel, mode != .light else { return .light }
+        return .quality
+    }
+
+    /// Compose the Apple Intelligence (Foundation Models) system prompt for
+    /// `mode`, applying the `.apple` per-cell context gate and vocabulary cap.
+    /// Returns `nil` for `.off` (regex-only path).
+    static func foundationModelsSystemPrompt(
+        for mode: TouchUpMode,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
+    ) -> String? {
+        let basePrompt: String
+        switch mode {
+        case .off:
+            return nil
+        case .light, .standard:
+            basePrompt = YoozPrompts.appleStandard
+        case .full:
+            basePrompt = YoozPrompts.appleFull
+        }
+
+        return Self.withContext(
+            prompt: basePrompt,
+            backend: .apple,
+            mode: mode,
+            vocabulary: Self.cappedContextVocabulary(contextVocabulary),
+            appName: contextAppName,
+            scenario: contextScenario
+        )
+    }
 
     /// Select the appropriate proofread prompt based on mode and model availability.
     private func selectPrompt(
