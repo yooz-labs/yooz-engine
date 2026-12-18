@@ -17,6 +17,22 @@ import YoozEngineWire
 /// explicit opt-in (`biasingIntent = "qwen_batch_context"`), kill-switches,
 /// digital-silence suppression, and zero cross-request state mutation.
 final class Qwen3ASRC1OptInRouteTests: XCTestCase {
+    @MainActor private var activeServer: APIServer?
+
+    override func tearDown() async throws {
+        let server = await MainActor.run {
+            let current = activeServer
+            activeServer = nil
+            return current
+        }
+        if let server {
+            await server.stop()
+        }
+        await Qwen3ASRBackend.shared.installPipelineForTesting(nil)
+        await Qwen3ASRBackend.shared.setContextPromptConfig(Qwen3ASRContextPromptConfig())
+        await YoozSTTEngine.shared.setBackend(.parakeet)
+        try await super.tearDown()
+    }
     private static var checkpoint17BDir: URL {
         URL(
             fileURLWithPath:
@@ -140,8 +156,9 @@ final class Qwen3ASRC1OptInRouteTests: XCTestCase {
         let modelDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("qwen3-c1-route-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        // Resolve HF cache relative symlinks before copying so config.json exists in temp modelDir.
         try FileManager.default.copyItem(
-            at: cfgFile,
+            at: cfgFile.resolvingSymlinksInPath(),
             to: modelDir.appendingPathComponent("config.json")
         )
         defer { try? FileManager.default.removeItem(at: modelDir) }
@@ -173,27 +190,23 @@ final class Qwen3ASRC1OptInRouteTests: XCTestCase {
         await YoozSTTEngine.shared.setBackend(.qwen3ASRPreview)
         await Qwen3ASRBackend.shared.setContextPromptConfig(Qwen3ASRContextPromptConfig())
         await Qwen3ASRBackend.shared.installPipelineForTesting(pipeline, modelDirectory: modelDir)
-        defer {
-            Task { @MainActor in
-                await Qwen3ASRBackend.shared.installPipelineForTesting(nil)
-                await YoozSTTEngine.shared.setBackend(.parakeet)
-            }
-        }
 
         UniqueEnginePort.assignFreshPort()
         let server = APIServer()
+        activeServer = server
         try await server.start()
-        defer { Task { @MainActor in await server.stop() } }
 
         let baseURL = URL(string: "http://\(EngineConfig.host):\(EngineConfig.port)")!
 
-        func postBatch(_ payload: BatchSTTRequest) async throws -> HTTPURLResponse {
+        func postBatch(_ payload: BatchSTTRequest) async throws -> (HTTPURLResponse, String) {
             var req = URLRequest(url: baseURL.appendingPathComponent("/v1/stt/batch"))
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(payload)
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            return try XCTUnwrap(resp as? HTTPURLResponse)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = try XCTUnwrap(resp as? HTTPURLResponse)
+            let body = String(data: data, encoding: .utf8) ?? "<non-utf8>"
+            return (http, body)
         }
 
         let speechPCM = (0..<4_800).map { i in 0.1 * sin(Float(i) * 0.1) }
@@ -202,7 +215,7 @@ final class Qwen3ASRC1OptInRouteTests: XCTestCase {
 
         // Both aligned: false and aligned: true routes forward qwen_batch_context across EN, AR, FA.
         for (lang, aligned) in [("en", false), ("ar", true), ("fa", false)] {
-            let http = try await postBatch(BatchSTTRequest(
+            let (http, body) = try await postBatch(BatchSTTRequest(
                 samples: speechPCM,
                 language: lang,
                 mode: "normal",
@@ -210,45 +223,46 @@ final class Qwen3ASRC1OptInRouteTests: XCTestCase {
                 context: ctx,
                 biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
             ))
-            XCTAssertEqual(http.statusCode, 200)
+            XCTAssertEqual(http.statusCode, 200, "lang=\(lang) aligned=\(aligned) body=\(body)")
         }
 
         // Negative cases: missing intent, en_ptt_final, silence, and kill-switches.
-        let missingIntentResp = try await postBatch(BatchSTTRequest(
+        let (missingIntentResp, missingIntentBody) = try await postBatch(BatchSTTRequest(
             samples: speechPCM, language: "en", mode: "normal", aligned: nil, context: ctx, biasingIntent: nil
         ))
-        XCTAssertEqual(missingIntentResp.statusCode, 200)
+        XCTAssertEqual(missingIntentResp.statusCode, 200, "missingIntent body=\(missingIntentBody)")
 
-        let parakeetIntentResp = try await postBatch(BatchSTTRequest(
+        let (parakeetIntentResp, parakeetIntentBody) = try await postBatch(BatchSTTRequest(
             samples: speechPCM, language: "en", mode: "normal", aligned: true,
             context: ctx, biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
         ))
-        XCTAssertEqual(parakeetIntentResp.statusCode, 200)
+        XCTAssertEqual(parakeetIntentResp.statusCode, 200, "parakeetIntent body=\(parakeetIntentBody)")
 
-        let silenceResp = try await postBatch(BatchSTTRequest(
+        let (silenceResp, silenceBody) = try await postBatch(BatchSTTRequest(
             samples: silencePCM, language: "en", mode: "normal", aligned: nil,
             context: ctx, biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
         ))
-        XCTAssertEqual(silenceResp.statusCode, 200)
+        XCTAssertEqual(silenceResp.statusCode, 200, "silence body=\(silenceBody)")
 
         setenv("YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED", "0", 1)
-        let qwenOffResp = try await postBatch(BatchSTTRequest(
+        let (qwenOffResp, qwenOffBody) = try await postBatch(BatchSTTRequest(
             samples: speechPCM, language: "en", mode: "normal", aligned: nil,
             context: ctx, biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
         ))
-        XCTAssertEqual(qwenOffResp.statusCode, 200)
+        XCTAssertEqual(qwenOffResp.statusCode, 200, "qwenOff body=\(qwenOffBody)")
         unsetenv("YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED")
 
         setenv("YOOZ_ASR_BIASING_ENABLED", "0", 1)
-        let globalOffResp = try await postBatch(BatchSTTRequest(
+        let (globalOffResp, globalOffBody) = try await postBatch(BatchSTTRequest(
             samples: speechPCM, language: "en", mode: "normal", aligned: nil,
             context: ctx, biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
         ))
-        XCTAssertEqual(globalOffResp.statusCode, 200)
+        XCTAssertEqual(globalOffResp.statusCode, 200, "globalOff body=\(globalOffBody)")
         unsetenv("YOOZ_ASR_BIASING_ENABLED")
 
         let observed = collector.snapshot()
         XCTAssertEqual(observed.count, 8)
+        guard observed.count == 8 else { return }
         for idx in 0..<3 {
             XCTAssertTrue(observed[idx].effectiveConfig.enabled)
             XCTAssertEqual(observed[idx].effectiveConfig.style, .terseVocab)

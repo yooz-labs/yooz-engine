@@ -667,4 +667,20 @@ final class TouchUpContextInjectionTests: XCTestCase {
         XCTAssertEqual(TouchUpEngine.contextBackend(for: .standard, usesQualityModel: true), .quality)
         XCTAssertEqual(TouchUpEngine.contextBackend(for: .full, usesQualityModel: true), .quality)
     }
+
+    func testLightAndQualityStandardCellsStayAlignedInDefaultMatrix() {
+        // Replacement-free `.standard` requests select `qualityStandard` when Quality is
+        // resident yet execute on the Light slot (`contextBackend == .light`). Pin the
+        // matrix invariant so `light/standard` and `quality/standard` stay aligned.
+        let standardReplacementFreeBackend = TouchUpEngine.contextBackend(
+            for: .standard,
+            usesQualityModel: false
+        )
+        XCTAssertEqual(standardReplacementFreeBackend, .light)
+        XCTAssertNotNil(EngineConfig.defaultTouchUpContextMatrix[standardReplacementFreeBackend]?[.standard])
+        XCTAssertEqual(
+            EngineConfig.defaultTouchUpContextMatrix[standardReplacementFreeBackend]?[.standard],
+            EngineConfig.defaultTouchUpContextMatrix[.quality]?[.standard]
+        )
+    }
 }

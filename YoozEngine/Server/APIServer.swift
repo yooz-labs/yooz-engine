@@ -735,15 +735,7 @@ final class APIServer: ObservableObject {
     }
 
     #if canImport(STTModule)
-    /// Map a Qwen3-ASR backend error to the right HTTP error
-    /// response. Mirrors the parakeet/fast_conformer error mapping
-    /// so clients get a consistent shape across backends.
-    ///
-    /// `FetchFailure` payloads are demuxed into distinct HTTP codes
-    /// so clients can branch on root cause: 401 for auth, 404 for
-    /// repo missing, 502 for transient transport, 422 for local
-    /// integrity violations (size/checksum mismatch), 500 for
-    /// programmer error (`.other`, manifest decode bugs).
+    /// Dispatch a Qwen3-ASR batch or aligned route through `YoozSTTEngine` and map backend errors to HTTP.
     private nonisolated func handleQwen3BatchRoute(
         engine: YoozSTTEngine,
         request: BatchSTTRequest,
@@ -777,6 +769,15 @@ final class APIServer: ObservableObject {
         ))
     }
 
+    /// Map a Qwen3-ASR backend error to the right HTTP error
+    /// response. Mirrors the parakeet/fast_conformer error mapping
+    /// so clients get a consistent shape across backends.
+    ///
+    /// `FetchFailure` payloads are demuxed into distinct HTTP codes
+    /// so clients can branch on root cause: 401 for auth, 404 for
+    /// repo missing, 502 for transient transport, 422 for local
+    /// integrity violations (size/checksum mismatch), 500 for
+    /// programmer error (`.other`, manifest decode bugs).
     nonisolated func mapQwen3BatchError(
         _ error: Qwen3ASRError
     ) -> Response {

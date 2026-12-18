@@ -33,8 +33,10 @@ public actor Qwen3ASRBackend {
     private var pipeline: Qwen3ASRPipeline?
     private var loadedDirectory: URL?
     /// Packaged CP3 keeps Qwen context prompting disabled by default (`false`).
-    /// Bench/test callers may configure explicitly via `setContextPromptConfig(_:)`,
-    /// subject to the `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    /// Direct `Qwen3ASRBackend.transcribe` and streaming callers may configure
+    /// explicitly via `setContextPromptConfig(_:)`, subject to the
+    /// `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` and `YOOZ_ASR_BIASING_ENABLED=0`
+    /// off overrides; `YoozSTTEngine` batch paths always pass per-request overrides.
     private var contextPromptConfig: Qwen3ASRContextPromptConfig = Qwen3ASRContextPromptConfig()
 
     private init() {}
@@ -42,7 +44,8 @@ public actor Qwen3ASRBackend {
     // MARK: - Public surface
 
     /// Runtime kill-switch for `STTContext` prompt conditioning.
-    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` is explicitly off.
+    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` or
+    /// `YOOZ_ASR_BIASING_ENABLED` is explicitly off.
     public var qwenContextPromptingEnabled: Bool {
         contextPromptConfig.applyingOffOverride().enabled
     }
@@ -52,13 +55,17 @@ public actor Qwen3ASRBackend {
         contextPromptConfig
     }
 
-    /// Toggle `STTContext` prompt conditioning at runtime.
+    /// Toggle `STTContext` prompt conditioning at runtime for direct
+    /// `Qwen3ASRBackend.transcribe` and streaming callers (`YoozSTTEngine`
+    /// batch paths use per-request overrides).
     public func setContextPromptingEnabled(_ enabled: Bool) {
         contextPromptConfig.enabled = enabled
         pipeline?.contextPromptConfig = contextPromptConfig
     }
 
-    /// Update the full context prompt conditioning configuration at runtime.
+    /// Update the full context prompt conditioning configuration at runtime
+    /// for direct `Qwen3ASRBackend.transcribe` and streaming callers
+    /// (`YoozSTTEngine` batch paths use per-request overrides).
     public func setContextPromptConfig(_ config: Qwen3ASRContextPromptConfig) {
         contextPromptConfig = config
         pipeline?.contextPromptConfig = config

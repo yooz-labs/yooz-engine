@@ -206,9 +206,20 @@ final class Qwen3C1OptInTests: XCTestCase {
                 ),
                 "Expected veto for '\(offValue)'"
             )
+            XCTAssertTrue(
+                EngineConfig.isQwenContextPromptingVetoed(
+                    environment: ["YOOZ_ASR_BIASING_ENABLED": offValue]
+                ),
+                "Expected global veto for '\(offValue)'"
+            )
         }
         for nonVetoValue in [nil, "", "1", "true", "yes", "on"] {
-            let env = nonVetoValue.map { ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": $0] } ?? [:]
+            let env = nonVetoValue.map {
+                [
+                    "YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": $0,
+                    "YOOZ_ASR_BIASING_ENABLED": $0,
+                ]
+            } ?? [:]
             XCTAssertFalse(EngineConfig.isQwenContextPromptingVetoed(environment: env))
         }
 

@@ -592,9 +592,9 @@ public enum EngineConfig {
         isExplicitlyOff(environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"])
     }
 
-    /// Returns `true` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` explicitly
-    /// vetoes Qwen3-ASR Track C1 contextual prompting in the engine process
-    /// (`"0"`, `"false"`, `"no"`, `"off"`).
+    /// Returns `true` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` or the global
+    /// `YOOZ_ASR_BIASING_ENABLED` kill-switch explicitly vetoes Qwen3-ASR Track C1
+    /// contextual prompting in the engine process (`"0"`, `"false"`, `"no"`, `"off"`).
     ///
     /// Environment enablement alone (`"1"`, `"true"`, etc.) never authorizes a
     /// request — explicit per-request `biasingIntent == "qwen_batch_context"`
@@ -602,7 +602,8 @@ public enum EngineConfig {
     public static func isQwenContextPromptingVetoed(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
+        isASRBiasingVetoed(environment: environment)
+            || isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
     }
 
     /// Effective packaged CP3 flag for C0.
