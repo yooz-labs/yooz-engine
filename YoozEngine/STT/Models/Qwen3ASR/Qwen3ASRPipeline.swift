@@ -93,7 +93,7 @@ public final class Qwen3ASRPipeline {
     /// Runtime kill-switch for `STTContext` prompt conditioning in
     /// `systemContent`.
     public var qwenContextPromptingEnabled: Bool {
-        get { contextPromptConfig.enabled }
+        get { contextPromptConfig.applyingOffOverride().enabled }
         set { contextPromptConfig.enabled = newValue }
     }
 
@@ -309,7 +309,7 @@ public final class Qwen3ASRPipeline {
 
         // 2) Build guarded system context (byte-identical "" when disabled,
         // K=0, empty, or digital silence) and decode.
-        let effectivePromptConfig = overrideConfig ?? contextPromptConfig
+        let effectivePromptConfig = (overrideConfig ?? contextPromptConfig).applyingOffOverride()
         let promptResult = buildContextPrompt(
             context: context,
             pcm: pcm,

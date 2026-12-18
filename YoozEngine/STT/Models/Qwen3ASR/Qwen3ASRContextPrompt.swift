@@ -187,6 +187,22 @@ public struct Qwen3ASRContextPromptConfig: Codable, Sendable, Equatable {
         }
         return config
     }
+
+    func applyingOffOverride(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Self {
+        guard enabled,
+              let value = environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+              ["0", "false", "no", "off"].contains(value)
+        else {
+            return self
+        }
+        var disabled = self
+        disabled.enabled = false
+        return disabled
+    }
 }
 
 /// Output of `Qwen3ASRContextPromptBuilder.build(...)` carrying the guarded

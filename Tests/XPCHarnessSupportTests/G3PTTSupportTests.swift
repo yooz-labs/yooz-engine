@@ -124,6 +124,21 @@ final class G3PTTSupportTests: XCTestCase {
         XCTAssertEqual(G3PTTStatistics.memoryPressureLabel(level: 4), "critical")
     }
 
+    func testRSSSnapshotRequiresSuccessfulSamples() throws {
+        var samples = G3PTTRSSSamples()
+        XCTAssertNil(samples.snapshot)
+
+        let mib: UInt64 = 1_048_576
+        samples.record(residentBytes: 128 * mib, footprintBytes: 150 * mib, lifetimePeakFootprintBytes: 200 * mib)
+        samples.record(residentBytes: 96 * mib, footprintBytes: 110 * mib, lifetimePeakFootprintBytes: 200 * mib)
+        let snapshot = try XCTUnwrap(samples.snapshot)
+        XCTAssertEqual(snapshot.sampleCount, 2)
+        XCTAssertEqual(snapshot.peakRSSMB, 128)
+        XCTAssertEqual(snapshot.endResidentMB, 96)
+        XCTAssertEqual(snapshot.peakPhysFootprintMB, 200)
+        XCTAssertEqual(snapshot.endPhysFootprintMB, 110)
+    }
+
     // MARK: - Gate G3 Threshold Evaluation
 
     func testThresholdEvaluatorPassesWhenAllGateG3BarsMet() {
@@ -146,6 +161,21 @@ final class G3PTTSupportTests: XCTestCase {
         XCTAssertTrue(eval.failedChecks.isEmpty)
         XCTAssertTrue(eval.ptt5sP95DeltaLE20PctOr120Ms)
         XCTAssertTrue(eval.ptt15sP95DeltaLE20Pct)
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "release", harnessSignatureVerified: true, xpcSignatureVerified: true
+        ), [])
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "debug", harnessSignatureVerified: true, xpcSignatureVerified: true
+        ), ["release_build"])
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "unknown", harnessSignatureVerified: true, xpcSignatureVerified: true
+        ), ["release_build"])
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "release", harnessSignatureVerified: false, xpcSignatureVerified: true
+        ), ["codesign_harness_verified"])
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "release", harnessSignatureVerified: true, xpcSignatureVerified: false
+        ), ["codesign_xpc_verified"])
     }
 
     func testThresholdEvaluatorEnforcesStrictBoundariesAnd15sPercentageLimit() {
@@ -179,5 +209,8 @@ final class G3PTTSupportTests: XCTestCase {
         XCTAssertFalse(eval.incrementalPeakRSS5sLE350MB)
         XCTAssertTrue(eval.incrementalPeakRSS15sLE350MB)
         XCTAssertEqual(eval.failedChecks.count, 7)
+        XCTAssertEqual(eval.physicalAirFailedChecks(
+            buildConfig: "release", harnessSignatureVerified: true, xpcSignatureVerified: true
+        ), eval.failedChecks)
     }
 }

@@ -107,18 +107,11 @@ final class STTContextClientTests: XCTestCase {
             domainHint: "code_editor",
             sessionGeneration: 4
         )
-        _ = try await client.stt.transcribe(
-            audioSamples: [0.1, -0.2],
-            language: .english,
-            mode: .whispered,
-            context: ctx
-        )
-        _ = try await client.stt.batchTranscribeAligned(
-            audioSamples: [0.3],
-            language: .french,
-            mode: .normal,
-            context: ctx
-        )
+        typealias LegacyBatch = ([Float], STTLanguage, AudioMode, STTContext?) async throws -> TranscriptionResult
+        let transcribe: LegacyBatch = client.stt.transcribe
+        let batchTranscribeAligned: LegacyBatch = client.stt.batchTranscribeAligned
+        _ = try await transcribe([0.1, -0.2], .english, .whispered, ctx)
+        _ = try await batchTranscribeAligned([0.3], .french, .normal, ctx)
         _ = try await client.stt.transcribe(audioSamples: [0.5])
 
         XCTAssertEqual(spy.posts.count, 3)
@@ -129,11 +122,13 @@ final class STTContextClientTests: XCTestCase {
         XCTAssertEqual(first.mode, "whispered")
         XCTAssertNil(first.aligned)
         XCTAssertEqual(first.context, ctx)
+        XCTAssertNil(first.biasingIntent)
 
         let second = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[1].body)
         XCTAssertEqual(second.language, "fr")
         XCTAssertEqual(second.aligned, true)
         XCTAssertEqual(second.context, ctx)
+        XCTAssertNil(second.biasingIntent)
 
         let thirdJSON = try XCTUnwrap(
             JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]

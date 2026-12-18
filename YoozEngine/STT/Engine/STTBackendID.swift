@@ -150,7 +150,7 @@ public enum STTBackendID: String, Codable, Sendable, CaseIterable {
     /// Per-backend contextual biasing authorization check for CP3.
     ///
     /// Returns `true` ONLY when all of the following hold:
-    /// 1. Active backend is `.parakeet` (FastConformer AR/FA, Apple STT, and
+    /// 1. Loaded backend is `.parakeet` (FastConformer AR/FA, Apple STT, and
     ///    Qwen3-ASR Preview always take the unbiased path in CP3).
     /// 2. Request language is `.english`.
     /// 3. Request carries explicit `biasingIntent == "en_ptt_final"`.
@@ -159,6 +159,8 @@ public enum STTBackendID: String, Codable, Sendable, CaseIterable {
     /// 5. Sanitized `context?.validated().hotwords` is non-empty.
     ///
     /// Environment enablement alone never authorizes biasing.
+    /// ENG-305 scopes the second-pass and Qwen off overrides to C0 and C1.
+    /// This lets packaged CP3 keep both prototypes disabled during a C2.2 opt-in.
     public func asrBiasingEnabled(
         language: STTLanguage,
         context: STTContext?,

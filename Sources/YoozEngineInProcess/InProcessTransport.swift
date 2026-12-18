@@ -653,61 +653,49 @@ public final class InProcessTransport: EngineTransport {
             try await YoozSTTEngine.shared.start(language: language)
         }
 
-        // `batchTranscribe` is non-throwing and returns `ParakeetResult.empty`
-        // when no model is loaded — indistinguishable from genuine silence. The
-        // throwing `start()` above normally guarantees a loaded model, but guard
-        // explicitly so a load-state inconsistency surfaces as an error instead
-        // of a misleading empty transcript.
-        guard YoozSTTEngine.shared.isRunning else {
+        let response: SDKTranscriptionResult
+        do {
+            if arguments.aligned {
+                let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
+                    samples: arguments.samples,
+                    mode: mode,
+                    language: language,
+                    context: arguments.context,
+                    biasingIntent: arguments.biasingIntent
+                )
+                response = SDKTranscriptionResult(
+                    text: result.text,
+                    finalized: result.text,
+                    draft: "",
+                    language: arguments.languageCode,
+                    tokens: result.tokens.map { SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end) }
+                )
+            } else {
+                let result = try await YoozSTTEngine.shared.batchTranscribeText(
+                    samples: arguments.samples,
+                    mode: mode,
+                    language: language,
+                    context: arguments.context,
+                    biasingIntent: arguments.biasingIntent
+                )
+                response = SDKTranscriptionResult(
+                    text: result.text,
+                    finalized: result.finalized,
+                    draft: result.draft,
+                    language: arguments.languageCode,
+                    tokens: nil
+                )
+            }
+        } catch YoozSTTError.notReady {
             throw YoozEngineError.serverError(
                 statusCode: 503,
                 code: "stt_not_loaded",
                 message: "STT model failed to load for language '\(arguments.languageCode)'"
             )
         }
-
-        if arguments.aligned {
-            let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
-                samples: arguments.samples,
-                mode: mode,
-                language: language,
-                context: arguments.context,
-                biasingIntent: arguments.biasingIntent
-            )
-            let tokens = result.tokens.map {
-                SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end)
-            }
-            let response = SDKTranscriptionResult(
-                text: result.text,
-                finalized: result.text,
-                draft: "",
-                language: arguments.languageCode,
-                tokens: tokens
-            )
-            let data = try JSONEncoder().encode(response)
-            let exitMessage = "stt.batch.exit chars=\(result.text.count) "
-                + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=true"
-            emitSTTLog(exitMessage)
-            return data
-        }
-
-        let result = await YoozSTTEngine.shared.batchTranscribe(
-            samples: arguments.samples,
-            mode: mode,
-            language: language,
-            context: arguments.context,
-            biasingIntent: arguments.biasingIntent
-        )
-        let response = SDKTranscriptionResult(
-            text: result.text,
-            finalized: result.finalized,
-            draft: result.draft,
-            language: arguments.languageCode,
-            tokens: nil
-        )
         let data = try JSONEncoder().encode(response)
-        let exitMessage = "stt.batch.exit chars=\(result.text.count) "
-            + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=false"
+        let exitMessage = "stt.batch.exit chars=\(response.text.count) "
+            + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=\(arguments.aligned)"
         emitSTTLog(exitMessage)
         return data
     }

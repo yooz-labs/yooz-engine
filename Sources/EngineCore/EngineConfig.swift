@@ -458,19 +458,14 @@ public enum EngineConfig {
     public static func isASRBiasingVetoed(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        guard let raw = environment["YOOZ_ASR_BIASING_ENABLED"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            !raw.isEmpty
-        else {
-            return false
-        }
-        switch raw {
-        case "0", "false", "no", "off":
-            return true
-        default:
-            return false
-        }
+        isExplicitlyOff(environment["YOOZ_ASR_BIASING_ENABLED"])
+    }
+
+    private static func isExplicitlyOff(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return ["0", "false", "no", "off"].contains(
+            value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
     }
 
     /// Returns `true` when `YOOZ_PARAKEET_BIASING_MODE` explicitly vetoes live
@@ -499,31 +494,25 @@ public enum EngineConfig {
         }
     }
 
-    /// Effective packaged-CP3 `secondPassRescoringEnabled` flag. Strictly `false`
-    /// in packaged CP3; honors `YOOZ_SECOND_PASS_RESCORING_ENABLED=0` off override.
+    /// The C0 override also vetoes a programmatically enabled rescorer.
+    public static func isSecondPassRescoringVetoed(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        isExplicitlyOff(environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"])
+    }
+
+    /// Effective packaged CP3 flag for C0.
     public static func secondPassRescoringEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        if let raw = environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            ["0", "false", "no", "off"].contains(raw) {
-            return false
-        }
-        return defaultSecondPassRescoringEnabled
+        defaultSecondPassRescoringEnabled && !isSecondPassRescoringVetoed(environment: environment)
     }
 
-    /// Effective packaged-CP3 `qwenContextPromptingEnabled` flag. Strictly `false`
-    /// in packaged CP3; honors `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    /// Effective packaged CP3 flag for C1. Qwen3ASR applies this same explicit
+    /// off policy to its own runtime config so it can remain a standalone target.
     public static func qwenContextPromptingEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        if let raw = environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            ["0", "false", "no", "off"].contains(raw) {
-            return false
-        }
-        return defaultQwenContextPromptingEnabled
+        defaultQwenContextPromptingEnabled && !isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
     }
 }

@@ -280,11 +280,7 @@ private final class ServiceRSSSampler: @unchecked Sendable {
     private let pid: pid_t
     private let lock = NSLock()
     private var stopped = false
-    private var peakRSSBytes: UInt64 = 0
-    private var lastRSSBytes: UInt64 = 0
-    private var peakPhysFootprintBytes: UInt64 = 0
-    private var lastPhysFootprintBytes: UInt64 = 0
-    private var sampleCount: Int = 0
+    private var samples = G3PTTRSSSamples()
     private var task: Task<Void, Never>?
 
     init(pid: pid_t) {
@@ -301,34 +297,17 @@ private final class ServiceRSSSampler: @unchecked Sendable {
         }
     }
 
-    struct Snapshot {
-        let peakRSSMB: Double
-        let endResidentMB: Double
-        let peakPhysFootprintMB: Double
-        let endPhysFootprintMB: Double
-        let sampleCount: Int
-    }
-
-    func stopAndSnapshot() async -> Snapshot {
-        lock.lock()
-        stopped = true
-        let runningTask = task
-        task = nil
-        lock.unlock()
+    func stopAndSnapshot() async -> G3PTTRSSSamples.Snapshot? {
+        let runningTask = lock.withLock {
+            stopped = true
+            defer { task = nil }
+            return task
+        }
 
         _ = await runningTask?.value
         recordSample()
 
-        lock.lock()
-        defer { lock.unlock() }
-        let toMB: (UInt64) -> Double = { G3PTTStatistics.round2(Double($0) / 1_048_576.0) }
-        return Snapshot(
-            peakRSSMB: toMB(peakRSSBytes),
-            endResidentMB: toMB(lastRSSBytes),
-            peakPhysFootprintMB: toMB(peakPhysFootprintBytes),
-            endPhysFootprintMB: toMB(lastPhysFootprintBytes),
-            sampleCount: sampleCount
-        )
+        return lock.withLock { samples.snapshot }
     }
 
     private func isStopped() -> Bool {
@@ -347,16 +326,11 @@ private final class ServiceRSSSampler: @unchecked Sendable {
         }
         guard rc == 0 else { return }
         lock.lock()
-        sampleCount += 1
-        lastRSSBytes = info.ri_resident_size
-        if info.ri_resident_size > peakRSSBytes {
-            peakRSSBytes = info.ri_resident_size
-        }
-        lastPhysFootprintBytes = info.ri_phys_footprint
-        let peakFootprint = max(info.ri_lifetime_max_phys_footprint, info.ri_phys_footprint)
-        if peakFootprint > peakPhysFootprintBytes {
-            peakPhysFootprintBytes = peakFootprint
-        }
+        samples.record(
+            residentBytes: info.ri_resident_size,
+            footprintBytes: info.ri_phys_footprint,
+            lifetimePeakFootprintBytes: info.ri_lifetime_max_phys_footprint
+        )
         lock.unlock()
     }
 }
@@ -619,17 +593,24 @@ enum G3PTTRunner {
         let thermalEnd = thermalStateLabel()
         let pressureEnd = memoryPressureLevel()
 
+        let buildConfig = (Bundle.main.object(forInfoDictionaryKey: "YoozBuildConfiguration") as? String)?
+            .lowercased() ?? "unknown"
+
         let airStatus: G3PTTAirStatus
         if isPhysicalAir {
+            let failures = evaluation.physicalAirFailedChecks(
+                buildConfig: buildConfig,
+                harnessSignatureVerified: binaryProv.codesign_harness_verified,
+                xpcSignatureVerified: binaryProv.codesign_xpc_verified
+            )
             let passNote = "Physical MacBook Air signed XPC Release verification passed all Gate G3 "
                 + "thresholds; default remains .off until separate authorization."
-            let failNote = "Physical MacBook Air signed XPC Release run missed threshold(s): "
-                + "\(evaluation.failedChecks.joined(separator: ", "))."
+            let failNote = "Physical MacBook Air run failed verification checks: \(failures.joined(separator: ", "))."
             airStatus = G3PTTAirStatus(
-                status: evaluation.allPassed ? "passed" : "failed",
-                verified_on_physical_air: evaluation.allPassed,
+                status: failures.isEmpty ? "passed" : "failed",
+                verified_on_physical_air: failures.isEmpty,
                 default_mode_remains_off: true,
-                note: evaluation.allPassed ? passNote : failNote
+                note: failures.isEmpty ? passNote : failNote
             )
         } else {
             let pendingNote = "Measured on \(chip) \(ramGB)GB (\(hwModel)); physical MacBook Air "
@@ -643,14 +624,7 @@ enum G3PTTRunner {
             )
         }
 
-        let buildConfig: String
-        #if DEBUG
-        buildConfig = "debug"
-        #else
-        buildConfig = "release"
-        #endif
-
-        let execPath = "YoozEngineClient -> XPCTransport -> YoozEngineXPC.xpc (Release, sandboxed) "
+        let execPath = "YoozEngineClient -> XPCTransport -> YoozEngineXPC.xpc (\(buildConfig), sandboxed) "
             + "-> InProcessTransport -> YoozSTTEngine -> ParakeetModel"
         let receipt = G3PTTReceipt(
             card: "ENG-305",
@@ -726,7 +700,7 @@ enum G3PTTRunner {
                 + "rss_15s_delta=\(delta15s.incremental_peak_rss_mb)MB "
                 + "allPassed=\(evaluation.allPassed) failed=\(evaluation.failedChecks)"
         )
-        return evaluation.allPassed
+        return isPhysicalAir ? airStatus.verified_on_physical_air : evaluation.allPassed
     }
 
     // MARK: - Holdout Replay
@@ -934,7 +908,9 @@ enum G3PTTRunner {
             lastCharCount = res.text.count
         }
 
-        let mem = await sampler.stopAndSnapshot()
+        guard let mem = await sampler.stopAndSnapshot() else {
+            throw RunnerError.message("RSS measurement failed: zero successful samples for XPC service PID \(servicePID)")
+        }
         let thermalEnd = thermalStateLabel()
         let pressureEnd = memoryPressureLevel()
 

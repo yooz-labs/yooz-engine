@@ -220,6 +220,46 @@ public enum G3PTTStatistics {
     }
 }
 
+/// Aggregates successful service RSS readings. A missing sample is distinct
+/// from a measured byte count, so an unavailable probe cannot pass the gate.
+public struct G3PTTRSSSamples {
+    public struct Snapshot {
+        public let peakRSSMB: Double
+        public let endResidentMB: Double
+        public let peakPhysFootprintMB: Double
+        public let endPhysFootprintMB: Double
+        public let sampleCount: Int
+    }
+
+    private var peakRSSBytes: UInt64 = 0
+    private var lastRSSBytes: UInt64 = 0
+    private var peakPhysFootprintBytes: UInt64 = 0
+    private var lastPhysFootprintBytes: UInt64 = 0
+    private var sampleCount = 0
+
+    public init() {}
+
+    public mutating func record(residentBytes: UInt64, footprintBytes: UInt64, lifetimePeakFootprintBytes: UInt64) {
+        sampleCount += 1
+        lastRSSBytes = residentBytes
+        peakRSSBytes = max(peakRSSBytes, residentBytes)
+        lastPhysFootprintBytes = footprintBytes
+        peakPhysFootprintBytes = max(peakPhysFootprintBytes, footprintBytes, lifetimePeakFootprintBytes)
+    }
+
+    public var snapshot: Snapshot? {
+        guard sampleCount > 0 else { return nil }
+        let toMB: (UInt64) -> Double = { G3PTTStatistics.round2(Double($0) / 1_048_576.0) }
+        return Snapshot(
+            peakRSSMB: toMB(peakRSSBytes),
+            endResidentMB: toMB(lastRSSBytes),
+            peakPhysFootprintMB: toMB(peakPhysFootprintBytes),
+            endPhysFootprintMB: toMB(lastPhysFootprintBytes),
+            sampleCount: sampleCount
+        )
+    }
+}
+
 /// Measured Gate G3 quantitative inputs for EN PTT C2.2 verification.
 public struct G3PTTMeasuredMetrics: Codable, Sendable, Equatable {
     public let relativeBWERReduction: Double?
@@ -278,6 +318,19 @@ public struct G3PTTThresholdEvaluation: Codable, Sendable, Equatable {
     public let incrementalPeakRSS15sLE350MB: Bool
     public let allPassed: Bool
     public let failedChecks: [String]
+
+    /// Gate failures for a physical Air run, including binary provenance.
+    public func physicalAirFailedChecks(
+        buildConfig: String,
+        harnessSignatureVerified: Bool,
+        xpcSignatureVerified: Bool
+    ) -> [String] {
+        var failures = failedChecks
+        if buildConfig != "release" { failures.append("release_build") }
+        if !harnessSignatureVerified { failures.append("codesign_harness_verified") }
+        if !xpcSignatureVerified { failures.append("codesign_xpc_verified") }
+        return failures
+    }
 
     enum CodingKeys: String, CodingKey {
         case relativeBWERReductionGE25Pct = "rel_b_wer_reduction_ge_25pct"

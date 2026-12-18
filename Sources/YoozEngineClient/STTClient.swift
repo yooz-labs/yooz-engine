@@ -17,8 +17,20 @@ public struct STTClient: Sendable {
         audioSamples: [Float],
         language: STTLanguage = .english,
         mode: AudioMode = .normal,
+        context: STTContext? = nil
+    ) async throws -> TranscriptionResult {
+        try await transcribe(
+            audioSamples: audioSamples, language: language, mode: mode, context: context, biasingIntent: nil
+        )
+    }
+
+    /// Batch transcribe with an explicit per-request biasing intent.
+    public func transcribe(
+        audioSamples: [Float],
+        language: STTLanguage = .english,
+        mode: AudioMode = .normal,
         context: STTContext? = nil,
-        biasingIntent: String? = nil
+        biasingIntent: String?
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
@@ -50,8 +62,20 @@ public struct STTClient: Sendable {
         audioSamples: [Float],
         language: STTLanguage = .english,
         mode: AudioMode = .normal,
+        context: STTContext? = nil
+    ) async throws -> TranscriptionResult {
+        try await batchTranscribeAligned(
+            audioSamples: audioSamples, language: language, mode: mode, context: context, biasingIntent: nil
+        )
+    }
+
+    /// Batch transcribe with timestamps and an explicit per-request biasing intent.
+    public func batchTranscribeAligned(
+        audioSamples: [Float],
+        language: STTLanguage = .english,
+        mode: AudioMode = .normal,
         context: STTContext? = nil,
-        biasingIntent: String? = nil
+        biasingIntent: String?
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,

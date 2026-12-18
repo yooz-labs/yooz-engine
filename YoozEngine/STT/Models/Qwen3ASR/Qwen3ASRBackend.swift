@@ -44,23 +44,7 @@ public actor Qwen3ASRBackend {
     /// Runtime kill-switch for `STTContext` prompt conditioning.
     /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` is explicitly off.
     public var qwenContextPromptingEnabled: Bool {
-        guard !Self.isContextPromptingForceDisabledByEnvironment() else {
-            return false
-        }
-        return contextPromptConfig.enabled
-    }
-
-    private static func isContextPromptingForceDisabledByEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        guard let raw = env["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            !raw.isEmpty
-        else {
-            return false
-        }
-        return ["0", "false", "no", "off"].contains(raw)
+        contextPromptConfig.applyingOffOverride().enabled
     }
 
     /// Current context prompt conditioning configuration.
@@ -140,16 +124,12 @@ public actor Qwen3ASRBackend {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded
         }
-        var effectiveConfig = contextPromptConfig
-        if Self.isContextPromptingForceDisabledByEnvironment() {
-            effectiveConfig.enabled = false
-        }
         return try pipeline.transcribe(
             pcm: pcm,
             language: language,
             maxNewTokens: maxNewTokens,
             context: context,
-            contextPromptConfig: effectiveConfig
+            contextPromptConfig: contextPromptConfig
         )
     }
 

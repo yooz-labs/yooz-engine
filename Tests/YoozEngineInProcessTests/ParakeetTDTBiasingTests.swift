@@ -9,7 +9,7 @@ import Foundation
 import MLX
 import MLXNN
 #if canImport(Qwen3ASR)
-import Qwen3ASR
+@testable import Qwen3ASR
 #endif
 @testable import STTModule
 import XCTest
@@ -166,6 +166,17 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let ctx = ParakeetBiasingContext(hotwords: [secretHotword], audioRMS: 0.05)
         XCTAssertFalse(ctx.description.contains(secretHotword))
         XCTAssertTrue(ctx.description.contains("hotwordCount=1"))
+
+        let draft = "PrivateDraftXYZ"
+        let result = ParakeetResult(text: "\(secretHotword) \(draft)", finalized: secretHotword, draft: draft)
+        for event in [YoozSTTEngine.TranscriptionLogEvent.batchComplete(.normal), .streamStopped, .streamUpdate] {
+            let log = YoozSTTEngine.transcriptionLog(event, result: result)
+            XCTAssertFalse(log.contains(secretHotword))
+            XCTAssertFalse(log.contains(draft))
+            XCTAssertTrue(log.contains("chars=\(result.text.count)"))
+            XCTAssertTrue(log.contains("finalizedChars=\(secretHotword.count)"))
+            XCTAssertTrue(log.contains("draftChars=\(draft.count)"))
+        }
     }
 
     // MARK: - 3. Automaton Completion Reward & Exact EOS Refund Math
@@ -1538,6 +1549,20 @@ final class ParakeetTDTBiasingTests: XCTestCase {
 
     // MARK: - 17. ENG-305 Frozen C2.2 Parameters, Kill-Switches, & Per-Backend Eligibility
 
+    func testPrototypeOffOverridesVetoProgrammaticEnablement() {
+        let c0 = SecondPassRescoringConfig(secondPassRescoringEnabled: true)
+        XCTAssertTrue(c0.isEnabled(environment: [:]))
+        XCTAssertFalse(c0.isEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]))
+        XCTAssertFalse(c0.isEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": " OFF "]))
+        XCTAssertTrue(c0.isEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]))
+
+        let c1 = Qwen3ASRContextPromptConfig(enabled: true)
+        XCTAssertTrue(c1.applyingOffOverride(environment: [:]).enabled)
+        XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]).enabled)
+        XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": " OFF "]).enabled)
+        XCTAssertTrue(c1.applyingOffOverride(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]).enabled)
+    }
+
     func testENG305FrozenC22ConfigKillSwitchesAndPerBackendEligibility() async {
         // Default mode stays .off.
         XCTAssertEqual(ParakeetBiasingConfig.defaultMode, .off)
@@ -1815,13 +1840,24 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let silencePCM = [Float](repeating: 0.0, count: 4_800)
         let canaryCtx = STTContext(hotwords: ["Yooz"], domainHint: "product", sessionGeneration: 77)
 
+        let flagNames = [
+            "YOOZ_PARAKEET_BIASING_MODE", "YOOZ_ASR_BIASING_ENABLED",
+            "YOOZ_SECOND_PASS_RESCORING_ENABLED", "YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED",
+        ]
+        let originalEnvironment = ProcessInfo.processInfo.environment
+        defer {
+            for name in flagNames {
+                if let value = originalEnvironment[name] {
+                    setenv(name, value, 1)
+                } else {
+                    unsetenv(name)
+                }
+            }
+        }
+
         // 18a. StreamingTranscriber NEVER invokes C2.2 even when env vars are set!
         setenv("YOOZ_PARAKEET_BIASING_MODE", "c2_2", 1)
         setenv("YOOZ_ASR_BIASING_ENABLED", "1", 1)
-        defer {
-            unsetenv("YOOZ_PARAKEET_BIASING_MODE")
-            unsetenv("YOOZ_ASR_BIASING_ENABLED")
-        }
 
         let streamFinal: STTModule.TranscriptionResult = Device.withDefaultDevice(.cpu) {
             let stream = StreamingTranscriber(
@@ -1941,7 +1977,9 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             "Off-path requests and silence must NOT initialize tokenizer encoding tables"
         )
 
-        // Now send the SAME nonempty canary on the authorized EN PTT final path over XPC!
+        // CP3 keeps both prototypes off while the same nonempty canary activates C2.2 over XPC.
+        setenv("YOOZ_SECOND_PASS_RESCORING_ENABLED", "0", 1)
+        setenv("YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED", "0", 1)
         let (authorizedAligned, authorizedTextOnly) = try await Device.withDefaultDevice(.cpu) {
             let aligned = try await xpcClient.stt.batchTranscribeAligned(
                 audioSamples: speechPCM,
@@ -2009,7 +2047,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertEqual(clearedAfterCanary, baselineUnbiased)
 
         // Streaming session opened over XPC with the same canary context NEVER invokes C2.2.
-        let xpcStreamResult: StreamingSTTResult? = try await Device.withDefaultDevice(.cpu) {
+        let results = try await Device.withDefaultDevice(.cpu) {
             let xpcStream = try await xpcClient.stt.startStream(
                 language: .english,
                 mode: .normal,
@@ -2017,14 +2055,64 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             )
             try await xpcStream.sendAudio(speechPCM)
             xpcStream.close()
-            var last: StreamingSTTResult?
+            var results: [StreamingSTTResult] = []
             while let item = try await xpcStream.receive() {
-                last = item
+                results.append(item)
             }
-            return last
+            return results
         }
-        if let text = xpcStreamResult?.text {
-            XCTAssertFalse(text.contains("Yooz"), "XPC stream must never invoke C2.2 biasing, got '\(text)'")
+        XCTAssertFalse(results.isEmpty)
+        for result in results {
+            XCTAssertFalse(result.text.contains("Yooz"), "XPC stream must never invoke C2.2 biasing")
+        }
+    }
+
+    func testENG305RejectsEnglishBatchWhenOverlappingFastConformerLoadWins() async throws {
+        let engine = YoozSTTEngine.shared
+        await engine.setBackend(.parakeet)
+        let (englishModel, replacementModel) = try Device.withDefaultDevice(.cpu) {
+            try (Self.makeDeterministicCanaryParakeetModelOnCPU(), Self.makeDeterministicCanaryParakeetModelOnCPU())
+        }
+        defer { engine.installModelForTesting(nil) }
+
+        let context = STTContext(hotwords: ["Yooz"], sessionGeneration: 1)
+        let intent = BatchSTTRequest.enPTTFinalBiasingIntent
+        let samples = [Float](repeating: 0.05, count: 4_800)
+        for language in [STTModule.STTLanguage.arabic, .persian] {
+            engine.installModelForTesting(englishModel, language: .english)
+            let decodeWindow = AsyncStream<Void>.makeStream()
+            let englishBatch = Task {
+                var ready = decodeWindow.stream.makeAsyncIterator()
+                _ = await ready.next()
+                return try await Device.withDefaultDevice(.cpu) {
+                    try await engine.batchTranscribeAligned(
+                        samples: samples, language: .english, context: context, biasingIntent: intent
+                    )
+                }
+            }
+
+            // Reproduce the interval between the English load and its decode.
+            engine.installModelForTesting(replacementModel, language: language)
+            decodeWindow.continuation.yield()
+            decodeWindow.continuation.finish()
+
+            XCTAssertEqual(engine.currentBackend, .parakeet)
+            do {
+                _ = try await englishBatch.value
+                XCTFail("An English batch must reject weights loaded for \(language)")
+            } catch YoozSTTError.notReady {
+                XCTAssertFalse(replacementModel.tokenizer.hasInitializedEncodingTables)
+            }
+            try await Device.withDefaultDevice(.cpu) {
+                do {
+                    _ = try await engine.batchTranscribeText(
+                        samples: samples, language: .english, context: context, biasingIntent: intent
+                    )
+                    XCTFail("A text-only English batch must reject weights loaded for \(language)")
+                } catch YoozSTTError.notReady {
+                    XCTAssertFalse(replacementModel.tokenizer.hasInitializedEncodingTables)
+                }
+            }
         }
     }
 
