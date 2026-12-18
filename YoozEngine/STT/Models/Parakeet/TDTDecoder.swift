@@ -13,6 +13,8 @@ public struct TDTDecoder {
     public let sampleRate: Int
     public let hopLength: Int
     public let maxSymbols: Int?
+    /// Reusable tokenizer whose encoding tables remain lazily uninitialized on decode-only paths.
+    internal let tokenizer: Tokenizer
 
     public init(
         vocabulary: [String],
@@ -28,6 +30,7 @@ public struct TDTDecoder {
         self.sampleRate = sampleRate
         self.hopLength = hopLength
         self.maxSymbols = maxSymbols
+        self.tokenizer = Tokenizer(vocabulary: vocabulary)
     }
 
     /// Decode encoded features using TDT greedy search
@@ -56,9 +59,7 @@ public struct TDTDecoder {
         hypothesis.reserveCapacity(maxLength / 4)  // H2: Pre-allocate with estimate
         var time = 0
         var newSymbols = 0
-        var decoderHidden: (MLXArray, MLXArray)? = nil
-
-        let tokenizer = Tokenizer(vocabulary: vocabulary)
+        var decoderHidden: (MLXArray, MLXArray)?
 
         // Pre-compute time conversion factor (H7: avoid repeated computation)
         let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
@@ -136,5 +137,160 @@ public struct TDTDecoder {
         }
 
         return hypothesis
+    }
+
+    /// Run C2.0 unbiased TDT decoder instrumentation returning per-step blank margins,
+    /// duration distributions, top-K tokens, and exact ranks for `queriedTokens`.
+    public func decodeWithInstrumentation(
+        features: MLXArray,
+        lengths: MLXArray,
+        decoder: PredictNetwork,
+        joint: JointNetwork,
+        queriedTokens: Set<Int> = [],
+        topK: Int = 32
+    ) -> TDTInstrumentationResult {
+        let maxLength = Int(lengths[0].item(Int32.self))
+        let blankToken = vocabulary.count
+        let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
+        let evaluator = MLXTDTStepEvaluator(
+            features: features,
+            maxLength: maxLength,
+            blankToken: blankToken,
+            durations: durations,
+            maxSymbols: maxSymbols ?? 10,
+            timeToSeconds: timeToSeconds,
+            decoder: decoder,
+            joint: joint
+        )
+        return ParakeetTDTBiasingAlgorithms.decodeWithInstrumentation(
+            evaluator: evaluator,
+            tokenizer: tokenizer,
+            queriedTokens: queriedTokens,
+            topK: topK
+        )
+    }
+
+    // swiftlint:disable function_parameter_count
+    /// Decode encoded features with optional Track C2 contextual biasing (`C2.1` or `C2.2`).
+    ///
+    /// When `config.mode == .off` or `context` is nil/empty, runs the exact unmodified
+    /// unbiased greedy `decode(...)` path.
+    public func decodeBiased(
+        features: MLXArray,
+        lengths: MLXArray,
+        decoder: PredictNetwork,
+        joint: JointNetwork,
+        context: ParakeetBiasingContext?,
+        config: ParakeetBiasingConfig
+    ) -> TDTBiasedDecodeResult {
+    // swiftlint:enable function_parameter_count
+        guard config.isEnabled, let context, !context.isEmpty else {
+            let tokens = decode(
+                features: features,
+                lengths: lengths,
+                decoder: decoder,
+                joint: joint
+            )
+            return TDTBiasedDecodeResult(
+                tokens: tokens,
+                mode: config.mode,
+                suppressedForSilence: false,
+                biasingActive: false,
+                usedUnbiasedFallback: true,
+                winningLogProb: 0,
+                winningAcousticLogProb: 0,
+                winningBiasingScore: 0,
+                unbiasedLogProb: 0,
+                eosRefundApplied: 0,
+                completedBiasedTokens: 0,
+                boostedStepCount: 0,
+                totalSteps: 0
+            )
+        }
+
+        let maxLength = Int(lengths[0].item(Int32.self))
+        let blankToken = vocabulary.count
+        let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
+        let automaton = ParakeetBiasingAutomaton(
+            hotwords: context.hotwords,
+            tokenizer: tokenizer,
+            config: config
+        )
+
+        if automaton.isEmpty {
+            let tokens = decode(
+                features: features,
+                lengths: lengths,
+                decoder: decoder,
+                joint: joint
+            )
+            return TDTBiasedDecodeResult(
+                tokens: tokens,
+                mode: config.mode,
+                suppressedForSilence: false,
+                biasingActive: false,
+                usedUnbiasedFallback: true,
+                winningLogProb: 0,
+                winningAcousticLogProb: 0,
+                winningBiasingScore: 0,
+                unbiasedLogProb: 0,
+                eosRefundApplied: 0,
+                completedBiasedTokens: 0,
+                boostedStepCount: 0,
+                totalSteps: 0
+            )
+        }
+
+        let evaluator = MLXTDTStepEvaluator(
+            features: features,
+            maxLength: maxLength,
+            blankToken: blankToken,
+            durations: durations,
+            maxSymbols: maxSymbols ?? 10,
+            timeToSeconds: timeToSeconds,
+            decoder: decoder,
+            joint: joint
+        )
+
+        switch config.mode {
+        case .off:
+            let tokens = decode(
+                features: features,
+                lengths: lengths,
+                decoder: decoder,
+                joint: joint
+            )
+            return TDTBiasedDecodeResult(
+                tokens: tokens,
+                mode: .off,
+                suppressedForSilence: false,
+                biasingActive: false,
+                usedUnbiasedFallback: true,
+                winningLogProb: 0,
+                winningAcousticLogProb: 0,
+                winningBiasingScore: 0,
+                unbiasedLogProb: 0,
+                eosRefundApplied: 0,
+                completedBiasedTokens: 0,
+                boostedStepCount: 0,
+                totalSteps: 0
+            )
+        case .blankGuardedGreedy:
+            return ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
+                evaluator: evaluator,
+                tokenizer: tokenizer,
+                automaton: automaton,
+                config: config,
+                audioRMS: context.audioRMS
+            )
+        case .completionRewardBeam:
+            return ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+                evaluator: evaluator,
+                tokenizer: tokenizer,
+                automaton: automaton,
+                config: config,
+                audioRMS: context.audioRMS
+            )
+        }
     }
 }
