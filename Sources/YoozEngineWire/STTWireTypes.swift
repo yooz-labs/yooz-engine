@@ -308,6 +308,10 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
     /// request into frozen Track C2.2 contextual biasing (DEC-301 / ENG-305).
     public static let enPTTFinalBiasingIntent = "en_ptt_final"
 
+    /// Explicit wire intent value opting a Qwen3-ASR batch request into frozen
+    /// Track C1 contextual prompt conditioning (ENG-501).
+    public static let qwenBatchContextBiasingIntent = "qwen_batch_context"
+
     public let samples: [Float]
     public let language: String
     public let mode: String
@@ -318,10 +322,10 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
     /// Omitted on the wire when `nil` for legacy JSON compatibility.
     public let context: STTContext?
     /// Optional explicit contextual-biasing intent (`"en_ptt_final"` for EN
-    /// Parakeet TDT v3 final PTT batch opt-in; DEC-301 / ENG-305). Nil unless
-    /// the caller explicitly opts in; omitted on encode when `nil` so legacy
-    /// wire payloads stay byte-identical. Absent or unknown values take the
-    /// unbiased path.
+    /// Parakeet TDT v3 final PTT batch opt-in; `"qwen_batch_context"` for
+    /// Qwen3-ASR Track C1 batch opt-in). Nil unless the caller explicitly opts
+    /// in; omitted on encode when `nil` so legacy wire payloads stay
+    /// byte-identical. Absent or unknown values take the unbiased path.
     public let biasingIntent: String?
 
     public init(

@@ -90,6 +90,15 @@ public final class Qwen3ASRPipeline {
     /// `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED`.
     public var contextPromptConfig: Qwen3ASRContextPromptConfig
 
+    /// Test-only hook observing resolved per-call prompt conditioning inside
+    /// `transcribe(...)` without mutating pipeline state. Nil in production.
+    internal var promptObservationHook: (@Sendable (
+        _ language: String?,
+        _ effectiveConfig: Qwen3ASRContextPromptConfig,
+        _ promptResult: Qwen3ASRContextPromptResult,
+        _ echoFallbackUsed: Bool
+    ) -> Void)?
+
     /// Runtime kill-switch for `STTContext` prompt conditioning in
     /// `systemContent`.
     public var qwenContextPromptingEnabled: Bool {
@@ -157,6 +166,15 @@ public final class Qwen3ASRPipeline {
         self.decoder = Qwen3ASRTextDecoder(config.text)
         self.tokenizer = tokenizer
         self.contextPromptConfig = contextPromptConfig
+    }
+
+    /// Test-only helper to install synthetic decoder weights on CPU without
+    /// exposing `decoder` publicly.
+    internal func updateDecoderParametersForTesting(
+        _ parameters: ModuleParameters
+    ) throws {
+        try decoder.update(parameters: parameters, verify: .none)
+        eval(decoder)
     }
 
     // MARK: - Weight loading
@@ -364,6 +382,7 @@ public final class Qwen3ASRPipeline {
         }
 
         let elapsed = Date().timeIntervalSince(start)
+        promptObservationHook?(language, effectivePromptConfig, promptResult, echoFallbackUsed)
         let summary =
             "Qwen3ASRPipeline: \(pcm.count) samples, "
             + "\(String(format: "%.3f", elapsed))s, "

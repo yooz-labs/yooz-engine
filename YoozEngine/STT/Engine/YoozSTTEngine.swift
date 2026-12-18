@@ -1162,21 +1162,79 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Immutable request-local Track C1 prompt conditioning plan resolved per
+    /// Qwen3-ASR batch transcription call (ENG-501). Never stored on
+    /// `Qwen3ASRBackend` or `YoozSTTEngine` across requests.
+    public struct Qwen3RequestPromptConditioning: Sendable, Equatable {
+        public let promptConfig: Qwen3ASRContextPromptConfig
+        public let audioRMS: Float
+
+        public init(promptConfig: Qwen3ASRContextPromptConfig, audioRMS: Float) {
+            self.promptConfig = promptConfig
+            self.audioRMS = audioRMS
+        }
+    }
+
+    /// Resolve immutable request-local Track C1 contextual prompt conditioning
+    /// for a single Qwen3-ASR batch transcription call (ENG-501).
+    ///
+    /// Returns `nil` (exact unconditioned `K=0` `systemContent == ""`) when any
+    /// gate fails: non-Qwen3 backend, unsupported language, absent or unknown
+    /// `biasingIntent` (must equal `"qwen_batch_context"`), engine-process
+    /// kill-switch veto (`YOOZ_ASR_BIASING_ENABLED=0` or
+    /// `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0`), empty validated hotwords,
+    /// empty audio, or digital silence below `silenceRMSThreshold` (`1e-4`).
+    public static func resolveQwenBatchPromptConditioning(
+        backend: STTBackendID,
+        language: STTLanguage,
+        samples: [Float],
+        context: STTContext?,
+        biasingIntent: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Qwen3RequestPromptConditioning? {
+        guard backend.asrBiasingEnabled(
+            language: language,
+            context: context,
+            biasingIntent: biasingIntent,
+            environment: environment
+        ) else {
+            return nil
+        }
+        guard !samples.isEmpty else { return nil }
+        let config = Qwen3ASRContextPromptConfig.frozenProductionC1
+        let audioRMS = Qwen3ASRContextPromptBuilder.computeRMS(samples)
+        guard audioRMS >= config.silenceRMSThreshold else { return nil }
+        return Qwen3RequestPromptConditioning(promptConfig: config, audioRMS: audioRMS)
+    }
+
     /// Run a Qwen3-ASR batch transcription, propagating the typed
     /// `Qwen3ASRError` (or any other underlying error) so the
     /// HTTP layer can map cases to the right status code.
     public func batchTranscribeQwen3Throwing(
         samples: [Float],
         language: STTLanguage,
-        context: STTContext? = nil
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
     ) async throws -> ParakeetResult {
+        let resolved = Self.resolveQwenBatchPromptConditioning(
+            backend: .qwen3ASRPreview,
+            language: language,
+            samples: samples,
+            context: context,
+            biasingIntent: biasingIntent
+        )
+        // Always pass an explicit request-local override so unauthorized calls
+        // enforce K=0 regardless of shared Qwen3ASRBackend state, and
+        // authorized calls never mutate shared backend configuration.
+        let overrideConfig = resolved?.promptConfig ?? Qwen3ASRContextPromptConfig(enabled: false)
         // `STTLanguage.qwen3LanguageHint` is the single source of
         // truth for this mapping, shared with
         // `Qwen3ASRPreviewBackendAdapter`.
         let result = try await Qwen3ASRBackend.shared.transcribe(
             pcm: samples,
             language: language.qwen3LanguageHint,
-            context: context
+            context: resolved != nil ? context : nil,
+            overridePromptConfig: overrideConfig
         )
         return ParakeetResult(
             text: result.text,

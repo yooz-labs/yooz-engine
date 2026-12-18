@@ -113,13 +113,16 @@ public actor Qwen3ASRBackend {
 
     /// Run the batch transcribe path. Throws
     /// `Qwen3ASRError.pipelineNotLoaded` if `ensureLoaded` hasn't been
-    /// called yet. When `qwenContextPromptingEnabled` is true, sanitized
-    /// `context` is conditioned via guarded `systemContent`.
+    /// called yet. When `overridePromptConfig` (or the backend's own
+    /// `qwenContextPromptingEnabled`) authorizes conditioning, sanitized
+    /// `context` is conditioned via guarded `systemContent` without mutating
+    /// shared backend configuration across calls.
     public func transcribe(
         pcm: [Float],
         language: String? = nil,
         maxNewTokens: Int = 8_192,
-        context: STTContext? = nil
+        context: STTContext? = nil,
+        overridePromptConfig: Qwen3ASRContextPromptConfig? = nil
     ) throws -> Qwen3ASRTranscription {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded
@@ -129,8 +132,20 @@ public actor Qwen3ASRBackend {
             language: language,
             maxNewTokens: maxNewTokens,
             context: context,
-            contextPromptConfig: contextPromptConfig
+            contextPromptConfig: overridePromptConfig ?? contextPromptConfig
         )
+    }
+
+    /// Test-only hook installing or clearing a synthetic `Qwen3ASRPipeline`
+    /// (mirroring `YoozSTTEngine.installModelForTesting`) so headless unit
+    /// tests can exercise `InProcessTransport` / `APIServer` -> `YoozSTTEngine`
+    /// -> `Qwen3ASRBackend` -> `Qwen3ASRPipeline` on CPU without 3.5 GB weights.
+    internal func installPipelineForTesting(
+        _ testPipeline: Qwen3ASRPipeline?,
+        modelDirectory: URL? = nil
+    ) {
+        pipeline = testPipeline
+        loadedDirectory = testPipeline != nil ? modelDirectory : nil
     }
 
     /// Drop the pipeline and free MLX memory.

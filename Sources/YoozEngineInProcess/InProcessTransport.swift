@@ -573,12 +573,15 @@ public final class InProcessTransport: EngineTransport {
     ) -> String {
         let redactedContext = context?.description ?? "none"
         let intentTag: String
-        if let biasingIntent {
-            intentTag = biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent
-                ? BatchSTTRequest.enPTTFinalBiasingIntent
-                : "other"
-        } else {
+        switch biasingIntent {
+        case nil:
             intentTag = "none"
+        case BatchSTTRequest.enPTTFinalBiasingIntent:
+            intentTag = BatchSTTRequest.enPTTFinalBiasingIntent
+        case BatchSTTRequest.qwenBatchContextBiasingIntent:
+            intentTag = BatchSTTRequest.qwenBatchContextBiasingIntent
+        default:
+            intentTag = "other"
         }
         return "stt.batch.enter samples=\(samplesCount) mode=\(mode.rawValue) "
             + "language=\(languageCode) aligned=\(aligned) intent=\(intentTag) context=\(redactedContext)"
@@ -867,7 +870,8 @@ public final class InProcessTransport: EngineTransport {
                 result = try await YoozSTTEngine.shared.batchTranscribeQwen3Throwing(
                     samples: arguments.samples,
                     language: language,
-                    context: arguments.context
+                    context: arguments.context,
+                    biasingIntent: arguments.biasingIntent
                 )
             } catch {
                 throw Self.mapQwen3Error(error)

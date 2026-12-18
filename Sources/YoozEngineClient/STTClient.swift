@@ -24,7 +24,9 @@ public struct STTClient: Sendable {
         )
     }
 
-    /// Batch transcribe with an explicit per-request biasing intent.
+    /// Batch transcribe with an explicit per-request biasing intent
+    /// (`BatchSTTRequest.enPTTFinalBiasingIntent` or
+    /// `BatchSTTRequest.qwenBatchContextBiasingIntent`).
     public func transcribe(
         audioSamples: [Float],
         language: STTLanguage = .english,
@@ -69,7 +71,9 @@ public struct STTClient: Sendable {
         )
     }
 
-    /// Batch transcribe with timestamps and an explicit per-request biasing intent.
+    /// Batch transcribe with timestamps and an explicit per-request biasing intent
+    /// (`BatchSTTRequest.enPTTFinalBiasingIntent` or
+    /// `BatchSTTRequest.qwenBatchContextBiasingIntent`).
     public func batchTranscribeAligned(
         audioSamples: [Float],
         language: STTLanguage = .english,
