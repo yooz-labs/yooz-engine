@@ -14,6 +14,13 @@ public final class XPCTransport: EngineTransport, @unchecked Sendable {
     public let baseURL = URL(string: "xpc://engine")!
     public let port = 0
 
+    /// Process identifier of the peer XPC service (`0` before the connection
+    /// has been established by a request). Used by `YoozEngineXPCHarness` to
+    /// sample peak RSS inside its own freshly spawned `YoozEngineXPC` process.
+    public var serviceProcessIdentifier: pid_t {
+        connection.processIdentifier
+    }
+
     private let connection: NSXPCConnection
     /// Client-exported callback router the service pushes streaming results to.
     private let streamClient = XPCStreamClient()

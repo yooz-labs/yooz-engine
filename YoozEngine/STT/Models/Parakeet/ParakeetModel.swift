@@ -16,13 +16,6 @@ public final class ParakeetModel: Module {
     private let preprocessor: AudioPreprocessor
     private let tdtDecoder: TDTDecoder
 
-    /// Optional runtime biasing configuration (default `.off` until DEC-301).
-    public var biasingConfig: ParakeetBiasingConfig = ParakeetBiasingConfig()
-
-    /// Optional active biasing context used when `biasingConfig.isEnabled` is true
-    /// (enables end-to-end `StreamingTranscriber` evaluation without altering its API).
-    public var activeBiasingContext: ParakeetBiasingContext?
-
     public init(config: ParakeetTDTConfig) {
         self.config = config
 
@@ -215,24 +208,18 @@ public final class ParakeetModel: Module {
         encoder.createRotatingCaches(capacity: capacity, dropSize: dropSize)
     }
 
-    /// Decode encoder features to tokens using TDT greedy search
-    /// (or active Track C2 biasing when `biasingConfig.isEnabled` and `activeBiasingContext` is set).
+    /// Decode encoder features to tokens using exact unmodified unbiased TDT greedy search.
+    ///
+    /// Always unbiased (never reads mutable model-level biasing state) so
+    /// `StreamingTranscriber` / Toggle and off-path batch requests can never invoke
+    /// Track C2 biasing (DEC-301 / ENG-305). Authorized final EN PTT batch calls use
+    /// `tdtDecodeBiased(features:length:context:config:)` with immutable request-local state.
     /// - Parameters:
     ///   - features: Encoder output [1, time, hidden]
     ///   - length: Number of valid encoder frames
     /// - Returns: Array of aligned tokens
     public func tdtDecode(features: MLXArray, length: Int) -> [AlignedToken] {
         let lengths = full([features.dim(0)], values: Int32(length))
-        if biasingConfig.isEnabled, let context = activeBiasingContext, !context.isEmpty {
-            return tdtDecoder.decodeBiased(
-                features: features,
-                lengths: lengths,
-                decoder: decoder,
-                joint: joint,
-                context: context,
-                config: biasingConfig
-            ).tokens
-        }
         return tdtDecoder.decode(
             features: features,
             lengths: lengths,

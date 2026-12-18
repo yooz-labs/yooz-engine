@@ -17,14 +17,16 @@ public struct STTClient: Sendable {
         audioSamples: [Float],
         language: STTLanguage = .english,
         mode: AudioMode = .normal,
-        context: STTContext? = nil
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
             mode: mode.rawValue,
             aligned: nil,
-            context: context
+            context: context,
+            biasingIntent: biasingIntent
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)
@@ -48,14 +50,16 @@ public struct STTClient: Sendable {
         audioSamples: [Float],
         language: STTLanguage = .english,
         mode: AudioMode = .normal,
-        context: STTContext? = nil
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
     ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
             mode: mode.rawValue,
             aligned: true,
-            context: context
+            context: context,
+            biasingIntent: biasingIntent
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)

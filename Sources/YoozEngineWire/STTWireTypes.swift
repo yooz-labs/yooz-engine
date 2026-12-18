@@ -304,6 +304,10 @@ public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible,
 /// means unset, and both are omitted on encode when `nil` so legacy
 /// clients/servers see byte-identical traffic.
 public struct BatchSTTRequest: Codable, Sendable, Equatable {
+    /// Explicit wire intent value opting an EN Parakeet TDT v3 final PTT batch
+    /// request into frozen Track C2.2 contextual biasing (DEC-301 / ENG-305).
+    public static let enPTTFinalBiasingIntent = "en_ptt_final"
+
     public let samples: [Float]
     public let language: String
     public let mode: String
@@ -313,7 +317,32 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
     /// Optional per-request contextual biasing metadata (engine#320).
     /// Omitted on the wire when `nil` for legacy JSON compatibility.
     public let context: STTContext?
+    /// Optional explicit contextual-biasing intent (`"en_ptt_final"` for EN
+    /// Parakeet TDT v3 final PTT batch opt-in; DEC-301 / ENG-305). Nil unless
+    /// the caller explicitly opts in; omitted on encode when `nil` so legacy
+    /// wire payloads stay byte-identical. Absent or unknown values take the
+    /// unbiased path.
+    public let biasingIntent: String?
 
+    public init(
+        samples: [Float],
+        language: String = "en",
+        mode: String = "normal",
+        aligned: Bool? = nil,
+        context: STTContext? = nil,
+        biasingIntent: String?
+    ) {
+        self.samples = samples
+        self.language = language
+        self.mode = mode
+        self.aligned = aligned
+        self.context = context
+        self.biasingIntent = biasingIntent
+    }
+
+    /// Source-compatible forwarding overload preserving the ENG-201
+    /// 5-argument initializer signature for typed function references and
+    /// callers that omit `biasingIntent`.
     public init(
         samples: [Float],
         language: String = "en",
@@ -321,16 +350,19 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         aligned: Bool? = nil,
         context: STTContext?
     ) {
-        self.samples = samples
-        self.language = language
-        self.mode = mode
-        self.aligned = aligned
-        self.context = context
+        self.init(
+            samples: samples,
+            language: language,
+            mode: mode,
+            aligned: aligned,
+            context: context,
+            biasingIntent: nil
+        )
     }
 
     /// Source-compatible forwarding overload preserving the pre-ENG-201
     /// initializer signature for typed function references and callers that
-    /// omit `context`.
+    /// omit `context` and `biasingIntent`.
     public init(
         samples: [Float],
         language: String = "en",
@@ -342,12 +374,13 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
             language: language,
             mode: mode,
             aligned: aligned,
-            context: nil
+            context: nil,
+            biasingIntent: nil
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case samples, language, mode, aligned, context
+        case samples, language, mode, aligned, context, biasingIntent
     }
 
     public init(from decoder: Decoder) throws {
@@ -357,6 +390,7 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
         self.aligned = try container.decodeIfPresent(Bool.self, forKey: .aligned)
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+        self.biasingIntent = try container.decodeIfPresent(String.self, forKey: .biasingIntent)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -366,6 +400,7 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         try container.encode(mode, forKey: .mode)
         try container.encodeIfPresent(aligned, forKey: .aligned)
         try container.encodeIfPresent(context, forKey: .context)
+        try container.encodeIfPresent(biasingIntent, forKey: .biasingIntent)
     }
 }
 

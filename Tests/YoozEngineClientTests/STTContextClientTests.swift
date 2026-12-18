@@ -139,6 +139,48 @@ final class STTContextClientTests: XCTestCase {
             JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]
         )
         XCTAssertNil(thirdJSON["context"], "Nil STTContext must be omitted on encode")
+        XCTAssertNil(thirdJSON["biasingIntent"], "Nil biasingIntent must be omitted on encode")
+    }
+
+    func testSTTClientBatchForwardsBiasingIntentAndOmitsWhenNil() async throws {
+        let spy = ContextSpyTransport()
+        let client = YoozEngineClient(transport: spy)
+        let ctx = STTContext(hotwords: ["NEMAR"], domainHint: "neuroscience", sessionGeneration: 7)
+
+        _ = try await client.stt.transcribe(
+            audioSamples: [0.1, -0.2],
+            language: .english,
+            mode: .normal,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+        )
+        _ = try await client.stt.batchTranscribeAligned(
+            audioSamples: [0.3],
+            language: .english,
+            mode: .normal,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+        )
+        _ = try await client.stt.batchTranscribeAligned(
+            audioSamples: [0.4],
+            language: .english,
+            mode: .normal,
+            context: ctx
+        )
+
+        XCTAssertEqual(spy.posts.count, 3)
+        let first = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[0].body)
+        XCTAssertEqual(first.biasingIntent, "en_ptt_final")
+        XCTAssertNil(first.aligned)
+
+        let second = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[1].body)
+        XCTAssertEqual(second.biasingIntent, "en_ptt_final")
+        XCTAssertEqual(second.aligned, true)
+
+        let thirdJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]
+        )
+        XCTAssertNil(thirdJSON["biasingIntent"], "Omitted biasingIntent must not appear on wire")
     }
 
     // MARK: - External EngineTransport source-compatibility fallback

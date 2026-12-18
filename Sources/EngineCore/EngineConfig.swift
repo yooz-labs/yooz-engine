@@ -437,4 +437,93 @@ public enum EngineConfig {
     public static var modelSelectionFileURL: URL {
         stateDirectory.appendingPathComponent("model-selection.json")
     }
+
+    // MARK: - ASR contextual biasing kill-switches (DEC-301 / ENG-305)
+
+    /// Compiled CP3 default for second-pass span rescoring (Track C0).
+    /// Remains strictly `false` in packaged CP3; `YOOZ_SECOND_PASS_RESCORING_ENABLED=0`
+    /// provides an explicit off override.
+    public static let defaultSecondPassRescoringEnabled = false
+
+    /// Compiled CP3 default for Qwen3-ASR contextual prompt conditioning (Track C1).
+    /// Remains strictly `false` in packaged CP3; `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0`
+    /// provides an explicit off override.
+    public static let defaultQwenContextPromptingEnabled = false
+
+    /// Returns `true` when `YOOZ_ASR_BIASING_ENABLED` explicitly vetoes ASR
+    /// contextual biasing in the engine process (`"0"`, `"false"`, `"no"`, `"off"`).
+    ///
+    /// Environment enablement alone (`"1"`, `"true"`, etc.) never authorizes a
+    /// request — explicit per-request `biasingIntent` opt-in is always required.
+    public static func isASRBiasingVetoed(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment["YOOZ_ASR_BIASING_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !raw.isEmpty
+        else {
+            return false
+        }
+        switch raw {
+        case "0", "false", "no", "off":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns `true` when `YOOZ_PARAKEET_BIASING_MODE` explicitly vetoes live
+    /// C2.2 opt-in in the engine process.
+    ///
+    /// - Unset or empty: does not veto opt-in (request opt-in governs).
+    /// - `"c2_2"` / `"c2.2"` / `"beam"` / `"completion_reward_beam"`: does not
+    ///   veto opt-in (and cannot authorize requests without explicit intent).
+    /// - `"off"`, `"0"`, `"false"`, `"c2_1"` (bench-only comparator), or any
+    ///   unknown explicit mode value: normalizes to `.off` and vetoes opt-in.
+    public static func isParakeetBiasingModeVetoed(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment["YOOZ_PARAKEET_BIASING_MODE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !raw.isEmpty
+        else {
+            return false
+        }
+        switch raw {
+        case "c2_2", "c2.2", "beam", "completion_reward_beam":
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Effective packaged-CP3 `secondPassRescoringEnabled` flag. Strictly `false`
+    /// in packaged CP3; honors `YOOZ_SECOND_PASS_RESCORING_ENABLED=0` off override.
+    public static func secondPassRescoringEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if let raw = environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            ["0", "false", "no", "off"].contains(raw) {
+            return false
+        }
+        return defaultSecondPassRescoringEnabled
+    }
+
+    /// Effective packaged-CP3 `qwenContextPromptingEnabled` flag. Strictly `false`
+    /// in packaged CP3; honors `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    public static func qwenContextPromptingEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if let raw = environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            ["0", "false", "no", "off"].contains(raw) {
+            return false
+        }
+        return defaultQwenContextPromptingEnabled
+    }
 }

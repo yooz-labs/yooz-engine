@@ -189,7 +189,8 @@ final class STTContextTransportTests: XCTestCase {
             audioSamples: [0.1, 0.2, 0.3],
             language: .english,
             mode: .normal,
-            context: ctx1
+            context: ctx1,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
         )
         XCTAssertEqual(batchResult.text, "ok-en")
         XCTAssertNil(batchResult.tokens)
@@ -203,25 +204,48 @@ final class STTContextTransportTests: XCTestCase {
         XCTAssertEqual(alignedResult.text, "ok-en")
         XCTAssertEqual(alignedResult.tokens, [])
 
+        let unknownIntentSecret = "SECRET_UNKNOWN_INTENT_4421"
+        let thirdResult = try await xpcClient.stt.batchTranscribeAligned(
+            audioSamples: [0.6],
+            language: .french,
+            mode: .normal,
+            context: ctx1,
+            biasingIntent: unknownIntentSecret
+        )
+        XCTAssertEqual(thirdResult.text, "ok-fr")
+
         let observed = await observer.calls
-        XCTAssertEqual(observed.count, 2)
+        XCTAssertEqual(observed.count, 3)
         XCTAssertEqual(observed[0].context?.hotwords, [secretWordA, secretWordB])
         XCTAssertEqual(observed[0].context?.domainHint, secretDomain)
         XCTAssertEqual(observed[0].context?.sessionGeneration, 11)
+        XCTAssertEqual(observed[0].biasingIntent, "en_ptt_final")
         XCTAssertFalse(observed[0].aligned)
         XCTAssertNil(observed[1].context, "Second batch with nil context must not inherit first batch context")
+        XCTAssertNil(observed[1].biasingIntent, "Second batch with nil intent must not inherit first batch intent")
         XCTAssertTrue(observed[1].aligned)
+        XCTAssertEqual(observed[2].language, .french)
+        XCTAssertEqual(observed[2].biasingIntent, unknownIntentSecret)
 
         // Verify zero-log redaction across both XPCServiceHandler and InProcessTransport.
         let capturedLogs = logs.snapshot()
         XCTAssertTrue(
-            capturedLogs.contains { $0.contains("stt.batch.enter") && $0.contains("STTContext(hotwords: 2, gen: 11)") },
-            "Expected redacted batch enter log with hotword count + generation, got: \(capturedLogs)"
+            capturedLogs.contains {
+                $0.contains("stt.batch.enter")
+                    && $0.contains("intent=en_ptt_final")
+                    && $0.contains("STTContext(hotwords: 2, gen: 11)")
+            },
+            "Expected redacted batch enter log with intent + hotword count + generation, got: \(capturedLogs)"
+        )
+        XCTAssertTrue(
+            capturedLogs.contains { $0.contains("stt.batch.enter") && $0.contains("intent=other") },
+            "Expected unknown intent to log as bounded tag 'other', got: \(capturedLogs)"
         )
         for line in capturedLogs {
             XCTAssertFalse(line.contains(secretWordA), "Log leaked hotword A: \(line)")
             XCTAssertFalse(line.contains(secretWordB), "Log leaked hotword B: \(line)")
             XCTAssertFalse(line.contains(secretDomain), "Log leaked domainHint: \(line)")
+            XCTAssertFalse(line.contains(unknownIntentSecret), "Log leaked unknown biasingIntent: \(line)")
         }
     }
 

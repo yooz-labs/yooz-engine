@@ -7,8 +7,14 @@ import Darwin
 import EngineCore
 import Foundation
 import MLX
+import MLXNN
+#if canImport(Qwen3ASR)
+import Qwen3ASR
+#endif
 @testable import STTModule
 import XCTest
+import YoozEngineClient
+@testable import YoozEngineInProcess
 
 final class ParakeetTDTBiasingTests: XCTestCase {
 
@@ -778,6 +784,39 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             )
             XCTAssertEqual(c22On.mode, .completionRewardBeam)
             XCTAssertTrue(c22On.biasingActive)
+
+            // Verify GPU/MLX sparse joint evaluation matches dense evaluateJointLogProbs numerically.
+            let evalInstance = MLXTDTStepEvaluator(
+                features: features,
+                maxLength: 4,
+                blankToken: vocab.count,
+                durations: [0, 1, 2, 3, 4],
+                maxSymbols: 5,
+                timeToSeconds: 0.08,
+                decoder: predictNet,
+                joint: jointNet
+            )
+            let s0 = evalInstance.initialPredictorState()
+            let s1 = evalInstance.advancePredictor(from: s0, emittedToken: 13)
+            let queried = [13, 14, 15, 24]
+            let dense = evalInstance.evaluateJointLogProbs(frame: 0, states: [s0, s1])
+            let sparse = evalInstance.evaluateJointSparse(
+                frame: 0,
+                states: [s0, s1],
+                queriedTokenIDs: queried,
+                topK: 4
+            )
+            XCTAssertEqual(dense.count, sparse.count)
+            for idx in 0..<dense.count {
+                XCTAssertEqual(sparse[idx].blankLogProb, dense[idx].tokenLogProbs[vocab.count], accuracy: 1e-4)
+                let topK = ParakeetTDTBiasingAlgorithms.topKIndices(dense[idx].tokenLogProbs, limit: vocab.count, k: 4)
+                XCTAssertEqual(sparse[idx].topNonBlankToken, topK[0].index)
+                XCTAssertEqual(sparse[idx].topNonBlankLogProb, topK[0].value, accuracy: 1e-4)
+                XCTAssertEqual(sparse[idx].topKThresholdLogProb, topK[3].value, accuracy: 1e-4)
+                for (qIdx, tokID) in queried.enumerated() {
+                    XCTAssertEqual(sparse[idx].queriedTokenLogProbs[qIdx], dense[idx].tokenLogProbs[tokID], accuracy: 1e-4)
+                }
+            }
         }
     }
 
@@ -1250,6 +1289,743 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertEqual(tok.decodeNormalized(tokens: res.tokens.map(\.id)), "cat u1")
         XCTAssertEqual(res.winningBiasingScore, 1.5, accuracy: 1e-4)
         XCTAssertEqual(res.completedBiasedTokens, 1)
+    }
+
+    // MARK: - 14. engine#332 Fix 1: SentencePiece nmt_nfkc Across Removed Controls
+
+    func testEngine332SentencePieceNmtNFKCAcrossRemovedControls() throws {
+        // Synthetic vocab reproducing the exact Parakeet token IDs for `cafe\u{0001}\u{0301}`:
+        // 0 = <unk>, 298 = ▁c, 1389 = af, 7864 = e, 7906 = é (plus filler slots).
+        var fixtureVocab = [String](repeating: "", count: 7910)
+        fixtureVocab[0] = "<unk>"
+        fixtureVocab[298] = "▁c"
+        fixtureVocab[1389] = "af"
+        fixtureVocab[7864] = "e"
+        fixtureVocab[7906] = "é"
+        fixtureVocab[7865] = "c"
+        fixtureVocab[7866] = "a"
+        fixtureVocab[7867] = "f"
+        fixtureVocab[7868] = "▁"
+        let fixtureTok = Tokenizer(vocabulary: fixtureVocab)
+
+        // Removed NMT control U+0001 must NOT allow following combining acute U+0301 to compose with `e`.
+        XCTAssertEqual(fixtureTok.encode("cafe\u{0001}\u{0301}"), [298, 1389, 7864, 0])
+        // Without a removed control in between, `e` + U+0301 still NFKC-composes to `é` (7906).
+        XCTAssertEqual(fixtureTok.encode("cafe\u{0301}"), [298, 1389, 7906])
+        XCTAssertNil(fixtureTok.encodeStrict("cafe\u{0001}\u{0301}"))
+
+        // Also assert directly against the shipped Parakeet 8192-vocab when cached locally.
+        if let dir = Self.resolveCachedParakeetDir() {
+            let cfgURL = URL(fileURLWithPath: dir).appendingPathComponent("config.json")
+            let cfg = try NeMoConfigParser.parse(from: cfgURL)
+            let realTok = Tokenizer(vocabulary: cfg.joint.vocabulary)
+            XCTAssertEqual(realTok.encode("cafe\u{0001}\u{0301}"), [298, 1389, 7864, 0])
+            XCTAssertEqual(realTok.encode("cafe\u{0301}"), [298, 1389, 7906])
+        }
+    }
+
+    // MARK: - 15. engine#332 Fix 2: Word-Internal Apostrophe Boundary Guard (`can` vs `can't`)
+
+    func testEngine332WordInternalApostropheDefersCompletionAndBlocksCanInCant() {
+        // Mirrors Parakeet's real contraction segmentation: `can't` = [`▁can`, `'`, `t`].
+        let vocab: [String] = [
+            "<unk>",  // 0
+            "▁can",   // 1
+            "'",      // 2 (bare non-word-start apostrophe)
+            "t",      // 3 (non-boundary contraction suffix)
+            "▁ban",   // 4
+            "▁to",    // 5 (word-start boundary)
+            ".",      // 6 (punctuation boundary)
+            "▁'",     // 7 (word-start apostrophe: definite boundary)
+            "▁",      // 8
+            "▁c", "▁ca", "c", "a", "n",
+        ]
+        let tok = Tokenizer(vocabulary: vocab)
+        let blank = vocab.count
+        XCTAssertTrue(tok.isBareApostrophe(token: 2))
+        XCTAssertFalse(tok.isTrailingWordBoundary(token: 2))
+        XCTAssertFalse(tok.isBareApostrophe(token: 7))
+        XCTAssertTrue(tok.isTrailingWordBoundary(token: 7))
+
+        let cfg = ParakeetBiasingConfig(
+            mode: .completionRewardBeam,
+            beamWidth: 4,
+            topKNonBlank: 8,
+            completionLambda: 2.0,
+            potentialBeta: 1.0,
+            beamMaxBlankMargin: 3.0,
+            beamMaxTokenMargin: 4.0,
+            maxAcousticDropPerBiasedToken: 3.0
+        )
+        let automaton = ParakeetBiasingAutomaton(hotwords: ["can"], tokenizer: tok, config: cfg)
+        XCTAssertEqual(tok.encodeStrict("can"), [1])
+
+        // 15a. Automaton-level: `can't` = [▁can, ', t] must yield EXACT 0.0 net delta and 0 completed tokens.
+        var state = 0
+        var netDelta: Float = 0
+        var completed = 0
+        for id in [1, 2, 3] {
+            let tr = automaton.step(from: state, token: id)
+            netDelta += tr.delta
+            completed += tr.completedTokens
+            state = tr.nextState
+        }
+        let eosTr = automaton.eosTransition(for: state)
+        netDelta += eosTr.delta
+        completed += eosTr.completedTokens
+        XCTAssertEqual(netDelta, 0.0, accuracy: 1e-5, "`can` must never complete inside `can't`")
+        XCTAssertEqual(completed, 0)
+
+        // 15b. Closing single quote `'can' to` ([▁can, ', ▁to]) and `'can'<EOS>` DO confirm `can` (+lambda).
+        let q1 = automaton.step(from: 0, token: 1)
+        let q2 = automaton.step(from: q1.nextState, token: 2)
+        XCTAssertEqual(q2.completedTokens, 0, "Bare apostrophe must defer, not immediately confirm")
+        let q3 = automaton.step(from: q2.nextState, token: 5)
+        XCTAssertEqual(q1.delta + q2.delta + q3.delta, 2.0, accuracy: 1e-5)
+        XCTAssertEqual(q3.completedTokens, 1)
+
+        let qEOS = automaton.eosTransition(for: q2.nextState)
+        XCTAssertEqual(q1.delta + q2.delta + qEOS.delta, 2.0, accuracy: 1e-5)
+        XCTAssertEqual(qEOS.completedTokens, 1)
+
+        // 15c. Decoder-level: speaker says `ban't` ([▁ban, ', t]) with `▁can` trailing by -0.4.
+        // Without the apostrophe guard, `can` would confirm on `'` and corrupt `ban't` -> `can't`.
+        let bantEval = SyntheticTDTStepEvaluator(
+            maxLength: 3,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            switch frame {
+            case 0:
+                logits[4] = 5.0 // ▁ban (true unbiased token)
+                logits[1] = 4.6 // ▁can (hotword trailing by -0.4)
+            case 1:
+                logits[2] = 6.0 // '
+            default:
+                logits[3] = 6.0 // t
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let bantRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: bantEval,
+            tokenizer: tok,
+            automaton: automaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: bantRes.tokens.map(\.id)), "ban't")
+        XCTAssertEqual(bantRes.completedBiasedTokens, 0)
+        XCTAssertEqual(bantRes.winningBiasingScore, 0.0, accuracy: 1e-5)
+
+        // 15d. Direct `can't` speech produces `can't` with 0 biased reward (no false credit).
+        let cantEval = SyntheticTDTStepEvaluator(
+            maxLength: 3,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            logits[frame == 0 ? 1 : (frame == 1 ? 2 : 3)] = 6.0
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let cantRes = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+            evaluator: cantEval,
+            tokenizer: tok,
+            automaton: automaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: cantRes.tokens.map(\.id)), "can't")
+        XCTAssertEqual(cantRes.completedBiasedTokens, 0)
+        XCTAssertEqual(cantRes.winningBiasingScore, 0.0, accuracy: 1e-5)
+    }
+
+    // MARK: - 16. engine#332 Fix 3: C2.1 Greedy Completed-Leaf Root Reset (`New York` / `York City`)
+
+    func testEngine332C21GreedyCompletedLeafResetsToRootNewYorkYorkCity() {
+        let vocab: [String] = [
+            "<unk>",  // 0
+            "▁New",   // 1
+            "▁York",  // 2
+            "▁City",  // 3
+            "▁Times", // 4
+            "▁",      // 5
+            "▁N", "▁Ne", "▁Y", "▁Yo", "rk", "▁C", "▁Ci", "▁Cit",
+            "N", "e", "w", "Y", "o", "r", "k", "C", "i", "t", "y",
+        ]
+        let tok = Tokenizer(vocabulary: vocab)
+        let blank = vocab.count
+        let cfg = ParakeetBiasingConfig(
+            mode: .blankGuardedGreedy,
+            greedyBoost: 1.5,
+            greedyMaxBlankMargin: 2.0,
+            greedyMaxTopTokenMargin: 2.5,
+            greedyMaxCandidateRank: 8
+        )
+        let automaton = ParakeetBiasingAutomaton(
+            hotwords: ["New York", "York City"],
+            tokenizer: tok,
+            config: cfg
+        )
+        XCTAssertEqual(tok.encodeStrict("New York"), [1, 2])
+        XCTAssertEqual(tok.encodeStrict("York City"), [2, 3])
+
+        // Speaker says "New York Times", with "▁City" trailing "▁Times" by -0.8.
+        // After completing leaf "New York" ([1, 2]), C2.1 MUST reset to root 0 so
+        // failure link -> "▁York" does NOT expose "▁City" and chain into "New York City".
+        let nyTimesEval = SyntheticTDTStepEvaluator(
+            maxLength: 3,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            switch frame {
+            case 0:
+                logits[1] = 6.0 // ▁New
+            case 1:
+                logits[2] = 6.0 // ▁York (completes leaf "New York")
+            default:
+                logits[4] = 5.0 // ▁Times (true spoken word)
+                logits[3] = 4.2 // ▁City (must NOT be boosted after completed leaf!)
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let nyTimesRes = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
+            evaluator: nyTimesEval,
+            tokenizer: tok,
+            automaton: automaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: nyTimesRes.tokens.map(\.id)), "New York Times")
+
+        // Sanity: starting directly with "York City" from root 0 still boosts "▁City" as expected.
+        let ycEval = SyntheticTDTStepEvaluator(
+            maxLength: 2,
+            blankToken: blank,
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10,
+            timeToSeconds: 0.08
+        ) { frame, _ in
+            var logits = [Float](repeating: -10.0, count: blank + 1)
+            logits[blank] = -2.0
+            if frame == 0 {
+                logits[2] = 6.0 // ▁York
+            } else {
+                logits[4] = 5.0 // ▁Times
+                logits[3] = 4.2 // ▁City (boosted +1.5 -> 5.7 > 5.0)
+            }
+            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
+        }
+        let ycRes = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
+            evaluator: ycEval,
+            tokenizer: tok,
+            automaton: automaton,
+            config: cfg,
+            audioRMS: 0.05
+        )
+        XCTAssertEqual(tok.decodeNormalized(tokens: ycRes.tokens.map(\.id)), "York City")
+    }
+
+    // MARK: - 17. ENG-305 Frozen C2.2 Parameters, Kill-Switches, & Per-Backend Eligibility
+
+    func testENG305FrozenC22ConfigKillSwitchesAndPerBackendEligibility() async {
+        // Default mode stays .off.
+        XCTAssertEqual(ParakeetBiasingConfig.defaultMode, .off)
+        XCTAssertEqual(ParakeetBiasingConfig().mode, .off)
+
+        // Frozen CP3 C2.2 parameters match ENG-304 verbatim.
+        let frozen = ParakeetBiasingConfig.frozenProductionC22
+        XCTAssertEqual(frozen.mode, .completionRewardBeam)
+        XCTAssertEqual(frozen.beamWidth, 6)
+        XCTAssertEqual(frozen.topKNonBlank, 32)
+        XCTAssertEqual(frozen.completionLambda, 2.4, accuracy: 1e-6)
+        XCTAssertEqual(frozen.potentialBeta, 1.2, accuracy: 1e-6)
+        XCTAssertEqual(frozen.beamMaxBlankMargin, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(frozen.beamMaxTokenMargin, 6.5, accuracy: 1e-6)
+        XCTAssertEqual(frozen.maxAcousticDropPerBiasedToken, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(frozen.topKDurations, 2)
+        XCTAssertEqual(frozen.secondDurationMargin, 1.5, accuracy: 1e-6)
+        XCTAssertTrue(frozen.includeNaturalCaseVariants)
+        XCTAssertEqual(frozen.silenceRMSThreshold, 0.0005, accuracy: 1e-6)
+
+        // Packaged CP3 keeps C0 second-pass and C1 Qwen prompting strictly off,
+        // including under explicit =0 overrides.
+        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: [:]))
+        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]))
+        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "1"]))
+        XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: [:]))
+        XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]))
+        XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "1"]))
+        #if canImport(Qwen3ASR)
+        let qwenEnabled = await Qwen3ASRBackend.shared.qwenContextPromptingEnabled
+        XCTAssertFalse(qwenEnabled)
+        #endif
+
+        // Unknown explicit YOOZ_PARAKEET_BIASING_MODE normalizes to .off and vetoes live opt-in.
+        XCTAssertEqual(ParakeetBiasingConfig.fromEnvironment(["YOOZ_PARAKEET_BIASING_MODE": "bogus_mode"]).mode, .off)
+        XCTAssertEqual(
+            ParakeetBiasingConfig.fromEnvironment([
+                "YOOZ_PARAKEET_BIASING_MODE": "c2_2",
+                "YOOZ_ASR_BIASING_ENABLED": "0",
+            ]).mode,
+            .off
+        )
+
+        let canaryCtx = STTContext(hotwords: ["NEMAR"], domainHint: "neuroscience", sessionGeneration: 1)
+        let speechPCM = [Float](repeating: 0.05, count: 16_000)
+        let silencePCM = [Float](repeating: 0.0, count: 16_000)
+
+        // Authorized path: Parakeet + EN + explicit en_ptt_final + nonempty context + speech audio.
+        XCTAssertTrue(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .english,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+                environment: [:]
+            )
+        )
+        let resolved = YoozSTTEngine.resolveParakeetBatchBiasing(
+            backend: .parakeet,
+            language: .english,
+            samples: speechPCM,
+            context: canaryCtx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+            environment: [
+                // Tuning overrides in env must NOT alter frozen CP3 parameters.
+                "YOOZ_PARAKEET_BEAM_WIDTH": "2",
+                "YOOZ_PARAKEET_COMPLETION_LAMBDA": "9.9",
+            ]
+        )
+        XCTAssertEqual(resolved?.config, ParakeetBiasingConfig.frozenProductionC22)
+        XCTAssertEqual(resolved?.context.hotwords, ["NEMAR"])
+
+        // Environment enablement alone CANNOT authorize a request without explicit intent.
+        let enableEnv = ["YOOZ_ASR_BIASING_ENABLED": "1", "YOOZ_PARAKEET_BIASING_MODE": "c2_2"]
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .english, context: canaryCtx, biasingIntent: nil, environment: enableEnv
+            )
+        )
+        XCTAssertNil(
+            YoozSTTEngine.resolveParakeetBatchBiasing(
+                backend: .parakeet, language: .english, samples: speechPCM,
+                context: canaryCtx, biasingIntent: nil, environment: enableEnv
+            )
+        )
+
+        // Kill-switch vetoes: YOOZ_PARAKEET_BIASING_MODE=off / c2_1 / unknown, YOOZ_ASR_BIASING_ENABLED=0.
+        for vetoEnv in [
+            ["YOOZ_PARAKEET_BIASING_MODE": "off"],
+            ["YOOZ_PARAKEET_BIASING_MODE": "c2_1"],
+            ["YOOZ_PARAKEET_BIASING_MODE": "unknown_value"],
+            ["YOOZ_ASR_BIASING_ENABLED": "0"],
+            ["YOOZ_ASR_BIASING_ENABLED": "false"],
+        ] {
+            XCTAssertFalse(
+                STTBackendID.parakeet.asrBiasingEnabled(
+                    language: .english,
+                    context: canaryCtx,
+                    biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+                    environment: vetoEnv
+                ),
+                "Expected veto for env \(vetoEnv)"
+            )
+        }
+
+        // Absent/unknown intent, mismatched backend, mismatched language, empty context, and silence -> unbiased (nil).
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .english, context: canaryCtx, biasingIntent: "toggle", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.fastConformer.asrBiasingEnabled(
+                language: .english, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.appleSTT.asrBiasingEnabled(
+                language: .english, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.qwen3ASRPreview.asrBiasingEnabled(
+                language: .english, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .arabic, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .persian, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .french, context: canaryCtx, biasingIntent: "en_ptt_final", environment: [:]
+            )
+        )
+        XCTAssertFalse(
+            STTBackendID.parakeet.asrBiasingEnabled(
+                language: .english,
+                context: STTContext(hotwords: ["   ", "\n"]),
+                biasingIntent: "en_ptt_final",
+                environment: [:]
+            )
+        )
+        XCTAssertNil(
+            YoozSTTEngine.resolveParakeetBatchBiasing(
+                backend: .parakeet,
+                language: .english,
+                samples: silencePCM,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+                environment: [:]
+            )
+        )
+        XCTAssertNil(
+            YoozSTTEngine.resolveParakeetBatchBiasing(
+                backend: .parakeet,
+                language: .english,
+                samples: [],
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+                environment: [:]
+            )
+        )
+    }
+
+    // MARK: - 18. ENG-305 End-to-End Canary Activation, Disabling, Stale Context, Parity & Streams Off C2.2
+
+    /// Builds a deterministic tiny CPU-safe `ParakeetModel` whose joint output bias
+    /// prefers unbiased token 20 (`▁to`) over canary hotword token 24 (`▁Yooz`) by +0.5,
+    /// with duration index 4 (`d = 4`) dominant, so:
+    /// - Unbiased decode & `StreamingTranscriber` emit only `"to"` tokens with zero
+    ///   tokenizer encoding-table allocation;
+    /// - Authorized C2.2 (`completionLambda = 2.4 > 0.5`) genuinely activates and switches
+    ///   the emitted transcript to `"Yooz"` tokens through the real `ParakeetModel` ->
+    ///   `YoozSTTEngine` -> `InProcessTransport` -> `XPCTransport` -> `YoozEngineClient` stack.
+    private static func makeDeterministicCanaryParakeetModelOnCPU() throws -> ParakeetModel {
+        let vocab = Self.miniVocab
+        let preprocessCfg = PreprocessConfig(
+            sampleRate: 16_000,
+            normalize: "per_feature",
+            windowSize: 0.025,
+            windowStride: 0.01,
+            window: "hann",
+            features: 8,
+            nFft: 512,
+            dither: 0.0,
+            padTo: 0,
+            padValue: 0.0,
+            preemph: 0.97
+        )
+        let encoderCfg = ConformerConfig(
+            featIn: 8,
+            nLayers: 1,
+            dModel: 8,
+            nHeads: 2,
+            ffExpansionFactor: 2,
+            subsamplingFactor: 4,
+            selfAttentionModel: "rel_pos",
+            subsampling: "dw_striding",
+            convKernelSize: 3,
+            subsamplingConvChannels: 8,
+            posEmbMaxLen: 256,
+            causalDownsampling: false,
+            useBias: true,
+            xscaling: false,
+            subsamplingConvChunkingFactor: 1
+        )
+        let predCfg = PredictConfig(
+            vocabSize: vocab.count,
+            predHidden: 8,
+            rnnHiddenSize: 8,
+            predRnnLayers: 1,
+            blankAsLastToken: true
+        )
+        let jointCfg = JointConfig(
+            encoderHidden: 8,
+            predHidden: 8,
+            jointHidden: 8,
+            numClasses: vocab.count,
+            numExtraOutputs: 5,
+            activation: "relu",
+            vocabulary: vocab
+        )
+        let decodingCfg = TDTDecodingConfig(
+            modelType: "tdt",
+            durations: [0, 1, 2, 3, 4],
+            maxSymbols: 10
+        )
+        let modelCfg = ParakeetTDTConfig(
+            preprocessor: preprocessCfg,
+            encoder: encoderCfg,
+            decoder: predCfg,
+            joint: jointCfg,
+            decoding: decodingCfg
+        )
+        let model = ParakeetModel(config: modelCfg)
+
+        // Pin `joint.out` to deterministic logits: token 20 ("▁to") = +5.0,
+        // canary token 24 ("▁Yooz") = +4.5, blank = -2.0, duration[4] (d=4) = +5.0.
+        let totalOut = vocab.count + 1 + 5
+        var bias = [Float](repeating: -10.0, count: totalOut)
+        bias[20] = 5.0          // ▁to (unbiased argmax)
+        bias[24] = 4.5          // ▁Yooz (canary hotword, trailing by -0.5)
+        bias[vocab.count] = -2.0 // blank
+        bias[vocab.count + 1 + 4] = 5.0 // duration index 4 (d = 4 frames)
+
+        let zeroWeight = MLXArray.zeros([totalOut, jointCfg.jointHidden], dtype: .float32)
+        let biasArray = MLXArray(bias)
+        let params = ModuleParameters.unflattened([
+            "joint.out.weight": zeroWeight,
+            "joint.out.bias": biasArray,
+        ])
+        try model.update(parameters: params, verify: .none)
+        eval(model)
+        return model
+    }
+
+    func testENG305CanaryActivationDisablingStaleContextXPCAndStreamsOffC22() async throws {
+        // Keep the entire deterministic MLX pass on CPU so `swift test` runs
+        // without requiring Metal's `default.metallib`.
+        let model = try Device.withDefaultDevice(.cpu) {
+            try Self.makeDeterministicCanaryParakeetModelOnCPU()
+        }
+        XCTAssertFalse(model.tokenizer.hasInitializedEncodingTables)
+
+        // 0.3s synthetic spoken-level tone (RMS ~ 0.1 >> 0.0005) and 0.3s digital silence.
+        let speechPCM: [Float] = (0..<4_800).map { i in
+            0.15 * sin(Float(i) * 0.1)
+        }
+        let silencePCM = [Float](repeating: 0.0, count: 4_800)
+        let canaryCtx = STTContext(hotwords: ["Yooz"], domainHint: "product", sessionGeneration: 77)
+
+        // 18a. StreamingTranscriber NEVER invokes C2.2 even when env vars are set!
+        setenv("YOOZ_PARAKEET_BIASING_MODE", "c2_2", 1)
+        setenv("YOOZ_ASR_BIASING_ENABLED", "1", 1)
+        defer {
+            unsetenv("YOOZ_PARAKEET_BIASING_MODE")
+            unsetenv("YOOZ_ASR_BIASING_ENABLED")
+        }
+
+        let streamFinal: STTModule.TranscriptionResult = Device.withDefaultDevice(.cpu) {
+            let stream = StreamingTranscriber(
+                model: model,
+                contextSize: (4, 4),
+                minChunkDuration: 0.1,
+                partialEmissionInterval: 0.0
+            )
+            _ = stream.addAudio(samples: speechPCM)
+            return stream.finalizeWithTimestamps()
+        }
+        XCTAssertFalse(streamFinal.tokens.isEmpty)
+        XCTAssertTrue(streamFinal.tokens.allSatisfy { $0.id == 20 }, "Stream must stay unbiased ('to'), got \(streamFinal.text)")
+        XCTAssertFalse(streamFinal.text.contains("Yooz"))
+        XCTAssertFalse(
+            model.tokenizer.hasInitializedEncodingTables,
+            "StreamingTranscriber must NEVER invoke C2.2 or initialize tokenizer encoding tables"
+        )
+
+        // 18b. Digital silence on tdtDecodeBiased short-circuits BEFORE building automaton / encoding tables.
+        let silRes: TDTBiasedDecodeResult = Device.withDefaultDevice(.cpu) {
+            let (feat, len) = model.encodeAudio(silencePCM)
+            return model.tdtDecodeBiased(
+                features: feat,
+                length: len,
+                context: ParakeetBiasingContext(hotwords: ["Yooz"], audioRMS: 0.0),
+                config: .frozenProductionC22
+            )
+        }
+        XCTAssertTrue(silRes.suppressedForSilence)
+        XCTAssertFalse(silRes.biasingActive)
+        XCTAssertTrue(silRes.usedUnbiasedFallback)
+        XCTAssertFalse(
+            model.tokenizer.hasInitializedEncodingTables,
+            "Silence must short-circuit before automaton/tokenizer table work"
+        )
+
+        // 18c. Full SDK -> XPCTransport -> XPCServiceHandler -> InProcessTransport -> YoozSTTEngine -> ParakeetModel
+        unsetenv("YOOZ_PARAKEET_BIASING_MODE")
+        unsetenv("YOOZ_ASR_BIASING_ENABLED")
+
+        let engine = YoozSTTEngine.shared
+        await engine.setBackend(.parakeet)
+        engine.installModelForTesting(model, language: .english)
+        defer { engine.installModelForTesting(nil, language: .english) }
+
+        let listener = NSXPCListener.anonymous()
+        let delegate = XPCServiceListenerDelegate {
+            XPCServiceHandler(transport: InProcessTransport())
+        }
+        listener.delegate = delegate
+        listener.resume()
+        defer { listener.invalidate() }
+
+        let xpcClient = YoozEngineClient(
+            transport: XPCTransport(connection: NSXPCConnection(listenerEndpoint: listener.endpoint))
+        )
+
+        // Run off-path EN + silence checks over XPC.
+        let (baselineUnbiased, noIntentRes, badIntentRes, silBatchRes) = try await Device.withDefaultDevice(.cpu) {
+            let baseline = try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: nil,
+                biasingIntent: nil
+            )
+            let noIntent = try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: nil
+            )
+            let badIntent = try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: "toggle_stream"
+            )
+            let silenceBatch = try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: silencePCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+            return (baseline, noIntent, badIntent, silenceBatch)
+        }
+
+        // Non-English language request over XPC (with the synthetic model active for French
+        // so start(language: .french) does not attempt a network/HF weight swap) takes the
+        // exact unbiased path without initializing biasing encoding tables.
+        engine.installModelForTesting(model, language: .french)
+        let frenchRes = try await Device.withDefaultDevice(.cpu) {
+            try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .french,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+        }
+        engine.installModelForTesting(model, language: .english)
+
+        // Exact off-path text + token parity AND zero biasing work before any authorized call!
+        XCTAssertFalse(baselineUnbiased.text.contains("Yooz"))
+        XCTAssertEqual(noIntentRes, baselineUnbiased)
+        XCTAssertEqual(badIntentRes, baselineUnbiased)
+        XCTAssertEqual(frenchRes.text, baselineUnbiased.text)
+        XCTAssertEqual(frenchRes.tokens, baselineUnbiased.tokens)
+        XCTAssertFalse(silencePCM.isEmpty)
+        XCTAssertFalse(silBatchRes.text.contains("Yooz"))
+        XCTAssertFalse(
+            model.tokenizer.hasInitializedEncodingTables,
+            "Off-path requests and silence must NOT initialize tokenizer encoding tables"
+        )
+
+        // Now send the SAME nonempty canary on the authorized EN PTT final path over XPC!
+        let (authorizedAligned, authorizedTextOnly) = try await Device.withDefaultDevice(.cpu) {
+            let aligned = try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+            let textOnly = try await xpcClient.stt.transcribe(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+            return (aligned, textOnly)
+        }
+        XCTAssertTrue(
+            authorizedAligned.text.contains("Yooz"),
+            "Authorized XPC EN PTT final request must activate C2.2 on canary, got '\(authorizedAligned.text)'"
+        )
+        XCTAssertEqual(authorizedTextOnly.text, authorizedAligned.text)
+        XCTAssertNil(authorizedTextOnly.tokens)
+        XCTAssertNotNil(authorizedAligned.tokens)
+        XCTAssertTrue(model.tokenizer.hasInitializedEncodingTables)
+
+        // Same canary disabled via YOOZ_PARAKEET_BIASING_MODE=off -> exact unbiased parity.
+        setenv("YOOZ_PARAKEET_BIASING_MODE", "off", 1)
+        let modeOffRes = try await Device.withDefaultDevice(.cpu) {
+            try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+        }
+        unsetenv("YOOZ_PARAKEET_BIASING_MODE")
+        XCTAssertEqual(modeOffRes, baselineUnbiased)
+
+        // Same canary disabled via YOOZ_ASR_BIASING_ENABLED=0 -> exact unbiased parity.
+        setenv("YOOZ_ASR_BIASING_ENABLED", "0", 1)
+        let globalOffRes = try await Device.withDefaultDevice(.cpu) {
+            try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: canaryCtx,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+        }
+        unsetenv("YOOZ_ASR_BIASING_ENABLED")
+        XCTAssertEqual(globalOffRes, baselineUnbiased)
+
+        // Stale/cleared context immediately after an authorized canary call -> exact unbiased parity (zero bleed).
+        let clearedAfterCanary = try await Device.withDefaultDevice(.cpu) {
+            try await xpcClient.stt.batchTranscribeAligned(
+                audioSamples: speechPCM,
+                language: .english,
+                mode: .normal,
+                context: nil,
+                biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+            )
+        }
+        XCTAssertEqual(clearedAfterCanary, baselineUnbiased)
+
+        // Streaming session opened over XPC with the same canary context NEVER invokes C2.2.
+        let xpcStreamResult: StreamingSTTResult? = try await Device.withDefaultDevice(.cpu) {
+            let xpcStream = try await xpcClient.stt.startStream(
+                language: .english,
+                mode: .normal,
+                context: canaryCtx
+            )
+            try await xpcStream.sendAudio(speechPCM)
+            xpcStream.close()
+            var last: StreamingSTTResult?
+            while let item = try await xpcStream.receive() {
+                last = item
+            }
+            return last
+        }
+        if let text = xpcStreamResult?.text {
+            XCTAssertFalse(text.contains("Yooz"), "XPC stream must never invoke C2.2 biasing, got '\(text)'")
+        }
     }
 
     // MARK: - Live Env-Gated Benchmark Runners (Skipped in Normal `swift test`)
@@ -1739,11 +2515,8 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let model = try ParakeetModel.fromDirectory(URL(fileURLWithPath: parakeetDir), dtype: .bfloat16)
         _ = model.transcribe([Float](repeating: 0, count: 16_000))
 
-        let baseCfg = ParakeetBiasingConfig.fromEnvironment(env)
         let variants: [(String, ParakeetBiasingMode)] = [
             ("parakeet_unbiased", .off),
-            ("parakeet_c2_1", .blankGuardedGreedy),
-            ("parakeet_c2_2", .completionRewardBeam),
         ]
 
         var records: [StreamingProbeUtterance] = []
@@ -1751,18 +2524,9 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let unmeasuredNote = "StreamingTranscriber probe observes finalized prefix strings only "
             + "and does not observe the downstream app paste consumer."
 
-        for (variantName, mode) in variants {
-            var cfg = baseCfg
-            cfg.mode = mode
-            model.biasingConfig = cfg
-
+        for (variantName, _) in variants {
             for row in rows {
                 let pcm = try Self.loadWAV16kMono(path: row.audio_path)
-                let cond = row.conditions["realistic_retrieved"]
-                let rms = ParakeetBiasingContext.computeAudioRMS(pcm)
-                model.activeBiasingContext = (mode == .off)
-                    ? nil
-                    : ParakeetBiasingContext(hotwords: cond?.hotwords ?? [], audioRMS: rms)
 
                 let transcriber = StreamingTranscriber(
                     model: model,
@@ -1816,9 +2580,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
                 )
             }
         }
-
-        model.biasingConfig = ParakeetBiasingConfig()
-        model.activeBiasingContext = nil
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

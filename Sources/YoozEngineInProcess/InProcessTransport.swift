@@ -554,23 +554,34 @@ public final class InProcessTransport: EngineTransport {
             languageCode: request.language,
             mode: mode,
             aligned: request.aligned == true,
-            context: request.context?.validated()
+            context: request.context?.validated(),
+            biasingIntent: request.biasingIntent
         )
     }
 
     /// Format the redacted `stt.batch.enter` forensic line. Uses
-    /// `STTContext.description` (counts and generation only) so raw hotwords
-    /// and `domainHint` can never appear in logs.
+    /// `STTContext.description` (counts and generation only) and a bounded
+    /// intent tag so raw hotwords, `domainHint`, or arbitrary caller strings
+    /// can never appear in logs.
     static func formatBatchEnterLogMessage(
         samplesCount: Int,
         mode: STTModule.AudioMode,
         languageCode: String,
         aligned: Bool,
-        context: STTContext?
+        context: STTContext?,
+        biasingIntent: String? = nil
     ) -> String {
         let redactedContext = context?.description ?? "none"
+        let intentTag: String
+        if let biasingIntent {
+            intentTag = biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent
+                ? BatchSTTRequest.enPTTFinalBiasingIntent
+                : "other"
+        } else {
+            intentTag = "none"
+        }
         return "stt.batch.enter samples=\(samplesCount) mode=\(mode.rawValue) "
-            + "language=\(languageCode) aligned=\(aligned) context=\(redactedContext)"
+            + "language=\(languageCode) aligned=\(aligned) intent=\(intentTag) context=\(redactedContext)"
     }
 
     /// Format the redacted `stt.stream.open` forensic line.
@@ -599,7 +610,8 @@ public final class InProcessTransport: EngineTransport {
             mode: mode,
             languageCode: arguments.languageCode,
             aligned: arguments.aligned,
-            context: arguments.context
+            context: arguments.context,
+            biasingIntent: arguments.biasingIntent
         )
         emitSTTLog(enterMessage)
         await batchContextObserver?(arguments)
@@ -658,7 +670,9 @@ public final class InProcessTransport: EngineTransport {
             let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
                 samples: arguments.samples,
                 mode: mode,
-                context: arguments.context
+                language: language,
+                context: arguments.context,
+                biasingIntent: arguments.biasingIntent
             )
             let tokens = result.tokens.map {
                 SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end)
@@ -680,7 +694,9 @@ public final class InProcessTransport: EngineTransport {
         let result = await YoozSTTEngine.shared.batchTranscribe(
             samples: arguments.samples,
             mode: mode,
-            context: arguments.context
+            language: language,
+            context: arguments.context,
+            biasingIntent: arguments.biasingIntent
         )
         let response = SDKTranscriptionResult(
             text: result.text,
@@ -1506,8 +1522,8 @@ public final class InProcessTransport: EngineTransport {
 
 }
 
-/// Fully-resolved arguments for one `/v1/stt/batch` call (ENG-202), built by
-/// `InProcessTransport.resolvedBatchSTTCallArguments(from:)`.
+/// Fully-resolved arguments for one `/v1/stt/batch` call (ENG-202 / ENG-305),
+/// built by `InProcessTransport.resolvedBatchSTTCallArguments(from:)`.
 struct BatchSTTCallArguments: Equatable, Sendable {
     let samples: [Float]
     let language: STTModule.STTLanguage
@@ -1515,6 +1531,7 @@ struct BatchSTTCallArguments: Equatable, Sendable {
     let mode: STTModule.AudioMode
     let aligned: Bool
     let context: STTContext?
+    let biasingIntent: String?
 }
 
 /// Fully-resolved arguments for one `/v1/touchup` call (engine#280 review

@@ -208,6 +208,32 @@ public struct TDTDecoder {
             )
         }
 
+        // Suppress biasing on digital silence BEFORE building the automaton or
+        // initializing SentencePiece encoding tables, taking the exact unbiased path.
+        if let audioRMS = context.audioRMS, audioRMS < config.silenceRMSThreshold {
+            let tokens = decode(
+                features: features,
+                lengths: lengths,
+                decoder: decoder,
+                joint: joint
+            )
+            return TDTBiasedDecodeResult(
+                tokens: tokens,
+                mode: config.mode,
+                suppressedForSilence: true,
+                biasingActive: false,
+                usedUnbiasedFallback: true,
+                winningLogProb: 0,
+                winningAcousticLogProb: 0,
+                winningBiasingScore: 0,
+                unbiasedLogProb: 0,
+                eosRefundApplied: 0,
+                completedBiasedTokens: 0,
+                boostedStepCount: 0,
+                totalSteps: 0
+            )
+        }
+
         let maxLength = Int(lengths[0].item(Int32.self))
         let blankToken = vocabulary.count
         let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)

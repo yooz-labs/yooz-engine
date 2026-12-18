@@ -2643,7 +2643,9 @@ final class APIServer: ObservableObject {
                         aligned = try await engine.batchTranscribeAligned(
                             samples: body.samples,
                             mode: mode,
-                            context: batchContext
+                            language: language,
+                            context: batchContext,
+                            biasingIntent: body.biasingIntent
                         )
                     } catch YoozSTTError.notReady {
                         // Distinguishable from silent-input 200s: callers
@@ -2712,7 +2714,11 @@ final class APIServer: ObservableObject {
                     ))
                 }
                 let result = await engine.batchTranscribe(
-                    samples: body.samples, mode: mode, context: batchContext
+                    samples: body.samples,
+                    mode: mode,
+                    language: language,
+                    context: batchContext,
+                    biasingIntent: body.biasingIntent
                 )
                 return try jsonResponse(YoozEngineWire.TranscriptionResult(
                     text: result.text,

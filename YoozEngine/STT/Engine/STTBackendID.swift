@@ -144,4 +144,35 @@ public enum STTBackendID: String, Codable, Sendable, CaseIterable {
             return [.english, .arabic, .persian]
         }
     }
+
+    // MARK: - Contextual biasing eligibility (DEC-301 / ENG-305)
+
+    /// Per-backend contextual biasing authorization check for CP3.
+    ///
+    /// Returns `true` ONLY when all of the following hold:
+    /// 1. Active backend is `.parakeet` (FastConformer AR/FA, Apple STT, and
+    ///    Qwen3-ASR Preview always take the unbiased path in CP3).
+    /// 2. Request language is `.english`.
+    /// 3. Request carries explicit `biasingIntent == "en_ptt_final"`.
+    /// 4. Engine-process kill-switches (`YOOZ_ASR_BIASING_ENABLED=0`,
+    ///    `YOOZ_PARAKEET_BIASING_MODE=off` / non-C2.2 / unknown) have not vetoed opt-in.
+    /// 5. Sanitized `context?.validated().hotwords` is non-empty.
+    ///
+    /// Environment enablement alone never authorizes biasing.
+    public func asrBiasingEnabled(
+        language: STTLanguage,
+        context: STTContext?,
+        biasingIntent: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard self == .parakeet else { return false }
+        guard language == .english else { return false }
+        guard biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent else { return false }
+        guard !EngineConfig.isASRBiasingVetoed(environment: environment) else { return false }
+        guard !EngineConfig.isParakeetBiasingModeVetoed(environment: environment) else { return false }
+        guard let validatedHotwords = context?.validated().hotwords, !validatedHotwords.isEmpty else {
+            return false
+        }
+        return true
+    }
 }

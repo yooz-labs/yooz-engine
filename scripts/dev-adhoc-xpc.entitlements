@@ -8,17 +8,17 @@
     consumer-facing template (that's XPCService/YoozEngineXPC.entitlements,
     which a real app copies verbatim per docs/CONSUMER_INTEGRATION.md's
     "XPC service embed recipe") and NOT used by any default `xcodebuild
-    build` invocation -- project.yml's YoozEngineXPC/YoozEngineXPCHarness
+    build` invocation; project.yml's YoozEngineXPC/YoozEngineXPCHarness
     targets keep pointing at the real entitlements (or none, for the
     harness).
 
     Adds `com.apple.security.cs.disable-library-validation` on top of the
     same app-sandbox/network/application-groups baseline
     `XPCService/YoozEngineXPC.entitlements` declares. Ad-hoc-signed code
-    (`CODE_SIGN_IDENTITY: "-"`, this repo's own dev-only default -- see
+    (`CODE_SIGN_IDENTITY: "-"`, this repo's own dev-only default; see
     that target's project.yml comment) has no Team Identifier at all, and
     hardened-runtime library validation rejects loading ANY ad-hoc-signed
-    framework whose signature doesn't share the loading binary's team --
+    framework whose signature doesn't share the loading binary's team;
     two independently ad-hoc-signed artifacts never satisfy that check,
     even when both say "-". A REAL team-signed build (Developer ID /
     Apple Distribution, what every shipping consumer app uses) does not
@@ -28,7 +28,7 @@
     everything with $EXPANDED_CODE_SIGN_IDENTITY. This file exists purely
     so the local proof can exercise a real hardened-runtime spawn without
     requiring a provisioned Developer Portal identity in the build
-    environment -- it is not a statement that shipping XPC services should
+    environment; it is not a statement that shipping XPC services should
     disable library validation.
 -->
 <plist version="1.0">

@@ -32,15 +32,35 @@ public actor Qwen3ASRBackend {
 
     private var pipeline: Qwen3ASRPipeline?
     private var loadedDirectory: URL?
-    private var contextPromptConfig: Qwen3ASRContextPromptConfig = .fromEnvironment()
+    /// Packaged CP3 keeps Qwen context prompting disabled by default (`false`).
+    /// Bench/test callers may configure explicitly via `setContextPromptConfig(_:)`,
+    /// subject to the `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    private var contextPromptConfig: Qwen3ASRContextPromptConfig = Qwen3ASRContextPromptConfig()
 
     private init() {}
 
     // MARK: - Public surface
 
     /// Runtime kill-switch for `STTContext` prompt conditioning.
+    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` is explicitly off.
     public var qwenContextPromptingEnabled: Bool {
-        contextPromptConfig.enabled
+        guard !Self.isContextPromptingForceDisabledByEnvironment() else {
+            return false
+        }
+        return contextPromptConfig.enabled
+    }
+
+    private static func isContextPromptingForceDisabledByEnvironment(
+        _ env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = env["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !raw.isEmpty
+        else {
+            return false
+        }
+        return ["0", "false", "no", "off"].contains(raw)
     }
 
     /// Current context prompt conditioning configuration.
@@ -120,12 +140,16 @@ public actor Qwen3ASRBackend {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded
         }
+        var effectiveConfig = contextPromptConfig
+        if Self.isContextPromptingForceDisabledByEnvironment() {
+            effectiveConfig.enabled = false
+        }
         return try pipeline.transcribe(
             pcm: pcm,
             language: language,
             maxNewTokens: maxNewTokens,
             context: context,
-            contextPromptConfig: contextPromptConfig
+            contextPromptConfig: effectiveConfig
         )
     }
 
