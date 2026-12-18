@@ -2051,7 +2051,8 @@ final class APIServer: ObservableObject {
                 mode: body.mode,
                 workloadClass: body.workloadClass ?? .background,
                 contextVocabulary: body.contextVocabulary,
-                contextAppName: body.contextAppName
+                contextAppName: body.contextAppName,
+                contextScenario: body.contextScenario
             )
 
             var warnings: [String]?

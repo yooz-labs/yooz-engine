@@ -35,7 +35,12 @@ import YoozEngineWire
 
 final class TouchUpContextWireTests: XCTestCase {
 
-    private func touchUpBody(mode: String = "off", vocabulary: [String]?, appName: String?) -> Data {
+    private func touchUpBody(
+        mode: String = "off",
+        vocabulary: [String]?,
+        appName: String?,
+        scenario: String? = nil
+    ) -> Data {
         var json = #"{"text":"hello world","mode":"\#(mode)""#
         if let vocabulary {
             let escaped = vocabulary.map { "\"\($0)\"" }.joined(separator: ",")
@@ -43,6 +48,9 @@ final class TouchUpContextWireTests: XCTestCase {
         }
         if let appName {
             json += #","contextAppName":"\#(appName)""#
+        }
+        if let scenario {
+            json += #","contextScenario":"\#(scenario)""#
         }
         json += "}"
         return Data(json.utf8)
@@ -52,7 +60,10 @@ final class TouchUpContextWireTests: XCTestCase {
 
     func testContextFieldsForwardIntoBuiltCallArguments() throws {
         let body = touchUpBody(
-            mode: "standard", vocabulary: ["Robinhood", "Cloudflare"], appName: "Slack"
+            mode: "standard",
+            vocabulary: ["Robinhood", "Cloudflare"],
+            appName: "Slack",
+            scenario: "code_editor"
         )
         let arguments = try InProcessTransport.resolvedTouchUpCallArguments(from: body)
         XCTAssertEqual(
@@ -62,7 +73,8 @@ final class TouchUpContextWireTests: XCTestCase {
                 mode: .standard,
                 workloadClass: .background,
                 contextVocabulary: ["Robinhood", "Cloudflare"],
-                contextAppName: "Slack"
+                contextAppName: "Slack",
+                contextScenario: "code_editor"
             )
         )
     }

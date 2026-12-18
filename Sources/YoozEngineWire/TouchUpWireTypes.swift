@@ -35,9 +35,10 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
     /// recognize (engine#280 / whisper#317, Phase 4 of the touch-up
     /// faithfulness epic). Nil unless the caller opts in. Capped server-side
     /// (`TouchUpEngine.touchUpContextVocabularyCap`) regardless of how many
-    /// arrive. Only injected into the prompt when
-    /// `EngineConfig.touchUpContextEnabled` is on — the field always wires
-    /// through even while injection stays gated off.
+    /// arrive. Only injected into the prompt when the active `(backend, mode)`
+    /// cell is enabled in `EngineConfig.defaultTouchUpContextMatrix` /
+    /// `EngineConfig.isTouchUpContextEnabled(backend:mode:)` — the field always
+    /// wires through even while a cell stays gated off.
     public let contextVocabulary: [String]?
     /// Optional display name of the app the corrected text will be pasted
     /// into (e.g. "Slack"), for the same eval-gated injection above.

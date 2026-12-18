@@ -1,5 +1,4 @@
 // swift-tools-version: 5.9
-// swiftlint:disable line_length
 
 import PackageDescription
 
@@ -275,6 +274,16 @@ let package = Package(
             name: "GrammarModuleTests",
             dependencies: ["EngineCore", "GrammarModule", "YoozEngineClient"],
             path: "Tests/GrammarModuleTests"
+        ),
+        .testTarget(
+            name: "LLMModuleTests",
+            dependencies: [
+                "LLMModule",
+                "EngineCore",
+                "YoozEngineWire",
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+            ],
+            path: "Tests/LLMModuleTests"
         ),
         .testTarget(
             name: "XPCHarnessSupportTests",

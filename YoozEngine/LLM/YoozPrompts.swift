@@ -28,6 +28,7 @@ enum YoozPrompts {
     static let resultPlaceholder = "corrected text"
 
     // MARK: - Light Model Prompts (Yooz-Light, KD Qwen3.5-0.8B)
+    // swiftlint:disable line_length
 
     /// Light model Standard mode — mirrors `LIGHT_PROOFREAD`.
     /// Mechanical grammar + capitalization + spoken-number conversion +
@@ -80,6 +81,7 @@ enum YoozPrompts {
 
         Remove: "scratch that", "never mind", "delete that" and preceding phrase. Convert spoken numbers and version numbers. Fix grammar and misheard words. Always respond with ONLY a JSON object. Never include explanations.
         """
+    // swiftlint:enable line_length
 
     // MARK: - Quality Model Prompts (Yooz-Quality, KD Qwen3.5-4B)
     //
@@ -186,4 +188,71 @@ enum YoozPrompts {
         Fix duplicates: "the the"->"the".
         Fix grammar, misheard words. Preserve tone, names, technical terms.
         """
+
+    // MARK: - Scenario-Aware Guidance & Context Composition (ENG-401)
+
+    /// Coarse dictation scenario hint matching `TouchUpRequest.contextScenario`.
+    enum ContextScenario: String, CaseIterable, Sendable {
+        case codeEditor = "code_editor"
+        case terminal = "terminal"
+        case email = "email"
+        case prose = "prose"
+        case chat = "chat"
+
+        init?(rawScenario: String?) {
+            guard let rawScenario else { return nil }
+            let normalized = rawScenario
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            self.init(rawValue: normalized)
+        }
+    }
+
+    /// Guardrail keeping LLM TouchUp aligned with Rust Step 3 deterministic
+    /// number conversion: never re-digitize or reformat already-finalized numbers.
+    static let preserveFinalizedNumbersRule =
+        "Never convert or reformat numbers already finalized in the input."
+
+    /// Scenario-specific instruction line appended downstream of the
+    /// training-parity-locked base prompts when context injection is enabled.
+    static func scenarioGuidance(for scenario: ContextScenario) -> String {
+        switch scenario {
+        case .codeEditor, .terminal:
+            return "Scenario (\(scenario.rawValue)): preserve CLI flags, identifiers, paths, and symbols verbatim; apply minimal rewrite only."
+        case .email, .prose:
+            return "Scenario (\(scenario.rawValue)): polish grammar, punctuation, and self-corrections while preserving meaning."
+        case .chat:
+            return "Scenario (chat): fix obvious grammar and punctuation while keeping natural tone."
+        }
+    }
+
+    /// Compose the downstream context/scenario block appended to a base system
+    /// prompt when the active `(backend, mode)` cell is enabled.
+    ///
+    /// Kept strictly downstream of `lightStandard`/`lightFull`/
+    /// `qualityStandard`/`qualityFull` so `YoozPromptsParityTests` stays locked
+    /// byte-for-byte to `yooz-benchmark/finetune-pipeline/scripts/prepare_data.py`.
+    /// Returns `nil` when all inputs are empty/unrecognized so no-context calls
+    /// preserve the base prompt verbatim.
+    static func contextBlock(
+        vocabulary: [String],
+        appName: String?,
+        scenario: String? = nil
+    ) -> String? {
+        var lines: [String] = []
+        if !vocabulary.isEmpty {
+            lines.append(
+                "Spelling reference only (never insert unspoken words): \(vocabulary.joined(separator: ", "))."
+            )
+        }
+        if let appName, !appName.isEmpty {
+            lines.append("Text will be pasted into: \(appName).")
+        }
+        if let parsedScenario = ContextScenario(rawScenario: scenario) {
+            lines.append(scenarioGuidance(for: parsedScenario))
+        }
+        guard !lines.isEmpty else { return nil }
+        lines.append(preserveFinalizedNumbersRule)
+        return lines.joined(separator: "\n")
+    }
 }

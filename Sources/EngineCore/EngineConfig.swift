@@ -365,32 +365,117 @@ public enum EngineConfig {
             .appendingPathComponent("YoozEngine/telemetry")
     }
 
-    // MARK: - TouchUp context injection (engine#280 Phase 4)
+    // MARK: - TouchUp context injection (engine#280 Phase 4, ENG-401 per-cell matrix)
 
-    /// Compiled default for `touchUpContextEnabled`. Measured `false` by
-    /// the Phase 4 eval gate (`TouchUpFidelityEvalTests`, engine#280 /
-    /// whisper#317, run 2026-07-18): `testLightFullFidelityWithContextBlockAttached`
-    /// was clean (3/3 fixtures), but
-    /// `testQualityFullFidelityWithContextBlockAttached` reproducibly
-    /// regressed 1 of 13 — `notNormalizedButDropped` — once
-    /// `sharedContextBlock` was appended: the Quality backend's negation
-    /// phrasing shifted from "it is not fully normalized" to "it isn't
-    /// fully normalized", a meaning-preserving contraction that still trips
-    /// the `requiredContent` assertion's literal `"not"` substring check.
-    /// Confirmed reproducible on a second run (greedy decode is
-    /// deterministic for a fixed prompt). Exactly the LoRA prompt-drift
-    /// class Phase 2 warned about: an additive, semantically-neutral
-    /// prompt change still perturbs the tuned adapter's phrasing. The wire
-    /// fields land unconditionally regardless (Stage 1 is not gated on
-    /// this outcome); see yooz-benchmark#25 for the retrain note that
-    /// would let the adapter learn the context-block format.
-    public static let defaultTouchUpContextEnabled = false
+    /// TouchUp LLM backend axis for the per-`(backend, mode)` context
+    /// injection matrix (ENG-401).
+    public enum TouchUpContextBackend: String, CaseIterable, Codable, Sendable, Hashable {
+        case light
+        case quality
+        case apple
+    }
 
-    /// Whether the compact vocabulary/app-name context block (Phase 4
-    /// `TouchUpEngine.withContext`) is appended to the TouchUp system
-    /// prompt. Driven by `YOOZ_TOUCHUP_CONTEXT_ENABLED`: `"1"`/`"true"`
-    /// forces on, `"0"`/`"false"` forces off; unset or any other value
-    /// falls back to `defaultTouchUpContextEnabled`.
+    /// TouchUp processing mode axis for the per-`(backend, mode)` context
+    /// injection matrix (ENG-401). `.light` and `.standard` share `.standard`;
+    /// `.full` maps to `.full`; `.off` skips LLM entirely.
+    public enum TouchUpContextMode: String, CaseIterable, Codable, Sendable, Hashable {
+        case standard
+        case full
+
+        public init?(touchUpMode: TouchUpMode) {
+            switch touchUpMode {
+            case .off: return nil
+            case .light, .standard: self = .standard
+            case .full: self = .full
+            }
+        }
+    }
+
+    /// Compiled default per-`(backend, mode)` matrix for TouchUp context
+    /// injection (ENG-401). Populated strictly from the 500-sample 6-cell
+    /// ablation (`ENG-401` `touchup-ablation.json`); ONLY cells passing BOTH
+    /// fidelity (no regression, no extra literal-span drops) AND `<= 0.3%`
+    /// distractor insertion are enabled:
+    /// - `light/standard`: PASS (fidelity 95.80% -> 95.80%, 0.000% distractors;
+    ///   marginal gold sim -0.0028 vs -0.003 floor, P95 +285 ms / +16%) -> `true`
+    /// - `light/full`: FAIL (literal-span drops +1, 9 -> 10) -> `false`
+    /// - `quality/standard`: PASS (fidelity 96.80% -> 97.20%, 0.000% distractors) -> `true`
+    /// - `quality/full`: FAIL (fidelity -0.80 pp, 93.20% -> 92.40%) -> `false`
+    /// - `apple/standard`: FAIL (distractors 0.800% > 0.3%, fidelity -0.20 pp) -> `false`
+    /// - `apple/full`: FAIL (fidelity -0.40 pp, literal-span drops +1) -> `false`
+    public static let defaultTouchUpContextMatrix: [TouchUpContextBackend: [TouchUpContextMode: Bool]] = [
+        .light: [.standard: true, .full: false],
+        .quality: [.standard: true, .full: false],
+        .apple: [.standard: false, .full: false]
+    ]
+
+    /// Per-cell environment variable name for overriding a single
+    /// `(backend, mode)` cell (e.g. `YOOZ_TOUCHUP_CONTEXT_LIGHT_STANDARD`).
+    public static func touchUpContextEnvVar(
+        backend: TouchUpContextBackend,
+        mode: TouchUpContextMode
+    ) -> String {
+        "YOOZ_TOUCHUP_CONTEXT_\(backend.rawValue.uppercased())_\(mode.rawValue.uppercased())"
+    }
+
+    /// Whether the compact vocabulary/app-name/scenario context block
+    /// (`TouchUpEngine.withContext`) is appended to the TouchUp system prompt
+    /// for `(backend, mode)`.
+    ///
+    /// Precedence:
+    /// 1. Per-cell env override `YOOZ_TOUCHUP_CONTEXT_<BACKEND>_<MODE>`
+    ///    (`"1"`/`"true"` forces on, `"0"`/`"false"` forces off).
+    /// 2. Global env override `YOOZ_TOUCHUP_CONTEXT_ENABLED`
+    ///    (`"1"`/`"true"` forces all cells on, `"0"`/`"false"` forces all cells off).
+    /// 3. Compiled per-cell ablation default `defaultTouchUpContextMatrix`.
+    public static func isTouchUpContextEnabled(
+        backend: TouchUpContextBackend,
+        mode: TouchUpContextMode
+    ) -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if let cellRaw = env[touchUpContextEnvVar(backend: backend, mode: mode)] {
+            switch cellRaw {
+            case "1", "true": return true
+            case "0", "false": return false
+            default: break
+            }
+        }
+        if let globalRaw = env["YOOZ_TOUCHUP_CONTEXT_ENABLED"] {
+            switch globalRaw {
+            case "1", "true": return true
+            case "0", "false": return false
+            default: break
+            }
+        }
+        return defaultTouchUpContextMatrix[backend]?[mode] ?? false
+    }
+
+    /// Convenience overload accepting wire `TouchUpMode`. Returns `false` for `.off`.
+    public static func isTouchUpContextEnabled(
+        backend: TouchUpContextBackend,
+        touchUpMode: TouchUpMode
+    ) -> Bool {
+        guard let contextMode = TouchUpContextMode(touchUpMode: touchUpMode) else {
+            return false
+        }
+        return isTouchUpContextEnabled(backend: backend, mode: contextMode)
+    }
+
+    /// Legacy aggregate compiled default: `true` iff at least one cell in
+    /// `defaultTouchUpContextMatrix` is enabled. Prefer
+    /// `defaultTouchUpContextMatrix` and `isTouchUpContextEnabled(backend:mode:)`.
+    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
+    public static var defaultTouchUpContextEnabled: Bool {
+        defaultTouchUpContextMatrix.values.contains { modes in
+            modes.values.contains(true)
+        }
+    }
+
+    /// Legacy aggregate accessor driven by `YOOZ_TOUCHUP_CONTEXT_ENABLED`:
+    /// `"1"`/`"true"` forces on, `"0"`/`"false"` forces off; unset or any
+    /// other value falls back to `defaultTouchUpContextEnabled`. Prefer
+    /// `isTouchUpContextEnabled(backend:mode:)`.
+    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
     public static var touchUpContextEnabled: Bool {
         switch ProcessInfo.processInfo.environment["YOOZ_TOUCHUP_CONTEXT_ENABLED"] {
         case "1", "true": return true
