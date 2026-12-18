@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "coremltools==9.0",
+#   "torch==2.7.0",
+#   "safetensors==0.8.0",
+#   "numpy==2.5.5",
+# ]
+# ///
 """Export Parakeet TDT 0.6B v3 FastConformer Audio Encoder to Core ML (Neural Engine) and verify MLX parity.
 
 Prior-Art & License Check (ENG-601a, verified 2026-12-18):
@@ -13,70 +22,45 @@ Prior-Art & License Check (ENG-601a, verified 2026-12-18):
     and loads weights from the local cached `mlx-community/parakeet-tdt-0.6b-v3` safetensors
     snapshot. No GPL, AGPL, or non-commercial code is copied or derived.
 
-Invocation:
-  uv run --with coremltools --with torch --with safetensors python scripts/export_parakeet_coreml.py \\
-      --out-dir /Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-601a \\
-      --manifest /Volumes/S1/yooz/stt-test-data/context-bench-v1/manifest.jsonl \\
-      --clips 20
+Two-step gate-eligible invocation:
+  Step 1 — Build `STTModuleTests` and dump eval-mode (`model.train(false)`, see
+           yooz-labs/yooz-engine#339) Swift MLX BFloat16 reference mel and encoder tensors
+           via the env-gated `ParakeetCoreMLParityProbeTests` probe:
+    xcodebuild -project YoozEngine.xcodeproj -target STTModuleTests \\
+        -configuration Debug -skipMacroValidation ARCHS=arm64 \\
+        COMPILER_INDEX_STORE_ENABLE=NO \\
+        CONFIGURATION_BUILD_DIR=build/Build/Products/Debug \\
+        SYMROOT=build/Build/Products OBJROOT=build/Build/Intermediates.noindex build
+    DYLD_FRAMEWORK_PATH=build/Build/Products/Debug \\
+    YOOZ_PARAKEET_PARITY_DUMP_DIR=/Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-601a/mlx_reference \\
+    YOOZ_PARAKEET_MANIFEST=/Volumes/S1/yooz/stt-test-data/context-bench-v1/manifest.jsonl \\
+    YOOZ_PARAKEET_CLIPS=20 \\
+    xcrun xctest -XCTest STTModuleTests.ParakeetCoreMLParityProbeTests/testDumpMLXReferenceTensorsForParity \\
+        build/Build/Products/Debug/STTModuleTests.xctest
+
+  Step 2 — Export FP16 & INT8 Core ML MLPrograms, compile `.mlmodelc`, inspect `MLComputePlan`,
+           and verify parity against the Step 1 Swift MLX reference dump (dependencies pinned
+           via PEP 723 inline metadata above):
+    uv run scripts/export_parakeet_coreml.py \\
+        --out-dir /Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-601a \\
+        --manifest /Volumes/S1/yooz/stt-test-data/context-bench-v1/manifest.jsonl \\
+        --clips 20
+
+  Diagnostic-only fallback (NOT gate-eligible; writes `gate_eligible: false` and exits non-zero):
+    uv run scripts/export_parakeet_coreml.py --allow-python-reference ...
 """
 
 from __future__ import annotations
-
-import os
-import sys
-
-
-def _ensure_coreml_runtime() -> None:
-    """Re-exec under uv Python 3.12 + torch==2.7.0 when native coremltools bindings are missing.
-
-    coremltools 9.0 ships native macOS bindings (`libcoremlpython`, `libmilstoragepython`) for
-    Python <=3.12 and officially tests up to PyTorch 2.7.0. Re-executing automatically keeps the
-    canonical `uv run --with coremltools --with torch --with safetensors python ...` invocation
-    working even when the host default Python is 3.13/3.14/3.15.
-    """
-    if os.environ.get("YOOZ_COREML_REEXEC") == "1":
-        return
-
-    needs_reexec = sys.version_info >= (3, 13)
-    if not needs_reexec:
-        try:
-            import coremltools.libcoremlpython  # noqa: F401
-            import torch as _torch
-
-            if not hasattr(_torch.jit, "trace"):
-                needs_reexec = True
-        except Exception:
-            needs_reexec = True
-
-    if needs_reexec:
-        env = os.environ.copy()
-        env["YOOZ_COREML_REEXEC"] = "1"
-        cmd = [
-            "uv",
-            "run",
-            "--python",
-            "3.12",
-            "--with",
-            "coremltools>=8.2,<10",
-            "--with",
-            "torch==2.7.0",
-            "--with",
-            "safetensors",
-            "python",
-            *sys.argv,
-        ]
-        os.execvpe(cmd[0], cmd, env)
-
-
-_ensure_coreml_runtime()
 
 import argparse
 import glob
 import json
 import math
+import os
 import shutil
 import statistics
 import subprocess
+import sys
 import time
 import wave
 from dataclasses import dataclass
@@ -486,16 +470,22 @@ class ParakeetFastConformerEncoder(nn.Module):
             )
 
     def optimize_weights_for_fp16_neural_engine(self) -> None:
-        """Apply algebraically exact weight conditioning for FP16 Neural Engine stability.
+        """Apply near-exact weight conditioning for FP16 Neural Engine stability.
 
         1. Fuse eval-mode BatchNorm1d into depthwise_conv in float64 before FP16 export so
            channel-wise mean/variance scaling (running_var up to ~1,161) never saturates FP16.
         2. Rescale each Conformer block's residual stream (1/64 in layer 0 where activations
            peak at ~9,556; 1/8 in layers 1..23 where residuals peak at ~1,323). Because every
-           sub-branch begins with scale-invariant LayerNorm and every block ends with norm_out
-           (LayerNorm), the final encoder_output is mathematically preserved (<1e-5 in FP32)
-           while keeping all FP16 MAC accumulations and norms well inside [-200, 200].
+           sub-branch begins with LayerNorm and every block ends with norm_out (LayerNorm),
+           the final encoder_output is preserved near-exact (only LayerNorm's small `eps`
+           breaks exact scale invariance, ~1e-4 relative) while keeping all FP16 MAC
+           accumulations and norms well inside [-200, 200]. Requires `cfg.use_bias == False`.
         """
+        cfg = self.cfg
+        assert not cfg.use_bias, (
+            "Residual stream rescaling assumes cfg.use_bias is False "
+            "(linear2, linear_out, and pointwise_conv2 biases are unscaled)."
+        )
         with torch.no_grad():
             for idx, layer in enumerate(self.layers):
                 # 1. FP64 BatchNorm1d -> depthwise_conv fusion
@@ -716,7 +706,19 @@ def export_coreml_fp16(encoder: ParakeetFastConformerEncoder, out_pkg: Path) -> 
     # outlier channels by ~100x. Leaves >99% ops on Neural Engine with 0 GPU ops.
     fx_call_ops = [n.name for n in exported.graph.nodes if n.op == "call_function"]
     ln_indices = [i for i, n in enumerate(fx_call_ops) if n.startswith("layer_norm")]
-    tail_fp32_ops = set(fx_call_ops[ln_indices[-2]:]) if len(ln_indices) >= 2 else set(fx_call_ops[-1:])
+    assert len(ln_indices) >= 2, (
+        f"Expected >= 2 layer_norm FX nodes for FP32 tail selection, found {len(ln_indices)}"
+    )
+    tail_fp32_ops = set(fx_call_ops[ln_indices[-2]:])
+    assert tail_fp32_ops, "Expected non-empty tail_fp32_ops set"
+
+    matched_fp32_ops: set[str] = set()
+
+    def _fp16_op_selector(op: Any) -> bool:
+        if op.name in tail_fp32_ops:
+            matched_fp32_ops.add(op.name)
+            return False
+        return True
 
     mlmodel = ct.convert(
         exported,
@@ -726,12 +728,14 @@ def export_coreml_fp16(encoder: ParakeetFastConformerEncoder, out_pkg: Path) -> 
             ct.TensorType(name="encoder_length", dtype=np.int32),
         ],
         minimum_deployment_target=ct.target.macOS15,
-        compute_precision=ct.transform.FP16ComputePrecision(
-            op_selector=lambda op, keep_fp32=tail_fp32_ops: op.name not in keep_fp32
-        ),
+        compute_precision=ct.transform.FP16ComputePrecision(op_selector=_fp16_op_selector),
         compute_units=ct.ComputeUnit.CPU_AND_NE,
         convert_to="mlprogram",
         skip_model_load=True,
+    )
+    assert matched_fp32_ops, (
+        f"FP32 tail op_selector matched 0 MIL ops (expected at least 1 op from {sorted(tail_fp32_ops)}); "
+        "check whether coremltools renamed FX node names during MIL conversion."
     )
 
     if out_pkg.exists():
@@ -826,6 +830,10 @@ def inspect_compute_plan(mlmodelc_path: Path) -> dict[str, Any]:
         "unknown_ops": unknown_ops,
         "neural_engine_coverage_pct": round(neural_engine_pct, 4),
         "passes_neural_engine_gate": neural_engine_pct >= 85.0 and gpu_ops == 0,
+        "gpu_ops_caveat": (
+            "Inspected under compute_units=CPU_AND_NE, which disallows GPU placement by configuration; "
+            "gpu_ops == 0 verifies CPU_AND_NE compliance rather than unconstrained .all scheduling."
+        ),
         "neural_engine_op_breakdown": dict(sorted(neural_engine_breakdown.items(), key=lambda kv: (-kv[1], kv[0]))),
         "cpu_op_breakdown": dict(sorted(cpu_breakdown.items(), key=lambda kv: (-kv[1], kv[0]))),
         "gpu_op_breakdown": dict(sorted(gpu_breakdown.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -878,11 +886,14 @@ def load_reference_clips(
     clip_count: int,
     model_dir: Path,
     encoder_pt: ParakeetFastConformerEncoder,
+    allow_python_reference: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Load Swift MLX BFloat16 reference tensors if dumped; otherwise fall back to PyTorch BF16."""
-    if ref_dir is not None and (ref_dir / "reference_manifest.json").exists():
-        meta = json.loads((ref_dir / "reference_manifest.json").read_text(encoding="utf-8"))
-        raw_clips = meta["clips"][:clip_count]
+    """Load Swift MLX BFloat16 reference tensors; require explicit opt-in for PyTorch BF16 fallback."""
+    manifest_file = (ref_dir / "reference_manifest.json") if ref_dir is not None else None
+    missing_reason: str | None = None
+    if manifest_file is not None and manifest_file.exists():
+        meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+        raw_clips = meta.get("clips", [])[:clip_count]
         if len(raw_clips) == clip_count:
             clips = []
             for rc in raw_clips:
@@ -905,9 +916,23 @@ def load_reference_clips(
                         "ref_enc": enc,
                     }
                 )
-            return str(meta.get("reference_source", "swift_mlx_bfloat16")), clips
+            return str(meta.get("reference_source", "unknown")), clips
+        missing_reason = (
+            f"{manifest_file} contains {len(raw_clips)} clips, fewer than --clips={clip_count}"
+        )
+    else:
+        missing_reason = f"Swift MLX reference manifest not found at {manifest_file}"
 
-    # Fallback: pure-Python AudioPreprocessor + PyTorch BF16 unpadded encoder
+    if not allow_python_reference:
+        raise SystemExit(
+            f"FAIL: {missing_reason}. Run Step 1 first to dump Swift MLX BFloat16 reference tensors "
+            "(build `-target STTModuleTests`, then run `xcrun xctest "
+            "-XCTest STTModuleTests.ParakeetCoreMLParityProbeTests/testDumpMLXReferenceTensorsForParity` "
+            "with YOOZ_PARAKEET_PARITY_DUMP_DIR=<out-dir>/mlx_reference), or pass "
+            "--allow-python-reference for a non-gate-eligible diagnostic run."
+        )
+
+    # Diagnostic-only fallback (marks receipt gate_eligible=False and exits non-zero at gate check)
     cfg_json = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     preproc_cfg = cfg_json.get("preprocessor", {})
     selected = select_stratified_clips(manifest_path, clip_count)
@@ -945,7 +970,10 @@ def load_reference_clips(
 
 
 def evaluate_parity(
-    compiled: ct.models.CompiledMLModel, clips: list[dict[str, Any]], feat_in: int
+    compiled: ct.models.CompiledMLModel,
+    clips: list[dict[str, Any]],
+    feat_in: int,
+    gate_eligible: bool = True,
 ) -> dict[str, Any]:
     """Compare compiled Core ML encoder outputs against MLX BFloat16 across all clips."""
     all_frame_cosines: list[float] = []
@@ -1025,7 +1053,7 @@ def evaluate_parity(
         "min_frame_cosine": round(min_frame_cos, 6),
         "max_abs_error": round(max_abs_overall, 6),
         "mean_abs_error": round(abs_err_sum / max(1, abs_err_count), 6),
-        "passes_fp16_gate": mean_framewise_cos >= 0.999 and min_clip_cos >= 0.998,
+        "passes_parity_gate": gate_eligible and mean_framewise_cos >= 0.999 and min_clip_cos >= 0.998,
         "per_clip": per_clip,
     }
 
@@ -1058,6 +1086,14 @@ def main() -> None:
         default=None,
         help="Optional directory with Swift MLX reference dump (defaults to <out-dir>/mlx_reference)",
     )
+    parser.add_argument(
+        "--allow-python-reference",
+        action="store_true",
+        help=(
+            "Allow pure-Python PyTorch BFloat16 reference fallback when Swift MLX reference dump "
+            "is missing/incomplete (sets gate_eligible=False and exits non-zero at gate verification)"
+        ),
+    )
     parser.add_argument("--warm-iters", type=int, default=5, help="Warmup benchmark iterations per bucket")
     args = parser.parse_args()
 
@@ -1072,8 +1108,20 @@ def main() -> None:
     encoder.load_mlx_safetensors(model_dir / "model.safetensors")
 
     ref_dir = args.mlx_ref_dir if args.mlx_ref_dir is not None else (out_dir / "mlx_reference")
-    ref_source, clips = load_reference_clips(ref_dir, args.manifest, args.clips, model_dir, encoder)
-    print(f"[ENG-601a] Loaded {len(clips)} parity clips (reference_source={ref_source})", flush=True)
+    ref_source, clips = load_reference_clips(
+        ref_dir,
+        args.manifest,
+        args.clips,
+        model_dir,
+        encoder,
+        allow_python_reference=args.allow_python_reference,
+    )
+    gate_eligible = ref_source == "swift_mlx_bfloat16"
+    print(
+        f"[ENG-601a] Loaded {len(clips)} parity clips "
+        f"(reference_source={ref_source}, gate_eligible={gate_eligible})",
+        flush=True,
+    )
 
     encoder.optimize_weights_for_fp16_neural_engine()
 
@@ -1099,7 +1147,9 @@ def main() -> None:
         )
         print("[ENG-601a] Benchmarking FP16 504/1008/1512 buckets & running 20-clip parity...", flush=True)
         fp16_bench = benchmark_buckets(fp16_mlmodelc, enc_cfg.feat_in, warm_iters=args.warm_iters)
-        fp16_parity = evaluate_parity(fp16_bench["compiled_model"], clips, enc_cfg.feat_in)
+        fp16_parity = evaluate_parity(
+            fp16_bench["compiled_model"], clips, enc_cfg.feat_in, gate_eligible=gate_eligible
+        )
         print(
             f"[ENG-601a] FP16 Parity: mean_framewise_cosine={fp16_parity['mean_framewise_cosine']:.6f}, "
             f"min_clip_cosine={fp16_parity['min_clip_cosine']:.6f}, "
@@ -1133,7 +1183,9 @@ def main() -> None:
         )
         print("[ENG-601a] Benchmarking INT8 504/1008/1512 buckets & running 20-clip parity...", flush=True)
         int8_bench = benchmark_buckets(int8_mlmodelc, enc_cfg.feat_in, warm_iters=args.warm_iters)
-        int8_parity = evaluate_parity(int8_bench["compiled_model"], clips, enc_cfg.feat_in)
+        int8_parity = evaluate_parity(
+            int8_bench["compiled_model"], clips, enc_cfg.feat_in, gate_eligible=gate_eligible
+        )
         print(
             f"[ENG-601a] INT8 Parity: mean_framewise_cosine={int8_parity['mean_framewise_cosine']:.6f}, "
             f"min_clip_cosine={int8_parity['min_clip_cosine']:.6f}, "
@@ -1166,6 +1218,7 @@ def main() -> None:
         "model_source": str(model_dir),
         "manifest_path": str(args.manifest),
         "reference_source": ref_source,
+        "gate_eligible": gate_eligible,
         "python_version": sys.version.split()[0],
         "torch_version": torch.__version__,
         "coremltools_version": ct.__version__,
@@ -1189,8 +1242,7 @@ def main() -> None:
             "Core ML ParakeetEncoder.mlmodelc exports true inference BatchNorm (eval mode using "
             "the checkpoint's trained running_mean/running_var), matching ParakeetModel with "
             "model.train(false) enabled and dramatically improving WER (e.g. dev_cf_en_008: "
-            "8 word errors -> 0 word errors). ENG-601b / follow-up should add `model.train(false)` "
-            "to ParakeetModel.fromDirectory."
+            "8 word errors -> 0 word errors). Tracked in yooz-labs/yooz-engine#339."
         ),
         "variants": variants,
     }
@@ -1202,10 +1254,15 @@ def main() -> None:
     print(f"[ENG-601a] Wrote receipt to {receipt_path}", flush=True)
 
     # Mechanical gate assertions (fail closed)
+    if not gate_eligible:
+        raise SystemExit(
+            f"FAIL: Parity gate requires reference_source=='swift_mlx_bfloat16' "
+            f"(got {ref_source!r}; gate_eligible=False in {receipt_path})."
+        )
     if "fp16" in variants:
         p = variants["fp16"]["parity"]
         cp = variants["fp16"]["compute_plan"]
-        if not p["passes_fp16_gate"]:
+        if not p["passes_parity_gate"]:
             raise SystemExit(
                 f"FAIL: FP16 parity gate failed (mean_framewise_cosine={p['mean_framewise_cosine']}, "
                 f"min_clip_cosine={p['min_clip_cosine']})"

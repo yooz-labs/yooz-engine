@@ -69,7 +69,7 @@ final class ParakeetCoreMLParityProbeTests: XCTestCase {
         let model = try ParakeetModel.fromDirectory(URL(fileURLWithPath: modelDir), dtype: .bfloat16)
         // Put MLXNN.BatchNorm into inference mode so it uses the checkpoint's trained
         // running_mean / running_var rather than mutating running stats per utterance.
-        // Note: ParakeetModel.fromDirectory currently omits `train(false)` (tracked in ENG-601b patch notes).
+        // Note: ParakeetModel.fromDirectory currently omits `train(false)` (tracked in #339).
         model.train(false)
         let preprocessor = AudioPreprocessor(config: model.config.preprocessor)
 
@@ -431,9 +431,10 @@ final class ParakeetCoreMLParityProbeTests: XCTestCase {
                     let frames = totalSamples / ch
                     var out = [Float](repeating: 0, count: frames)
                     data.withUnsafeBytes { rawBuf in
-                        let ptr = rawBuf.baseAddress!.advanced(by: bodyStart).assumingMemoryBound(to: Int16.self)
                         for f in 0..<frames {
-                            out[f] = Float(Int16(littleEndian: ptr[f * ch])) / 32768.0
+                            let sampleOffset = bodyStart + (f * ch * 2)
+                            let raw = rawBuf.loadUnaligned(fromByteOffset: sampleOffset, as: Int16.self)
+                            out[f] = Float(Int16(littleEndian: raw)) / 32768.0
                         }
                     }
                     return out
@@ -442,9 +443,10 @@ final class ParakeetCoreMLParityProbeTests: XCTestCase {
                     let frames = totalSamples / ch
                     var out = [Float](repeating: 0, count: frames)
                     data.withUnsafeBytes { rawBuf in
-                        let ptr = rawBuf.baseAddress!.advanced(by: bodyStart).assumingMemoryBound(to: UInt32.self)
                         for f in 0..<frames {
-                            out[f] = Float(bitPattern: UInt32(littleEndian: ptr[f * ch]))
+                            let sampleOffset = bodyStart + (f * ch * 4)
+                            let raw = rawBuf.loadUnaligned(fromByteOffset: sampleOffset, as: UInt32.self)
+                            out[f] = Float(bitPattern: UInt32(littleEndian: raw))
                         }
                     }
                     return out
@@ -469,8 +471,7 @@ final class ParakeetCoreMLParityProbeTests: XCTestCase {
     }
 
     private static func writeFloat32Array(_ values: [Float], to url: URL) throws {
-        var copy = values
-        let data = Data(bytes: &copy, count: copy.count * MemoryLayout<Float>.stride)
+        let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
         try data.write(to: url)
     }
 }
