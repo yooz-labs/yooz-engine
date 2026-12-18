@@ -145,36 +145,45 @@ public enum STTBackendID: String, Codable, Sendable, CaseIterable {
         }
     }
 
-    // MARK: - Contextual biasing eligibility (DEC-301 / ENG-305)
+    // MARK: - Contextual biasing eligibility (DEC-301 / ENG-305 / ENG-501)
 
-    /// Per-backend contextual biasing authorization check for CP3.
+    /// Per-backend contextual biasing authorization check.
     ///
     /// Returns `true` ONLY when all of the following hold:
-    /// 1. Loaded backend is `.parakeet` (FastConformer AR/FA, Apple STT, and
-    ///    Qwen3-ASR Preview always take the unbiased path in CP3).
-    /// 2. Request language is `.english`.
-    /// 3. Request carries explicit `biasingIntent == "en_ptt_final"`.
-    /// 4. Engine-process kill-switches (`YOOZ_ASR_BIASING_ENABLED=0`,
-    ///    `YOOZ_PARAKEET_BIASING_MODE=off` / non-C2.2 / unknown) have not vetoed opt-in.
-    /// 5. Sanitized `context?.validated().hotwords` is non-empty.
+    /// 1. Engine-process global kill-switch (`YOOZ_ASR_BIASING_ENABLED=0`) has
+    ///    not vetoed opt-in, and sanitized `context?.validated().hotwords` is
+    ///    non-empty.
+    /// 2. For `.parakeet`: language is `.english`, request carries explicit
+    ///    `biasingIntent == "en_ptt_final"`, and `YOOZ_PARAKEET_BIASING_MODE`
+    ///    has not vetoed C2.2 opt-in.
+    /// 3. For `.qwen3ASRPreview`: `supportedLanguages.contains(language)`
+    ///    (`.english`, `.arabic`, `.persian`), request carries explicit
+    ///    `biasingIntent == "qwen_batch_context"`, and
+    ///    `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` has not vetoed C1 opt-in.
+    /// 4. FastConformer and Apple STT always take the unbiased path (`false`).
     ///
     /// Environment enablement alone never authorizes biasing.
-    /// ENG-305 scopes the second-pass and Qwen off overrides to C0 and C1.
-    /// This lets packaged CP3 keep both prototypes disabled during a C2.2 opt-in.
     public func asrBiasingEnabled(
         language: STTLanguage,
         context: STTContext?,
         biasingIntent: String?,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        guard self == .parakeet else { return false }
-        guard language == .english else { return false }
-        guard biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent else { return false }
         guard !EngineConfig.isASRBiasingVetoed(environment: environment) else { return false }
-        guard !EngineConfig.isParakeetBiasingModeVetoed(environment: environment) else { return false }
         guard let validatedHotwords = context?.validated().hotwords, !validatedHotwords.isEmpty else {
             return false
         }
-        return true
+        switch self {
+        case .parakeet:
+            guard language == .english else { return false }
+            guard biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent else { return false }
+            return !EngineConfig.isParakeetBiasingModeVetoed(environment: environment)
+        case .qwen3ASRPreview:
+            guard supportedLanguages.contains(language) else { return false }
+            guard biasingIntent == BatchSTTRequest.qwenBatchContextBiasingIntent else { return false }
+            return !EngineConfig.isQwenContextPromptingVetoed(environment: environment)
+        case .fastConformer, .appleSTT:
+            return false
+        }
     }
 }

@@ -33,8 +33,10 @@ public actor Qwen3ASRBackend {
     private var pipeline: Qwen3ASRPipeline?
     private var loadedDirectory: URL?
     /// Packaged CP3 keeps Qwen context prompting disabled by default (`false`).
-    /// Bench/test callers may configure explicitly via `setContextPromptConfig(_:)`,
-    /// subject to the `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    /// Direct `Qwen3ASRBackend.transcribe` and streaming callers may configure
+    /// explicitly via `setContextPromptConfig(_:)`, subject to the
+    /// `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` and `YOOZ_ASR_BIASING_ENABLED=0`
+    /// off overrides; `YoozSTTEngine` batch paths always pass per-request overrides.
     private var contextPromptConfig: Qwen3ASRContextPromptConfig = Qwen3ASRContextPromptConfig()
 
     private init() {}
@@ -42,7 +44,8 @@ public actor Qwen3ASRBackend {
     // MARK: - Public surface
 
     /// Runtime kill-switch for `STTContext` prompt conditioning.
-    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` is explicitly off.
+    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` or
+    /// `YOOZ_ASR_BIASING_ENABLED` is explicitly off.
     public var qwenContextPromptingEnabled: Bool {
         contextPromptConfig.applyingOffOverride().enabled
     }
@@ -52,13 +55,17 @@ public actor Qwen3ASRBackend {
         contextPromptConfig
     }
 
-    /// Toggle `STTContext` prompt conditioning at runtime.
+    /// Toggle `STTContext` prompt conditioning at runtime for direct
+    /// `Qwen3ASRBackend.transcribe` and streaming callers (`YoozSTTEngine`
+    /// batch paths use per-request overrides).
     public func setContextPromptingEnabled(_ enabled: Bool) {
         contextPromptConfig.enabled = enabled
         pipeline?.contextPromptConfig = contextPromptConfig
     }
 
-    /// Update the full context prompt conditioning configuration at runtime.
+    /// Update the full context prompt conditioning configuration at runtime
+    /// for direct `Qwen3ASRBackend.transcribe` and streaming callers
+    /// (`YoozSTTEngine` batch paths use per-request overrides).
     public func setContextPromptConfig(_ config: Qwen3ASRContextPromptConfig) {
         contextPromptConfig = config
         pipeline?.contextPromptConfig = config
@@ -113,13 +120,16 @@ public actor Qwen3ASRBackend {
 
     /// Run the batch transcribe path. Throws
     /// `Qwen3ASRError.pipelineNotLoaded` if `ensureLoaded` hasn't been
-    /// called yet. When `qwenContextPromptingEnabled` is true, sanitized
-    /// `context` is conditioned via guarded `systemContent`.
+    /// called yet. When `overridePromptConfig` (or the backend's own
+    /// `qwenContextPromptingEnabled`) authorizes conditioning, sanitized
+    /// `context` is conditioned via guarded `systemContent` without mutating
+    /// shared backend configuration across calls.
     public func transcribe(
         pcm: [Float],
         language: String? = nil,
         maxNewTokens: Int = 8_192,
-        context: STTContext? = nil
+        context: STTContext? = nil,
+        overridePromptConfig: Qwen3ASRContextPromptConfig? = nil
     ) throws -> Qwen3ASRTranscription {
         guard let pipeline else {
             throw Qwen3ASRError.pipelineNotLoaded
@@ -129,8 +139,20 @@ public actor Qwen3ASRBackend {
             language: language,
             maxNewTokens: maxNewTokens,
             context: context,
-            contextPromptConfig: contextPromptConfig
+            contextPromptConfig: overridePromptConfig ?? contextPromptConfig
         )
+    }
+
+    /// Test-only hook installing or clearing a synthetic `Qwen3ASRPipeline`
+    /// (mirroring `YoozSTTEngine.installModelForTesting`) so headless unit
+    /// tests can exercise `InProcessTransport` / `APIServer` -> `YoozSTTEngine`
+    /// -> `Qwen3ASRBackend` -> `Qwen3ASRPipeline` on CPU without 3.5 GB weights.
+    internal func installPipelineForTesting(
+        _ testPipeline: Qwen3ASRPipeline?,
+        modelDirectory: URL? = nil
+    ) {
+        pipeline = testPipeline
+        loadedDirectory = testPipeline != nil ? modelDirectory : nil
     }
 
     /// Drop the pipeline and free MLX memory.

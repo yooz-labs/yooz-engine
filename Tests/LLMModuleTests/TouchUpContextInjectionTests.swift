@@ -206,7 +206,11 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "0") {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(
-                prompt: prompt, vocabulary: ["Robinhood"], appName: "Slack"
+                prompt: prompt,
+                backend: .quality,
+                mode: .full,
+                vocabulary: ["Robinhood"],
+                appName: "Slack"
             )
             XCTAssertEqual(composed, prompt)
         }
@@ -215,7 +219,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
     func testFlagOnBothFieldsNilReproducesPromptByteIdentical() {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
-            let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: nil, appName: nil)
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: nil, appName: nil
+            )
             XCTAssertEqual(composed, prompt)
         }
     }
@@ -223,7 +229,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
     func testFlagOnEmptyVocabularyAndNilAppNameReproducesPromptByteIdentical() {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.lightStandard
-            let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: [], appName: nil)
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt, backend: .light, mode: .standard, vocabulary: [], appName: nil
+            )
             XCTAssertEqual(composed, prompt)
         }
     }
@@ -235,6 +243,8 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(
                 prompt: prompt,
+                backend: .quality,
+                mode: .full,
                 vocabulary: ["Robinhood", "Cloudflare", "AWS S3"],
                 appName: "Slack"
             )
@@ -250,7 +260,7 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(
-                prompt: prompt, vocabulary: ["Robinhood"], appName: nil
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: ["Robinhood"], appName: nil
             )
             let expected = prompt + "\n\n"
                 + "Spelling reference only (never insert unspoken words): Robinhood.\n"
@@ -262,7 +272,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
     func testFlagOnWithAppNameOnlyOmitsVocabularyLine() {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
-            let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: nil, appName: "Slack")
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: nil, appName: "Slack"
+            )
             let expected = prompt + "\n\n"
                 + "Text will be pasted into: Slack.\n"
                 + YoozPrompts.preserveFinalizedNumbersRule
@@ -274,7 +286,7 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(
-                prompt: prompt, vocabulary: nil, appName: "   "
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: nil, appName: "   "
             )
             XCTAssertEqual(composed, prompt)
         }
@@ -342,7 +354,13 @@ final class TouchUpContextInjectionTests: XCTestCase {
         // string. Sampling the constant before/after composing pins that.
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let before = YoozPrompts.qualityFull
-            _ = TouchUpEngine.withContext(prompt: YoozPrompts.qualityFull, vocabulary: ["X"], appName: "Y")
+            _ = TouchUpEngine.withContext(
+                prompt: YoozPrompts.qualityFull,
+                backend: .quality,
+                mode: .full,
+                vocabulary: ["X"],
+                appName: "Y"
+            )
             XCTAssertEqual(YoozPrompts.qualityFull, before)
         }
     }
@@ -356,7 +374,7 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
             let composed = TouchUpEngine.withContext(
-                prompt: prompt, vocabulary: ["Acme,\nInc.", "  "], appName: nil
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: ["Acme,\nInc.", "  "], appName: nil
             )
             let expected = prompt + "\n\n"
                 + "Spelling reference only (never insert unspoken words): Acme Inc..\n"
@@ -369,7 +387,9 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let prompt = YoozPrompts.qualityFull
             let tooLong = String(repeating: "z", count: TouchUpEngine.touchUpContextAppNameCharacterCap + 5)
-            let composed = TouchUpEngine.withContext(prompt: prompt, vocabulary: nil, appName: tooLong)
+            let composed = TouchUpEngine.withContext(
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: nil, appName: tooLong
+            )
             let expected = prompt + "\n\nText will be pasted into: "
                 + String(tooLong.prefix(TouchUpEngine.touchUpContextAppNameCharacterCap)) + ".\n"
                 + YoozPrompts.preserveFinalizedNumbersRule
@@ -382,7 +402,7 @@ final class TouchUpContextInjectionTests: XCTestCase {
             let prompt = YoozPrompts.qualityFull
             let tooLong = String(repeating: "x", count: TouchUpEngine.touchUpContextTermCharacterCap + 1)
             let composed = TouchUpEngine.withContext(
-                prompt: prompt, vocabulary: [tooLong, "Robinhood"], appName: nil
+                prompt: prompt, backend: .quality, mode: .full, vocabulary: [tooLong, "Robinhood"], appName: nil
             )
             let expected = prompt + "\n\n"
                 + "Spelling reference only (never insert unspoken words): Robinhood.\n"
@@ -409,6 +429,8 @@ final class TouchUpContextInjectionTests: XCTestCase {
         withEnvVar("YOOZ_TOUCHUP_CONTEXT_ENABLED", value: "1") {
             let composed = TouchUpEngine.withContext(
                 prompt: YoozPrompts.qualityFull,
+                backend: .quality,
+                mode: .full,
                 vocabulary: ["corrected text", "Robinhood"],
                 appName: nil
             )
@@ -644,5 +666,21 @@ final class TouchUpContextInjectionTests: XCTestCase {
         // Only requests that actually run on Quality in standard/full map to `.quality`.
         XCTAssertEqual(TouchUpEngine.contextBackend(for: .standard, usesQualityModel: true), .quality)
         XCTAssertEqual(TouchUpEngine.contextBackend(for: .full, usesQualityModel: true), .quality)
+    }
+
+    func testLightAndQualityStandardCellsStayAlignedInDefaultMatrix() {
+        // Replacement-free `.standard` requests select `qualityStandard` when Quality is
+        // resident yet execute on the Light slot (`contextBackend == .light`). Pin the
+        // matrix invariant so `light/standard` and `quality/standard` stay aligned.
+        let standardReplacementFreeBackend = TouchUpEngine.contextBackend(
+            for: .standard,
+            usesQualityModel: false
+        )
+        XCTAssertEqual(standardReplacementFreeBackend, .light)
+        XCTAssertNotNil(EngineConfig.defaultTouchUpContextMatrix[standardReplacementFreeBackend]?[.standard])
+        XCTAssertEqual(
+            EngineConfig.defaultTouchUpContextMatrix[standardReplacementFreeBackend]?[.standard],
+            EngineConfig.defaultTouchUpContextMatrix[.quality]?[.standard]
+        )
     }
 }

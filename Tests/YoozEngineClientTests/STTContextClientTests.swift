@@ -162,8 +162,15 @@ final class STTContextClientTests: XCTestCase {
             mode: .normal,
             context: ctx
         )
+        _ = try await client.stt.transcribe(
+            audioSamples: [0.5],
+            language: .persian,
+            mode: .normal,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
+        )
 
-        XCTAssertEqual(spy.posts.count, 3)
+        XCTAssertEqual(spy.posts.count, 4)
         let first = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[0].body)
         XCTAssertEqual(first.biasingIntent, "en_ptt_final")
         XCTAssertNil(first.aligned)
@@ -176,6 +183,10 @@ final class STTContextClientTests: XCTestCase {
             JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]
         )
         XCTAssertNil(thirdJSON["biasingIntent"], "Omitted biasingIntent must not appear on wire")
+
+        let fourth = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[3].body)
+        XCTAssertEqual(fourth.biasingIntent, "qwen_batch_context")
+        XCTAssertEqual(fourth.language, "fa")
     }
 
     // MARK: - External EngineTransport source-compatibility fallback

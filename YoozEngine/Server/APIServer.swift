@@ -735,6 +735,40 @@ final class APIServer: ObservableObject {
     }
 
     #if canImport(STTModule)
+    /// Dispatch a Qwen3-ASR batch or aligned route through `YoozSTTEngine` and map backend errors to HTTP.
+    private nonisolated func handleQwen3BatchRoute(
+        engine: YoozSTTEngine,
+        request: BatchSTTRequest,
+        language: STTLanguage,
+        context: STTContext?,
+        aligned: Bool
+    ) async throws -> Response {
+        let result: ParakeetResult
+        do {
+            result = try await engine.batchTranscribeQwen3Throwing(
+                samples: request.samples,
+                language: language,
+                context: context,
+                biasingIntent: request.biasingIntent
+            )
+        } catch let asrError as Qwen3ASRError {
+            return mapQwen3BatchError(asrError)
+        } catch {
+            return errorResponse(
+                status: .internalServerError,
+                message: error.localizedDescription,
+                code: aligned ? "stt_aligned_failed" : "stt_batch_failed"
+            )
+        }
+        return try jsonResponse(YoozEngineWire.TranscriptionResult(
+            text: result.text,
+            finalized: result.finalized,
+            draft: result.draft,
+            language: language.rawValue,
+            tokens: aligned ? [] : nil
+        ))
+    }
+
     /// Map a Qwen3-ASR backend error to the right HTTP error
     /// response. Mirrors the parakeet/fast_conformer error mapping
     /// so clients get a consistent shape across backends.
@@ -2613,29 +2647,13 @@ final class APIServer: ObservableObject {
                     // boundary dedup) degrade gracefully to the
                     // un-aligned path on qwen3.
                     if engine.currentBackend == .qwen3ASRPreview {
-                        let result: ParakeetResult
-                        do {
-                            result = try await engine.batchTranscribeQwen3Throwing(
-                                samples: body.samples,
-                                language: language,
-                                context: batchContext
-                            )
-                        } catch let asrError as Qwen3ASRError {
-                            return mapQwen3BatchError(asrError)
-                        } catch {
-                            return errorResponse(
-                                status: .internalServerError,
-                                message: error.localizedDescription,
-                                code: "stt_aligned_failed"
-                            )
-                        }
-                        return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                            text: result.text,
-                            finalized: result.finalized,
-                            draft: result.draft,
-                            language: language.rawValue,
-                            tokens: []
-                        ))
+                        return try await handleQwen3BatchRoute(
+                            engine: engine,
+                            request: body,
+                            language: language,
+                            context: batchContext,
+                            aligned: true
+                        )
                     }
                     // Parakeet already computes aligned tokens internally for
                     // the finalized/draft split; `batchTranscribeAligned`
@@ -2694,28 +2712,13 @@ final class APIServer: ObservableObject {
                 // every qwen3 recording even though the model was
                 // loaded and reported state=.ready.
                 if engine.currentBackend == .qwen3ASRPreview {
-                    let result: ParakeetResult
-                    do {
-                        result = try await engine.batchTranscribeQwen3Throwing(
-                            samples: body.samples,
-                            language: language,
-                            context: batchContext
-                        )
-                    } catch let asrError as Qwen3ASRError {
-                        return mapQwen3BatchError(asrError)
-                    } catch {
-                        return errorResponse(
-                            status: .internalServerError,
-                            message: error.localizedDescription,
-                            code: "stt_batch_failed"
-                        )
-                    }
-                    return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                        text: result.text,
-                        finalized: result.finalized,
-                        draft: result.draft,
-                        language: language.rawValue
-                    ))
+                    return try await handleQwen3BatchRoute(
+                        engine: engine,
+                        request: body,
+                        language: language,
+                        context: batchContext,
+                        aligned: false
+                    )
                 }
                 let result: ParakeetResult
                 do {

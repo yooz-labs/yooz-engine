@@ -59,6 +59,18 @@ public struct Qwen3ASRContextPromptConfig: Codable, Sendable, Equatable {
     /// and context injection is suppressed to prevent empty-audio echoes.
     public static let defaultSilenceRMSThreshold: Float = 1e-4
 
+    /// Frozen Track C1 contextual prompt-conditioning configuration for
+    /// explicit per-request Qwen3-ASR batch opt-in
+    /// (`biasingIntent = "qwen_batch_context"`).
+    public static let frozenProductionC1 = Qwen3ASRContextPromptConfig(
+        enabled: true,
+        style: .terseVocab,
+        maxHotwords: 20,
+        maxPromptTokens: 128,
+        silenceRMSThreshold: 1e-4,
+        enableEchoVerificationGuard: true
+    )
+
     /// Master runtime kill-switch (`qwenContextPromptingEnabled`).
     public var enabled: Bool
     /// Formatting strategy used to render sanitized context into `systemContent`.
@@ -188,14 +200,19 @@ public struct Qwen3ASRContextPromptConfig: Codable, Sendable, Equatable {
         return config
     }
 
+    private static func isExplicitlyOff(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return ["0", "false", "no", "off"].contains(
+            value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
     func applyingOffOverride(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Self {
         guard enabled,
-              let value = environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased(),
-              ["0", "false", "no", "off"].contains(value)
+              Self.isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
+              || Self.isExplicitlyOff(environment["YOOZ_ASR_BIASING_ENABLED"])
         else {
             return self
         }

@@ -818,9 +818,18 @@ public actor TouchUpEngine {
 
     /// Resolve the context-matrix backend column from the model that actually
     /// executes `proofreadPrompt` and the prompt tier selected for `mode`
-    /// (ENG-401 R1 S1). `.light` mode always selects `YoozPrompts.lightStandard`,
-    /// and `process(...)` routes replacement-free requests to the Light backend
-    /// even when Quality weights are resident, so both map to `.light`.
+    /// (ENG-401 R1 S1, yooz-engine#335).
+    ///
+    /// Invariant: `process(...)` routes replacement-free requests to the Light
+    /// model (`lightModel` slot) even when Quality weights are resident
+    /// (`qualityAvailable == true`). Thus, a replacement-free `.standard` call
+    /// selects `YoozPrompts.qualityStandard` via `selectPrompt(for:qualityAvailable:)`
+    /// yet executes on `light`, so `contextBackend(for: .standard, usesQualityModel: false)`
+    /// resolves `.light` (gated by `light/standard`). When replacements are
+    /// present and Quality is loaded (`usesQualityModel == true`), Quality runs
+    /// `TouchUpPrompts.validateAndProofread` and `.standard`/`.full` resolve `.quality`.
+    /// Consequently `light/standard` and `quality/standard` must stay aligned in
+    /// `EngineConfig.defaultTouchUpContextMatrix` unless that routing changes.
     static func contextBackend(
         for mode: TouchUpMode,
         usesQualityModel: Bool
@@ -859,6 +868,15 @@ public actor TouchUpEngine {
     }
 
     /// Select the appropriate proofread prompt based on mode and model availability.
+    ///
+    /// Note on `process(...)` vs `processWithActiveModel(...)` (yooz-engine#335):
+    /// `process(...)` uses `qualityAvailable` here so replacement-free `.standard`
+    /// / `.full` calls still receive `YoozPrompts.qualityStandard` / `qualityFull`
+    /// when Quality weights are loaded, even though `process(...)` executes the
+    /// replacement-free proofreading pass on the Light model (`lightModel`) and
+    /// therefore gates context injection via `contextBackend(..., usesQualityModel: false)`
+    /// (`light/standard`). Calls with replacements route Quality through
+    /// `TouchUpPrompts.validateAndProofread` (`usesQualityModel: true`, `quality/*`).
     private func selectPrompt(
         for mode: TouchUpMode,
         qualityAvailable: Bool
@@ -988,8 +1006,8 @@ public actor TouchUpEngine {
     /// here.
     static func withContext(
         prompt: String,
-        backend: EngineConfig.TouchUpContextBackend = .quality,
-        mode: TouchUpMode = .full,
+        backend: EngineConfig.TouchUpContextBackend,
+        mode: TouchUpMode,
         vocabulary: [String]?,
         appName: String?,
         scenario: String? = nil

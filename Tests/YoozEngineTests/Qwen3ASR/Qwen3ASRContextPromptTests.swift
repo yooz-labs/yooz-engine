@@ -626,6 +626,21 @@ final class Qwen3ASRContextPromptTests: XCTestCase {
         await backend.setContextPromptConfig(original)
     }
 
+    func testFrozenProductionC1AndOffOverrides() {
+        let c1 = Qwen3ASRContextPromptConfig.frozenProductionC1
+        XCTAssertTrue(c1.enabled)
+        XCTAssertEqual(c1.style, .terseVocab)
+        XCTAssertEqual(c1.maxHotwords, 20)
+        XCTAssertEqual(c1.maxPromptTokens, 128)
+        XCTAssertEqual(c1.silenceRMSThreshold, 1e-4, accuracy: 1e-7)
+        XCTAssertTrue(c1.enableEchoVerificationGuard)
+
+        XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]).enabled)
+        XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_ASR_BIASING_ENABLED": "0"]).enabled)
+        XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_ASR_BIASING_ENABLED": "false"]).enabled)
+        XCTAssertTrue(c1.applyingOffOverride(environment: [:]).enabled)
+    }
+
     // MARK: - 5. Empty-audio 0-prompt-echo test (digital silence + live Qwen3-ASR)
 
     func testDigitalSilenceSuppressesContextPrompt() async throws {

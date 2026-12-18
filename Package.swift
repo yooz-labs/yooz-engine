@@ -306,7 +306,10 @@ let package = Package(
                 // the `YoozEngineClient` abstraction the pre-existing
                 // in-process tests use.
                 "STTModule",
+                "Qwen3ASR",
+                "Qwen3ASRMelFrontend",
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ],
             path: "Tests/YoozEngineInProcessTests"
         ),

@@ -194,6 +194,20 @@ final class STTContextWireTests: XCTestCase {
         let omitted = BatchSTTRequest(samples: [0.1], language: "en", mode: "normal", context: ctx)
         let omittedJSON = try jsonObject(from: JSONEncoder().encode(omitted))
         XCTAssertNil(omittedJSON["biasingIntent"], "Nil biasingIntent must be omitted on encode")
+
+        let qwenOptedIn = BatchSTTRequest(
+            samples: [0.1, 0.2],
+            language: "fa",
+            mode: "normal",
+            aligned: nil,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.qwenBatchContextBiasingIntent
+        )
+        XCTAssertEqual(qwenOptedIn.biasingIntent, "qwen_batch_context")
+        let qwenData = try JSONEncoder().encode(qwenOptedIn)
+        let qwenJSON = try jsonObject(from: qwenData)
+        XCTAssertEqual(qwenJSON["biasingIntent"] as? String, "qwen_batch_context")
+        XCTAssertEqual(try JSONDecoder().decode(BatchSTTRequest.self, from: qwenData), qwenOptedIn)
     }
 
     func testBatchSTTRequestLegacyPayloadDecodesContextAsNil() throws {

@@ -247,6 +247,17 @@ actor FoundationModelsBackend {
         """
     }
 
+    /// Extract rule lines for Apple Intelligence's structured JSON input.
+    ///
+    /// - Note (`yooz-engine#335` Item 1): When `YoozPrompts.preserveFinalizedNumbersRule`
+    ///   (`"Never convert or reformat numbers..."`) is present in `systemPrompt`,
+    ///   this currently suppresses the base `Convert times/numbers/decimals/ordinals/years/versions`
+    ///   rules to avoid contradicting the finalized-numbers rule, whereas MLX
+    ///   retains both the base prompt rules and the trailing context rule. Keep
+    ///   `EngineConfig.defaultTouchUpContextMatrix[.apple]` at
+    ///   `[.standard: false, .full: false]` until keeping both rules (matching MLX)
+    ///   is re-evaluated and Apple cells in `touchup-ablation.json` are re-run
+    ///   against the reverted `main` Apple base prompts.
     static func extractRules(from systemPrompt: String?) -> [String] {
         guard let prompt = systemPrompt, !prompt.isEmpty else {
             return ["Fix grammar and punctuation", "Convert spoken numbers to digits"]

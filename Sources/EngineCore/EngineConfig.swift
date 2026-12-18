@@ -403,6 +403,12 @@ public enum EngineConfig {
     /// - `quality/full`: FAIL (fidelity -0.80 pp, 93.20% -> 92.40%) -> `false`
     /// - `apple/standard`: FAIL (distractors 0.800% > 0.3%, fidelity -0.20 pp) -> `false`
     /// - `apple/full`: FAIL (fidelity -0.40 pp, literal-span drops +1) -> `false`
+    ///
+    /// Note (`yooz-engine#335`): `.apple` remains `[.standard: false, .full: false]`
+    /// until `FoundationModelsBackend.extractRules` rule retention (keeping `Convert ...`
+    /// rules alongside `preserveFinalizedNumbersRule`, matching MLX) is re-evaluated
+    /// and the Apple cells in `touchup-ablation.json` are re-run against the reverted
+    /// `main` Apple base prompts.
     public static let defaultTouchUpContextMatrix: [TouchUpContextBackend: [TouchUpContextMode: Bool]] = [
         .light: [.standard: true, .full: false],
         .quality: [.standard: true, .full: false],
@@ -586,6 +592,20 @@ public enum EngineConfig {
         isExplicitlyOff(environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"])
     }
 
+    /// Returns `true` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` or the global
+    /// `YOOZ_ASR_BIASING_ENABLED` kill-switch explicitly vetoes Qwen3-ASR Track C1
+    /// contextual prompting in the engine process (`"0"`, `"false"`, `"no"`, `"off"`).
+    ///
+    /// Environment enablement alone (`"1"`, `"true"`, etc.) never authorizes a
+    /// request — explicit per-request `biasingIntent == "qwen_batch_context"`
+    /// opt-in is always required.
+    public static func isQwenContextPromptingVetoed(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        isASRBiasingVetoed(environment: environment)
+            || isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
+    }
+
     /// Effective packaged CP3 flag for C0.
     public static func secondPassRescoringEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -598,6 +618,6 @@ public enum EngineConfig {
     public static func qwenContextPromptingEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        defaultQwenContextPromptingEnabled && !isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
+        defaultQwenContextPromptingEnabled && !isQwenContextPromptingVetoed(environment: environment)
     }
 }
