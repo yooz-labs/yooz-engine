@@ -1,5 +1,6 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import EngineCore
 import Foundation
 
 /// Runtime decoding mode for Track C2 Parakeet TDT contextual biasing.
@@ -53,8 +54,36 @@ public struct ParakeetBiasingContext: Sendable, Equatable, CustomStringConvertib
 ///
 /// All biasing stays behind explicit runtime flags with `.off` as the default.
 public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertible {
-    /// Default runtime mode is strictly `.off` until DEC-301.
+    /// Default runtime mode is strictly `.off` (DEC-301 / ENG-305).
     public static let defaultMode: ParakeetBiasingMode = .off
+
+    /// Frozen DEC-301 / CP3 C2.2 parameter set for explicit EN Parakeet TDT v3
+    /// final PTT batch opt-in (`biasingIntent = "en_ptt_final"`).
+    ///
+    /// Pins ENG-304's winning C2.2 hyperparameters verbatim: beam width 6,
+    /// top-K nonblank 32, completion λ 2.4, potential β 1.2, blank/token
+    /// margins 3.0/6.5, maximum acoustic drop 3.0, top-K durations 2,
+    /// second-duration margin 1.5, and natural case variants enabled, while
+    /// preserving retained unbiased hypothesis, length bounds, exact EOS refund,
+    /// and the `0.0005` silence RMS guard.
+    public static let frozenProductionC22 = ParakeetBiasingConfig(
+        mode: .completionRewardBeam,
+        silenceRMSThreshold: 0.0005,
+        maxHotwords: 64,
+        includeNaturalCaseVariants: true,
+        minHotwordChars: 2,
+        beamWidth: 6,
+        topKNonBlank: 32,
+        completionLambda: 2.4,
+        potentialBeta: 1.2,
+        maxPotentialDepth: 8,
+        beamMaxBlankMargin: 3.0,
+        beamMaxTokenMargin: 6.5,
+        beamScorePruneMargin: 8.0,
+        maxAcousticDropPerBiasedToken: 3.0,
+        topKDurations: 2,
+        secondDurationMargin: 1.5
+    )
 
     /// Active biasing mode (`.off`, `.blankGuardedGreedy`, `.completionRewardBeam`).
     public var mode: ParakeetBiasingMode
@@ -180,10 +209,16 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
     }
 
     /// Build configuration from environment variables, defaulting strictly to `.off`.
+    /// Unknown explicit mode values normalize to `.off`, and `YOOZ_ASR_BIASING_ENABLED=0`
+    /// forces `.off`.
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment
     ) -> ParakeetBiasingConfig {
         var cfg = ParakeetBiasingConfig()
+        if EngineConfig.isASRBiasingVetoed(environment: env) {
+            cfg.mode = .off
+            return cfg
+        }
         if let rawMode = env["YOOZ_PARAKEET_BIASING_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             switch rawMode {
             case "c2_1", "c2.1", "greedy", "blank_guarded_greedy":
@@ -220,5 +255,17 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
         "ParakeetBiasingConfig(mode=\(mode.rawValue), greedyBoost=\(greedyBoost), "
             + "beamWidth=\(beamWidth), topK=\(topKNonBlank), lambda=\(completionLambda), "
             + "beta=\(potentialBeta))"
+    }
+}
+
+/// Immutable request-local biasing plan resolved per batch transcription call.
+/// Never stored on `ParakeetModel` or `YoozSTTEngine` across requests.
+public struct ParakeetRequestBiasing: Sendable, Equatable {
+    public let config: ParakeetBiasingConfig
+    public let context: ParakeetBiasingContext
+
+    public init(config: ParakeetBiasingConfig, context: ParakeetBiasingContext) {
+        self.config = config
+        self.context = context
     }
 }

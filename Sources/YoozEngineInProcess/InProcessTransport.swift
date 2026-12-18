@@ -554,23 +554,34 @@ public final class InProcessTransport: EngineTransport {
             languageCode: request.language,
             mode: mode,
             aligned: request.aligned == true,
-            context: request.context?.validated()
+            context: request.context?.validated(),
+            biasingIntent: request.biasingIntent
         )
     }
 
     /// Format the redacted `stt.batch.enter` forensic line. Uses
-    /// `STTContext.description` (counts and generation only) so raw hotwords
-    /// and `domainHint` can never appear in logs.
+    /// `STTContext.description` (counts and generation only) and a bounded
+    /// intent tag so raw hotwords, `domainHint`, or arbitrary caller strings
+    /// can never appear in logs.
     static func formatBatchEnterLogMessage(
         samplesCount: Int,
         mode: STTModule.AudioMode,
         languageCode: String,
         aligned: Bool,
-        context: STTContext?
+        context: STTContext?,
+        biasingIntent: String? = nil
     ) -> String {
         let redactedContext = context?.description ?? "none"
+        let intentTag: String
+        if let biasingIntent {
+            intentTag = biasingIntent == BatchSTTRequest.enPTTFinalBiasingIntent
+                ? BatchSTTRequest.enPTTFinalBiasingIntent
+                : "other"
+        } else {
+            intentTag = "none"
+        }
         return "stt.batch.enter samples=\(samplesCount) mode=\(mode.rawValue) "
-            + "language=\(languageCode) aligned=\(aligned) context=\(redactedContext)"
+            + "language=\(languageCode) aligned=\(aligned) intent=\(intentTag) context=\(redactedContext)"
     }
 
     /// Format the redacted `stt.stream.open` forensic line.
@@ -599,7 +610,8 @@ public final class InProcessTransport: EngineTransport {
             mode: mode,
             languageCode: arguments.languageCode,
             aligned: arguments.aligned,
-            context: arguments.context
+            context: arguments.context,
+            biasingIntent: arguments.biasingIntent
         )
         emitSTTLog(enterMessage)
         await batchContextObserver?(arguments)
@@ -641,57 +653,49 @@ public final class InProcessTransport: EngineTransport {
             try await YoozSTTEngine.shared.start(language: language)
         }
 
-        // `batchTranscribe` is non-throwing and returns `ParakeetResult.empty`
-        // when no model is loaded — indistinguishable from genuine silence. The
-        // throwing `start()` above normally guarantees a loaded model, but guard
-        // explicitly so a load-state inconsistency surfaces as an error instead
-        // of a misleading empty transcript.
-        guard YoozSTTEngine.shared.isRunning else {
+        let response: SDKTranscriptionResult
+        do {
+            if arguments.aligned {
+                let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
+                    samples: arguments.samples,
+                    mode: mode,
+                    language: language,
+                    context: arguments.context,
+                    biasingIntent: arguments.biasingIntent
+                )
+                response = SDKTranscriptionResult(
+                    text: result.text,
+                    finalized: result.text,
+                    draft: "",
+                    language: arguments.languageCode,
+                    tokens: result.tokens.map { SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end) }
+                )
+            } else {
+                let result = try await YoozSTTEngine.shared.batchTranscribeText(
+                    samples: arguments.samples,
+                    mode: mode,
+                    language: language,
+                    context: arguments.context,
+                    biasingIntent: arguments.biasingIntent
+                )
+                response = SDKTranscriptionResult(
+                    text: result.text,
+                    finalized: result.finalized,
+                    draft: result.draft,
+                    language: arguments.languageCode,
+                    tokens: nil
+                )
+            }
+        } catch YoozSTTError.notReady {
             throw YoozEngineError.serverError(
                 statusCode: 503,
                 code: "stt_not_loaded",
                 message: "STT model failed to load for language '\(arguments.languageCode)'"
             )
         }
-
-        if arguments.aligned {
-            let result = try await YoozSTTEngine.shared.batchTranscribeAligned(
-                samples: arguments.samples,
-                mode: mode,
-                context: arguments.context
-            )
-            let tokens = result.tokens.map {
-                SDKAlignedToken(text: $0.text, start: $0.start, end: $0.end)
-            }
-            let response = SDKTranscriptionResult(
-                text: result.text,
-                finalized: result.text,
-                draft: "",
-                language: arguments.languageCode,
-                tokens: tokens
-            )
-            let data = try JSONEncoder().encode(response)
-            let exitMessage = "stt.batch.exit chars=\(result.text.count) "
-                + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=true"
-            emitSTTLog(exitMessage)
-            return data
-        }
-
-        let result = await YoozSTTEngine.shared.batchTranscribe(
-            samples: arguments.samples,
-            mode: mode,
-            context: arguments.context
-        )
-        let response = SDKTranscriptionResult(
-            text: result.text,
-            finalized: result.finalized,
-            draft: result.draft,
-            language: arguments.languageCode,
-            tokens: nil
-        )
         let data = try JSONEncoder().encode(response)
-        let exitMessage = "stt.batch.exit chars=\(result.text.count) "
-            + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=false"
+        let exitMessage = "stt.batch.exit chars=\(response.text.count) "
+            + "elapsedMs=\(start.duration(to: .now).milliseconds) aligned=\(arguments.aligned)"
         emitSTTLog(exitMessage)
         return data
     }
@@ -1506,8 +1510,8 @@ public final class InProcessTransport: EngineTransport {
 
 }
 
-/// Fully-resolved arguments for one `/v1/stt/batch` call (ENG-202), built by
-/// `InProcessTransport.resolvedBatchSTTCallArguments(from:)`.
+/// Fully-resolved arguments for one `/v1/stt/batch` call (ENG-202 / ENG-305),
+/// built by `InProcessTransport.resolvedBatchSTTCallArguments(from:)`.
 struct BatchSTTCallArguments: Equatable, Sendable {
     let samples: [Float]
     let language: STTModule.STTLanguage
@@ -1515,6 +1519,7 @@ struct BatchSTTCallArguments: Equatable, Sendable {
     let mode: STTModule.AudioMode
     let aligned: Bool
     let context: STTContext?
+    let biasingIntent: String?
 }
 
 /// Fully-resolved arguments for one `/v1/touchup` call (engine#280 review

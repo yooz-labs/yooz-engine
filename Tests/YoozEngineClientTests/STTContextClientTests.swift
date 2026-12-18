@@ -107,18 +107,11 @@ final class STTContextClientTests: XCTestCase {
             domainHint: "code_editor",
             sessionGeneration: 4
         )
-        _ = try await client.stt.transcribe(
-            audioSamples: [0.1, -0.2],
-            language: .english,
-            mode: .whispered,
-            context: ctx
-        )
-        _ = try await client.stt.batchTranscribeAligned(
-            audioSamples: [0.3],
-            language: .french,
-            mode: .normal,
-            context: ctx
-        )
+        typealias LegacyBatch = ([Float], STTLanguage, AudioMode, STTContext?) async throws -> TranscriptionResult
+        let transcribe: LegacyBatch = client.stt.transcribe
+        let batchTranscribeAligned: LegacyBatch = client.stt.batchTranscribeAligned
+        _ = try await transcribe([0.1, -0.2], .english, .whispered, ctx)
+        _ = try await batchTranscribeAligned([0.3], .french, .normal, ctx)
         _ = try await client.stt.transcribe(audioSamples: [0.5])
 
         XCTAssertEqual(spy.posts.count, 3)
@@ -129,16 +122,60 @@ final class STTContextClientTests: XCTestCase {
         XCTAssertEqual(first.mode, "whispered")
         XCTAssertNil(first.aligned)
         XCTAssertEqual(first.context, ctx)
+        XCTAssertNil(first.biasingIntent)
 
         let second = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[1].body)
         XCTAssertEqual(second.language, "fr")
         XCTAssertEqual(second.aligned, true)
         XCTAssertEqual(second.context, ctx)
+        XCTAssertNil(second.biasingIntent)
 
         let thirdJSON = try XCTUnwrap(
             JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]
         )
         XCTAssertNil(thirdJSON["context"], "Nil STTContext must be omitted on encode")
+        XCTAssertNil(thirdJSON["biasingIntent"], "Nil biasingIntent must be omitted on encode")
+    }
+
+    func testSTTClientBatchForwardsBiasingIntentAndOmitsWhenNil() async throws {
+        let spy = ContextSpyTransport()
+        let client = YoozEngineClient(transport: spy)
+        let ctx = STTContext(hotwords: ["NEMAR"], domainHint: "neuroscience", sessionGeneration: 7)
+
+        _ = try await client.stt.transcribe(
+            audioSamples: [0.1, -0.2],
+            language: .english,
+            mode: .normal,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+        )
+        _ = try await client.stt.batchTranscribeAligned(
+            audioSamples: [0.3],
+            language: .english,
+            mode: .normal,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+        )
+        _ = try await client.stt.batchTranscribeAligned(
+            audioSamples: [0.4],
+            language: .english,
+            mode: .normal,
+            context: ctx
+        )
+
+        XCTAssertEqual(spy.posts.count, 3)
+        let first = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[0].body)
+        XCTAssertEqual(first.biasingIntent, "en_ptt_final")
+        XCTAssertNil(first.aligned)
+
+        let second = try JSONDecoder().decode(BatchSTTRequest.self, from: spy.posts[1].body)
+        XCTAssertEqual(second.biasingIntent, "en_ptt_final")
+        XCTAssertEqual(second.aligned, true)
+
+        let thirdJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: spy.posts[2].body) as? [String: Any]
+        )
+        XCTAssertNil(thirdJSON["biasingIntent"], "Omitted biasingIntent must not appear on wire")
     }
 
     // MARK: - External EngineTransport source-compatibility fallback

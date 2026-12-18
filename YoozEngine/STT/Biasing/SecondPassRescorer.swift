@@ -1,5 +1,6 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import EngineCore
 import Foundation
 import MLX
 import YoozEngineWire
@@ -14,7 +15,7 @@ import YoozEngineWire
 /// `YOOZ_SECOND_PASS_RESCORING_ENABLED=1`.
 public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
     /// Master default kill-switch (`false` during shootout).
-    public static let defaultEnabled = false
+    public static let defaultEnabled = EngineConfig.defaultSecondPassRescoringEnabled
     /// Default phonetic similarity retrieval threshold in `[0, 1]`.
     public static let defaultMinPhoneticSimilarity = 0.66
     /// Default minimum strictly positive acoustic margin before the context prior
@@ -125,6 +126,10 @@ public struct SecondPassRescoringConfig: Codable, Sendable, Equatable {
             config.maxJointLogProbDrop = max(0.0, v)
         }
         return config
+    }
+
+    func isEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        secondPassRescoringEnabled && !EngineConfig.isSecondPassRescoringVetoed(environment: environment)
     }
 }
 
@@ -402,7 +407,7 @@ public enum SecondPassRescorer {
         let rawText = tokens.map(\.text).joined().trimmingCharacters(in: .whitespaces)
 
         // 1. Runtime flag gate: default OFF during shootout.
-        guard config.secondPassRescoringEnabled else {
+        guard config.isEnabled() else {
             return passthroughResult(text: rawText, tokens: tokens, suppressedForSilence: false, start: startClock)
         }
 

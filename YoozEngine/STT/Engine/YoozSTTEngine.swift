@@ -94,7 +94,28 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
 
     // MARK: - Private Properties
 
-    private var model: ParakeetModel?
+    /// Published under `lock` so each decode retains its weights and their
+    /// identity together, independently of later loads and picker selection.
+    private struct LoadedModel {
+        let model: ParakeetModel
+        let language: STTLanguage
+        let backend: STTBackendID
+
+        init(model: ParakeetModel, language: STTLanguage) {
+            self.model = model
+            self.language = language
+            backend = language.modelFamily == .fastConformer ? .fastConformer : .parakeet
+        }
+    }
+
+    private var loadedModel: LoadedModel?
+
+    private func modelSnapshot() -> LoadedModel? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadedModel
+    }
+
     private var streamingContext: StreamingTranscriber?
     private let sampleRate: Int = 16000
 
@@ -187,7 +208,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         NSLog("YoozSTTEngine: start(language: %@) called", language.rawValue)
 
         // Backend-specific dispatch: the Qwen3 backend lives entirely
-        // inside its actor and does not touch `model` / `currentLanguage`.
+        // inside its actor and does not publish a Parakeet/FastConformer snapshot.
         if currentBackend == .qwen3ASRPreview {
             try await startQwen3Backend(language: language)
             return
@@ -206,8 +227,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         language: STTLanguage,
         allowFetch: Bool = true
     ) async throws {
-        // Check if already loaded with same language
-        if model != nil && currentLanguage == language {
+        let loadedLanguage = modelSnapshot()?.language
+        if loadedLanguage == language {
             NSLog("YoozSTTEngine: Already started with language %@", language.rawValue)
             return
         }
@@ -223,9 +244,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         )
         defer { ProcessInfo.processInfo.endActivity(keepAlive) }
 
-        // If switching languages, stop first
-        if model != nil && currentLanguage != language {
-            NSLog("YoozSTTEngine: Switching language from %@ to %@", currentLanguage.rawValue, language.rawValue)
+        if let loadedLanguage {
+            NSLog("YoozSTTEngine: Switching language from %@ to %@", loadedLanguage.rawValue, language.rawValue)
             stop()
         }
 
@@ -274,11 +294,11 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             await MainActor.run { self.downloadProgress = 0 }
 
             NSLog("YoozSTTEngine: Calling ParakeetModel.fromDirectory...")
-            let loadedModel = try ParakeetModel.fromDirectory(modelDir, dtype: .bfloat16)
+            let model = try ParakeetModel.fromDirectory(modelDir, dtype: .bfloat16)
 
-            lock.lock()
-            self.model = loadedModel
-            lock.unlock()
+            lock.withLock {
+                loadedModel = LoadedModel(model: model, language: language)
+            }
 
             await MainActor.run {
                 self.isReady = true
@@ -337,6 +357,11 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         if currentLanguage.modelIdentifier == language.modelIdentifier {
             // Same model family, just update language
             await MainActor.run {
+                self.lock.lock()
+                if let loaded = self.loadedModel, loaded.language.modelIdentifier == language.modelIdentifier {
+                    self.loadedModel = LoadedModel(model: loaded.model, language: language)
+                }
+                self.lock.unlock()
                 self.currentLanguage = language
             }
             NSLog("YoozSTTEngine: Switched to %@ (same model)", language.displayName)
@@ -530,13 +555,13 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // faulting where `default.metallib` is absent (plain `swift test`),
         // while still reclaiming after a real teardown. The clear itself runs
         // after the lock is released (below).
-        let hadMLXState = model != nil || streamingContext != nil
+        let hadMLXState = loadedModel != nil || streamingContext != nil
 
         if isStreaming {
             streamingContext = nil
         }
 
-        model = nil
+        loadedModel = nil
 
         // Snapshot the in-flight load handle under the lock so the
         // cancel happens off the MainActor hop below. The Task's
@@ -605,7 +630,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let model = model else {
+        guard let model = loadedModel?.model else {
             let errorMsg = "Cannot start stream: model not loaded. Call start() first."
             NSLog("YoozSTTEngine: %@", errorMsg)
             DispatchQueue.main.async {
@@ -665,7 +690,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         }
 
         onTranscription?(result)
-        print("YoozSTTEngine: Stream stopped, final text: '\(result.text.prefix(50))...'")
+        print(Self.transcriptionLog(.streamStopped, result: result))
 
         // Do NOT flush the MLX cache here. The model stays loaded across stream
         // stops, so the per-category cache budget already bounds scratch growth
@@ -716,7 +741,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     public func addAudio(samples: [Float]) {
         lock.lock()
 
-        guard model != nil else {
+        guard let model = loadedModel?.model else {
             lock.unlock()
             let errorMsg = "Cannot add audio: model not loaded. Call start() first."
             NSLog("YoozSTTEngine: %@", errorMsg)
@@ -731,7 +756,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         if streamingContext == nil {
             NSLog("YoozSTTEngine: Auto-starting stream")
             streamingContext = StreamingTranscriber(
-                model: model!,
+                model: model,
                 partialEmissionInterval: EngineConfig.streamingPartialIntervalSec
             )
             DispatchQueue.main.async {
@@ -745,7 +770,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // Add audio and get result
         NSLog("YoozSTTEngine: Adding %d samples", samples.count)
         let result = context.addAudio(samples: samples)
-        NSLog("YoozSTTEngine: Result text='%@' finalized='%@'", result.text, result.finalized)
+        NSLog("%@", Self.transcriptionLog(.streamUpdate, result: result))
 
         DispatchQueue.main.async {
             self.currentResult = result
@@ -757,10 +782,143 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     // MARK: - Status
 
     public var isRunning: Bool {
-        return model != nil
+        modelSnapshot() != nil
+    }
+
+    enum TranscriptionLogEvent {
+        case batchComplete(AudioMode)
+        case streamStopped
+        case streamUpdate
+    }
+
+    static func transcriptionLog(_ event: TranscriptionLogEvent, result: ParakeetResult) -> String {
+        let label: String
+        switch event {
+        case .batchComplete(let mode): label = "Batch transcription complete (\(mode.rawValue))"
+        case .streamStopped: label = "Stream stopped"
+        case .streamUpdate: label = "Stream updated"
+        }
+        return "YoozSTTEngine: \(label) chars=\(result.text.count) "
+            + "finalizedChars=\(result.finalized.count) draftChars=\(result.draft.count)"
     }
 
     // MARK: - Batch Transcription
+
+    /// Resolve immutable request-local C2.2 biasing parameters for a single
+    /// batch transcription call (DEC-301 / ENG-305).
+    ///
+    /// Returns `nil` (exact unmodified unbiased greedy path, zero biasing work)
+    /// when any gate fails: non-Parakeet backend, non-English language, absent
+    /// or unknown `biasingIntent`, engine-process kill-switch veto
+    /// (`YOOZ_ASR_BIASING_ENABLED=0` or `YOOZ_PARAKEET_BIASING_MODE=off`/unknown),
+    /// empty validated hotwords, empty audio, or digital silence below
+    /// `ParakeetBiasingConfig.frozenProductionC22.silenceRMSThreshold`.
+    public static func resolveParakeetBatchBiasing(
+        backend: STTBackendID,
+        language: STTLanguage,
+        samples: [Float],
+        context: STTContext?,
+        biasingIntent: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ParakeetRequestBiasing? {
+        guard backend.asrBiasingEnabled(
+            language: language,
+            context: context,
+            biasingIntent: biasingIntent,
+            environment: environment
+        ) else {
+            return nil
+        }
+        guard !samples.isEmpty else { return nil }
+        let audioRMS = ParakeetBiasingContext.computeAudioRMS(samples)
+        let config = ParakeetBiasingConfig.frozenProductionC22
+        guard audioRMS >= config.silenceRMSThreshold else { return nil }
+        guard let hotwords = context?.validated().hotwords, !hotwords.isEmpty else {
+            return nil
+        }
+        return ParakeetRequestBiasing(
+            config: config,
+            context: ParakeetBiasingContext(hotwords: hotwords, audioRMS: audioRMS)
+        )
+    }
+
+    /// Encode and decode one batch audio buffer using single-pass preprocessing
+    /// matching `StreamingTranscriber.processAllAudio()` (200ms trailing silence
+    /// padding + subsampling alignment) with strictly request-local immutable
+    /// C2.2 biasing when authorized, or the exact unmodified unbiased greedy
+    /// `tdtDecode` path otherwise.
+    private func decodeParakeetBatchTokens(
+        samples: [Float],
+        mode: AudioMode,
+        language: STTLanguage?,
+        context: STTContext?,
+        biasingIntent: String?
+    ) throws -> [AlignedToken] {
+        guard let snapshot = modelSnapshot() else {
+            throw YoozSTTError.notReady
+        }
+        let effectiveLanguage = language ?? snapshot.language
+        // Another load can win between start() and decode. Surface a
+        // retryable not-ready error when that load published different weights.
+        guard snapshot.language.modelIdentifier == effectiveLanguage.modelIdentifier else {
+            throw YoozSTTError.notReady
+        }
+        let activeModel = snapshot.model
+        guard !samples.isEmpty else {
+            return []
+        }
+
+        var preprocessConfig = activeModel.config.preprocessor
+        preprocessConfig.audioMode = mode
+        let preprocessor = AudioPreprocessor(config: preprocessConfig)
+        let sampleRate = preprocessConfig.sampleRate
+        let subsamplingFactor = activeModel.config.encoder.subsamplingFactor
+
+        let silencePadding = [Float](repeating: 0.0, count: sampleRate / 5)
+        let paddedAudio = samples + silencePadding
+        let mel = preprocessor.logMelSpectrogram(MLXArray(paddedAudio))
+        guard mel.dim(1) > 0 else {
+            return []
+        }
+
+        let melLength = mel.dim(1)
+        let remainder = melLength % subsamplingFactor
+        let alignedMel: MLXArray
+        if remainder == 0 {
+            alignedMel = mel
+        } else {
+            let padSize = subsamplingFactor - remainder
+            let padding = MLXArray.zeros([mel.dim(0), padSize, mel.dim(2)])
+            alignedMel = concatenated([mel, padding], axis: 1)
+        }
+        guard alignedMel.dim(1) > 0 else {
+            return []
+        }
+
+        let (features, _) = activeModel.encoder(alignedMel)
+        eval(features)
+        let encoderLength = features.dim(1)
+
+        if currentBackend == .parakeet, let requestBiasing = Self.resolveParakeetBatchBiasing(
+            backend: snapshot.backend,
+            language: effectiveLanguage,
+            samples: samples,
+            context: context,
+            biasingIntent: biasingIntent
+        ) {
+            return activeModel.tdtDecodeBiased(
+                features: features,
+                length: encoderLength,
+                context: requestBiasing.context,
+                config: requestBiasing.config
+            ).tokens
+        }
+
+        return activeModel.tdtDecode(
+            features: features,
+            length: encoderLength
+        )
+    }
 
     /// Transcribe audio in batch mode, independent from any active streaming session
     ///
@@ -771,21 +929,43 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     /// - Parameter samples: Audio samples at 16kHz
     /// - Returns: Transcription result with finalized text
     public func batchTranscribe(
-        samples: [Float], mode: AudioMode = .normal, context: STTContext? = nil
+        samples: [Float],
+        mode: AudioMode = .normal,
+        language: STTLanguage? = nil,
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
     ) async -> ParakeetResult {
-        // Get model reference synchronously (before any async work)
-        guard let transcriber = createBatchTranscriber(mode: mode, context: context) else {
-            print("YoozSTTEngine: Cannot batch transcribe - model not loaded")
+        do {
+            return try await batchTranscribeText(
+                samples: samples, mode: mode, language: language, context: context, biasingIntent: biasingIntent
+            )
+        } catch {
+            print("YoozSTTEngine: Cannot batch transcribe - model not loaded for the requested language")
             return .empty
         }
+    }
 
-        // Process all audio at once
-        _ = transcriber.addAudio(samples: samples)
+    /// Text-only batch for transports that surface an unavailable model as an error.
+    public func batchTranscribeText(
+        samples: [Float],
+        mode: AudioMode = .normal,
+        language: STTLanguage? = nil,
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
+    ) async throws -> ParakeetResult {
+        let tokens = try decodeParakeetBatchTokens(
+            samples: samples,
+            mode: mode,
+            language: language,
+            context: context,
+            biasingIntent: biasingIntent
+        )
 
-        // Finalize to get complete transcription
-        let result = transcriber.finalize()
+        let text = tokens.map(\.text).joined()
+            .trimmingCharacters(in: .whitespaces)
+        let result = ParakeetResult(text: text, finalized: text, draft: "")
 
-        print("YoozSTTEngine: Batch transcription complete (\(mode.rawValue)): '\(result.text.prefix(50))...'")
+        print(Self.transcriptionLog(.batchComplete(mode), result: result))
         return result
     }
 
@@ -805,21 +985,46 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     ///   transcription — callers get an explicit error instead of a 200 OK with
     ///   empty tokens that would be indistinguishable from genuine silence.
     public func batchTranscribeAligned(
-        samples: [Float], mode: AudioMode = .normal, context: STTContext? = nil
+        samples: [Float],
+        mode: AudioMode = .normal,
+        language: STTLanguage? = nil,
+        context: STTContext? = nil,
+        biasingIntent: String? = nil
     ) async throws -> TranscriptionResult {
-        guard let transcriber = createBatchTranscriber(mode: mode, context: context) else {
-            print("YoozSTTEngine: Cannot batch transcribe - model not loaded")
-            throw YoozSTTError.notReady
-        }
+        let tokens = try decodeParakeetBatchTokens(
+            samples: samples,
+            mode: mode,
+            language: language,
+            context: context,
+            biasingIntent: biasingIntent
+        )
 
-        // Process all audio at once
-        _ = transcriber.addAudio(samples: samples)
-
-        // Finalize with timestamps
-        let result = transcriber.finalizeWithTimestamps()
+        let result = TranscriptionResult(tokens: tokens)
 
         print("YoozSTTEngine: Batch transcription with timestamps complete (\(mode.rawValue)): \(result.tokens.count) tokens")
         return result
+    }
+
+    /// Test-only hook installing or clearing a synthetic `ParakeetModel`
+    /// without invoking `MLX.Memory.clearCache()` (safe under headless `swift test`
+    /// on CPU where `default.metallib` is absent).
+    internal func installModelForTesting(
+        _ testModel: ParakeetModel?,
+        language: STTLanguage = .english
+    ) {
+        lock.lock()
+        loadedModel = testModel.map { LoadedModel(model: $0, language: language) }
+        lock.unlock()
+        let ready = testModel != nil
+        if Thread.isMainThread {
+            self.isReady = ready
+            self.currentLanguage = language
+        } else {
+            DispatchQueue.main.sync {
+                self.isReady = ready
+                self.currentLanguage = language
+            }
+        }
     }
 
     /// Create an independent transcriber for batch or per-connection streaming.
@@ -834,7 +1039,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let model = model else {
+        guard let model = loadedModel?.model else {
             return nil
         }
 
@@ -995,7 +1200,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     // first-ever inference concurrently with the warmup's).
 
     /// In-flight (or most-recently-started) warmup, if any. Guarded by
-    /// `lock` like `model` / `streamingContext`.
+    /// `lock` like `loadedModel` / `streamingContext`.
     private var warmupTask: Task<Void, Never>?
 
     /// Kick off a proactive load + one silent dummy transcription for

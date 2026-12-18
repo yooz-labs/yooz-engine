@@ -19,12 +19,26 @@ public struct STTClient: Sendable {
         mode: AudioMode = .normal,
         context: STTContext? = nil
     ) async throws -> TranscriptionResult {
+        try await transcribe(
+            audioSamples: audioSamples, language: language, mode: mode, context: context, biasingIntent: nil
+        )
+    }
+
+    /// Batch transcribe with an explicit per-request biasing intent.
+    public func transcribe(
+        audioSamples: [Float],
+        language: STTLanguage = .english,
+        mode: AudioMode = .normal,
+        context: STTContext? = nil,
+        biasingIntent: String?
+    ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
             mode: mode.rawValue,
             aligned: nil,
-            context: context
+            context: context,
+            biasingIntent: biasingIntent
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)
@@ -50,12 +64,26 @@ public struct STTClient: Sendable {
         mode: AudioMode = .normal,
         context: STTContext? = nil
     ) async throws -> TranscriptionResult {
+        try await batchTranscribeAligned(
+            audioSamples: audioSamples, language: language, mode: mode, context: context, biasingIntent: nil
+        )
+    }
+
+    /// Batch transcribe with timestamps and an explicit per-request biasing intent.
+    public func batchTranscribeAligned(
+        audioSamples: [Float],
+        language: STTLanguage = .english,
+        mode: AudioMode = .normal,
+        context: STTContext? = nil,
+        biasingIntent: String?
+    ) async throws -> TranscriptionResult {
         let request = BatchSTTRequest(
             samples: audioSamples,
             language: language.rawValue,
             mode: mode.rawValue,
             aligned: true,
-            context: context
+            context: context,
+            biasingIntent: biasingIntent
         )
         let body = try JSONEncoder().encode(request)
         let data = try await engine.post("/v1/stt/batch", body: body)

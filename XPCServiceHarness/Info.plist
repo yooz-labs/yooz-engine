@@ -24,5 +24,7 @@
     <true/>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>YoozEngineXPCHarness is a dev-only test harness that proves the packaged Yooz Engine XPC service reaches Apple's on-device Speech Recognition. Transcription runs locally; audio never leaves your device.</string>
+    <key>YoozBuildConfiguration</key>
+    <string>$(CONFIGURATION)</string>
 </dict>
 </plist>

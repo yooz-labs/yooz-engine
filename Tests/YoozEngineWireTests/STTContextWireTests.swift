@@ -167,6 +167,33 @@ final class STTContextWireTests: XCTestCase {
         let data = try JSONEncoder().encode(request)
         let decoded = try JSONDecoder().decode(BatchSTTRequest.self, from: data)
         XCTAssertEqual(decoded, request)
+        XCTAssertNil(decoded.biasingIntent)
+    }
+
+    func testBatchSTTRequestWithBiasingIntentRoundTripAndNilOmission() throws {
+        let ctx = STTContext(hotwords: ["NEMAR"], domainHint: "neuroscience", sessionGeneration: 8)
+        let optedIn = BatchSTTRequest(
+            samples: [0.1, 0.2],
+            language: "en",
+            mode: "normal",
+            aligned: true,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent
+        )
+        XCTAssertEqual(optedIn.biasingIntent, "en_ptt_final")
+        let data = try JSONEncoder().encode(optedIn)
+        let json = try jsonObject(from: data)
+        XCTAssertEqual(json["biasingIntent"] as? String, "en_ptt_final")
+        let decoded = try JSONDecoder().decode(BatchSTTRequest.self, from: data)
+        XCTAssertEqual(decoded, optedIn)
+
+        let legacyJSON = #"{"samples":[0.1,-0.2],"language":"en","mode":"normal"}"#
+        let legacyDecoded = try JSONDecoder().decode(BatchSTTRequest.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacyDecoded.biasingIntent)
+
+        let omitted = BatchSTTRequest(samples: [0.1], language: "en", mode: "normal", context: ctx)
+        let omittedJSON = try jsonObject(from: JSONEncoder().encode(omitted))
+        XCTAssertNil(omittedJSON["biasingIntent"], "Nil biasingIntent must be omitted on encode")
     }
 
     func testBatchSTTRequestLegacyPayloadDecodesContextAsNil() throws {
@@ -377,6 +404,12 @@ final class STTContextWireTests: XCTestCase {
         let ctx = STTContext(hotwords: ["Yooz"], sessionGeneration: 3)
         let batchWithContext = newBatchInit([0.5], "fr", "whispered", nil, ctx)
         XCTAssertEqual(batchWithContext.context, ctx)
+        XCTAssertNil(batchWithContext.biasingIntent)
+
+        let intentBatchInit: ([Float], String, String, Bool?, STTContext?, String?) -> BatchSTTRequest = BatchSTTRequest.init
+        let batchWithIntent = intentBatchInit([0.5], "en", "normal", true, ctx, BatchSTTRequest.enPTTFinalBiasingIntent)
+        XCTAssertEqual(batchWithIntent.context, ctx)
+        XCTAssertEqual(batchWithIntent.biasingIntent, "en_ptt_final")
 
         let legacyTouchUpInit: (
             String,

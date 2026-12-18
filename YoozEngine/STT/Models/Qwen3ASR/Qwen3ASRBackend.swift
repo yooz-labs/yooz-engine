@@ -32,15 +32,19 @@ public actor Qwen3ASRBackend {
 
     private var pipeline: Qwen3ASRPipeline?
     private var loadedDirectory: URL?
-    private var contextPromptConfig: Qwen3ASRContextPromptConfig = .fromEnvironment()
+    /// Packaged CP3 keeps Qwen context prompting disabled by default (`false`).
+    /// Bench/test callers may configure explicitly via `setContextPromptConfig(_:)`,
+    /// subject to the `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0` off override.
+    private var contextPromptConfig: Qwen3ASRContextPromptConfig = Qwen3ASRContextPromptConfig()
 
     private init() {}
 
     // MARK: - Public surface
 
     /// Runtime kill-switch for `STTContext` prompt conditioning.
+    /// Always returns `false` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` is explicitly off.
     public var qwenContextPromptingEnabled: Bool {
-        contextPromptConfig.enabled
+        contextPromptConfig.applyingOffOverride().enabled
     }
 
     /// Current context prompt conditioning configuration.

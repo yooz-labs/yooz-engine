@@ -64,6 +64,14 @@ struct HarnessMain {
     static let serviceName = "live.yooz.engine.xpc"
 
     static func main() async {
+        if CommandLine.arguments.contains("--g3-ptt") {
+            await G3PTTRunner.runG3PTT(arguments: CommandLine.arguments)
+            return
+        }
+        if CommandLine.arguments.contains("--g3-ptt-probe") {
+            await G3PTTRunner.runProbeChild(arguments: CommandLine.arguments)
+            return
+        }
         if CommandLine.arguments.contains("--batch-wav") {
             await runBatchMode()
             return
@@ -235,7 +243,10 @@ struct HarnessMain {
             log("BATCH_LOAD_FAIL \(error)")
             exit(1)
         }
-        log("BATCH_LOADED samples=\(samples.count) path=\(wavPath) concurrentStream=\(concurrentStream) warmRuns=\(warmRuns) idleSeconds=\(idleSeconds)")
+        log(
+            "BATCH_LOADED samples=\(samples.count) path=\(wavPath) "
+                + "concurrentStream=\(concurrentStream) warmRuns=\(warmRuns) idleSeconds=\(idleSeconds)"
+        )
 
         let transport = XPCTransport(serviceName: serviceName)
         let client = YoozEngineClient(transport: transport)
@@ -361,7 +372,7 @@ struct HarnessMain {
     /// Loads a WAV file's audio as `[Float]` via `AVAudioFile`, converting to
     /// 16kHz mono Float32 if the file isn't already in that format (the test
     /// corpus is, but this keeps the harness usable against arbitrary WAVs).
-    private static func loadFloat32Samples(path: String) throws -> [Float] {
+    static func loadFloat32Samples(path: String) throws -> [Float] {
         let url = URL(fileURLWithPath: path)
         let file = try AVAudioFile(forReading: url)
         let targetFormat = AVAudioFormat(

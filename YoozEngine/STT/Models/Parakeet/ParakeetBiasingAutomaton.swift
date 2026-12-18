@@ -40,6 +40,11 @@ public struct ParakeetBiasingAutomaton: Sendable {
         public var awardedPrefixReward: Float
         /// Cumulative completed tokens already credited on an ancestor prefix of this state.
         public var awardedPrefixTokens: Int
+        /// Optional deferred-apostrophe state linked from a pending terminal trie node
+        /// (engine#332: defer completion across bare apostrophes until next token/EOS).
+        public var deferredBoundaryState: Int?
+        /// True for synthetic deferred-apostrophe nodes (no outgoing trie edges).
+        public var isDeferredBoundary: Bool
     }
 
     public struct Transition: Sendable, Equatable {
@@ -61,18 +66,28 @@ public struct ParakeetBiasingAutomaton: Sendable {
     public let phraseCount: Int
     /// Fast-lookup set of all token IDs that can start a hotword from root state `0`.
     public let rootTokenIDs: Set<Int>
+    /// Sorted unique token IDs appearing on any trie edge (used for O(M) GPU sparse joint gather).
+    public let allTrieTokenIDs: [Int]
+    /// Precomputed per-state `(tokenID, slot)` continuations into `allTrieTokenIDs` (zero per-frame allocation).
+    public let activeContinuationTokenSlots: [[(tokenID: Int, slot: Int)]]
+    /// Precomputed per-state direct child `(tokenID, slot)` edges into `allTrieTokenIDs`.
+    public let directChildTokenSlots: [[(tokenID: Int, slot: Int)]]
 
     /// Optional dense O(1) mask of trailing word-boundary tokens (from `Tokenizer`).
     private let wordBoundaryMask: [Bool]?
     /// Optional explicit set of trailing word-boundary token IDs (for synthetic tests).
     private let wordBoundaryTokenSet: Set<Int>?
+    /// Optional dense O(1) mask of deferred word-boundary tokens (bare apostrophes `'`/`’`).
+    private let deferredBoundaryMask: [Bool]?
+    /// Optional explicit set of deferred word-boundary token IDs (for synthetic tests).
+    private let deferredBoundaryTokenSet: Set<Int>?
 
     public var isEmpty: Bool {
         phraseCount == 0
     }
 
-    /// Returns true if emitting `tokenID` counts as a trailing word boundary for confirming
-    /// a pending hotword completion.
+    /// Returns true if emitting `tokenID` counts as a definite trailing word boundary for
+    /// confirming a pending hotword completion.
     @inline(__always)
     public func isWordBoundary(token tokenID: Int) -> Bool {
         if let mask = wordBoundaryMask {
@@ -81,7 +96,30 @@ public struct ParakeetBiasingAutomaton: Sendable {
         if let set = wordBoundaryTokenSet {
             return set.contains(tokenID)
         }
-        return true
+        return !isDeferredWordBoundary(token: tokenID)
+    }
+
+    /// Returns true if emitting `tokenID` is a bare apostrophe (`'` / `’`) that defers
+    /// completion confirmation until the following token or EOS (engine#332).
+    @inline(__always)
+    public func isDeferredWordBoundary(token tokenID: Int) -> Bool {
+        if let mask = deferredBoundaryMask {
+            return tokenID >= 0 && tokenID < mask.count && mask[tokenID]
+        }
+        if let set = deferredBoundaryTokenSet {
+            return set.contains(tokenID)
+        }
+        return false
+    }
+
+    /// Returns `true` when `state` is a completed trie leaf (terminal with no child edges).
+    /// Used by the C2.1 greedy comparator to reset to root on completed leaves so
+    /// overlapping phrases (`New York` / `York City`) do not chain via failure links (engine#332).
+    @inline(__always)
+    public func isCompletedLeaf(state: Int) -> Bool {
+        guard state > 0, state < nodes.count else { return false }
+        let node = nodes[state]
+        return !node.isDeferredBoundary && node.terminalReward > 0 && node.children.isEmpty
     }
 
     /// Build an Aho-Corasick biasing automaton from already-encoded token ID sequences.
@@ -90,7 +128,8 @@ public struct ParakeetBiasingAutomaton: Sendable {
         completionLambda: Float = 1.2,
         potentialBeta: Float = 0.6,
         maxPotentialDepth: Int = 8,
-        wordBoundaryTokenIDs: Set<Int>? = nil
+        wordBoundaryTokenIDs: Set<Int>? = nil,
+        deferredBoundaryTokenIDs: Set<Int>? = nil
     ) {
         self.init(
             encodedPhrases: encodedPhrases,
@@ -98,7 +137,9 @@ public struct ParakeetBiasingAutomaton: Sendable {
             potentialBeta: potentialBeta,
             maxPotentialDepth: maxPotentialDepth,
             wordBoundaryMask: nil,
-            wordBoundaryTokenSet: wordBoundaryTokenIDs
+            wordBoundaryTokenSet: wordBoundaryTokenIDs,
+            deferredBoundaryMask: nil,
+            deferredBoundaryTokenSet: deferredBoundaryTokenIDs
         )
     }
 
@@ -108,15 +149,32 @@ public struct ParakeetBiasingAutomaton: Sendable {
         potentialBeta: Float,
         maxPotentialDepth: Int,
         wordBoundaryMask: [Bool]?,
-        wordBoundaryTokenSet: Set<Int>?
+        wordBoundaryTokenSet: Set<Int>?,
+        deferredBoundaryMask: [Bool]?,
+        deferredBoundaryTokenSet: Set<Int>?
     ) {
         self.completionLambda = completionLambda
         self.potentialBeta = min(max(0, potentialBeta), max(0, completionLambda))
         self.maxPotentialDepth = max(1, maxPotentialDepth)
         self.wordBoundaryMask = wordBoundaryMask
         self.wordBoundaryTokenSet = wordBoundaryTokenSet
+        self.deferredBoundaryMask = deferredBoundaryMask
+        self.deferredBoundaryTokenSet = deferredBoundaryTokenSet
+
+        let checkDeferred: (Int) -> Bool = { tokenID in
+            if let mask = deferredBoundaryMask {
+                return tokenID >= 0 && tokenID < mask.count && mask[tokenID]
+            }
+            if let set = deferredBoundaryTokenSet {
+                return set.contains(tokenID)
+            }
+            return false
+        }
 
         let checkBoundary: (Int) -> Bool = { tokenID in
+            if checkDeferred(tokenID) {
+                return false
+            }
             if let mask = wordBoundaryMask {
                 return tokenID >= 0 && tokenID < mask.count && mask[tokenID]
             }
@@ -135,7 +193,9 @@ public struct ParakeetBiasingAutomaton: Sendable {
                 terminalLength: 0,
                 potential: 0,
                 awardedPrefixReward: 0,
-                awardedPrefixTokens: 0
+                awardedPrefixTokens: 0,
+                deferredBoundaryState: nil,
+                isDeferredBoundary: false
             )
         ]
 
@@ -168,7 +228,9 @@ public struct ParakeetBiasingAutomaton: Sendable {
                             terminalLength: 0,
                             potential: pot,
                             awardedPrefixReward: 0,
-                            awardedPrefixTokens: 0
+                            awardedPrefixTokens: 0,
+                            deferredBoundaryState: nil,
+                            isDeferredBoundary: false
                         )
                     )
                     builtNodes[state].children[tokenID] = nextState
@@ -206,6 +268,16 @@ public struct ParakeetBiasingAutomaton: Sendable {
                 } else {
                     builtNodes[child].awardedPrefixReward = builtNodes[current].awardedPrefixReward
                     builtNodes[child].awardedPrefixTokens = builtNodes[current].awardedPrefixTokens
+                    // When an explicit trie phrase extends a pending terminal across a bare
+                    // apostrophe (e.g. hotwords ["can", "can't"]), carry the deferred terminal
+                    // mass onto the apostrophe node so `"can' "` still confirms `"can"` while
+                    // `"can't"` confirms only `"can't"` without double-counting.
+                    if checkDeferred(tokenID),
+                       builtNodes[current].terminalReward > builtNodes[current].awardedPrefixReward,
+                       builtNodes[child].terminalReward == 0 {
+                        builtNodes[child].terminalReward = builtNodes[current].terminalReward
+                        builtNodes[child].terminalLength = builtNodes[current].terminalLength
+                    }
                 }
 
                 var fail = builtNodes[current].failure
@@ -221,8 +293,80 @@ public struct ParakeetBiasingAutomaton: Sendable {
             }
         }
 
+        // 3. Allocate one deferred-apostrophe state per pending terminal node so
+        //    word-internal apostrophes (`can't` = `▁can`, `'`, `t`) defer confirmation
+        //    without allocating during decode (engine#332).
+        let trieNodeCount = builtNodes.count
+        for idx in 1..<trieNodeCount {
+            let node = builtNodes[idx]
+            guard node.terminalReward > node.awardedPrefixReward else { continue }
+            let deferredIdx = builtNodes.count
+            builtNodes.append(
+                Node(
+                    depth: node.depth,
+                    children: [:],
+                    failure: 0,
+                    terminalReward: node.terminalReward,
+                    terminalLength: node.terminalLength,
+                    potential: node.potential,
+                    awardedPrefixReward: node.awardedPrefixReward,
+                    awardedPrefixTokens: node.awardedPrefixTokens,
+                    deferredBoundaryState: nil,
+                    isDeferredBoundary: true
+                )
+            )
+            builtNodes[idx].deferredBoundaryState = deferredIdx
+        }
+
         self.nodes = builtNodes
         self.rootTokenIDs = Set(builtNodes[0].children.keys)
+
+        // Precompute sorted unique trie token IDs and per-state continuation slots
+        // so C2.2 decoding can gather only O(M) automaton token log-probs on GPU
+        // without copying or scanning the full 8192-token vocabulary per frame.
+        var uniqueTokens: Set<Int> = []
+        for node in builtNodes {
+            for tokenID in node.children.keys {
+                uniqueTokens.insert(tokenID)
+            }
+        }
+        let sortedTokens = uniqueTokens.sorted()
+        var slotByToken: [Int: Int] = [:]
+        slotByToken.reserveCapacity(sortedTokens.count)
+        for (slot, tok) in sortedTokens.enumerated() {
+            slotByToken[tok] = slot
+        }
+
+        let rootPairs: [(tokenID: Int, slot: Int)] = builtNodes[0].children.keys
+            .sorted()
+            .compactMap { tok in slotByToken[tok].map { (tok, $0) } }
+
+        var activeSlots = [[(tokenID: Int, slot: Int)]](repeating: [], count: builtNodes.count)
+        var directSlots = [[(tokenID: Int, slot: Int)]](repeating: [], count: builtNodes.count)
+        for stateIdx in 0..<builtNodes.count {
+            directSlots[stateIdx] = builtNodes[stateIdx].children.keys
+                .sorted()
+                .compactMap { tok in slotByToken[tok].map { (tok, $0) } }
+
+            if stateIdx == 0 || builtNodes[stateIdx].isDeferredBoundary {
+                activeSlots[stateIdx] = rootPairs
+            } else {
+                var combined: Set<Int> = self.rootTokenIDs
+                var cursor = stateIdx
+                while cursor != 0 {
+                    for tok in builtNodes[cursor].children.keys {
+                        combined.insert(tok)
+                    }
+                    cursor = builtNodes[cursor].failure
+                }
+                activeSlots[stateIdx] = combined.sorted().compactMap { tok in
+                    slotByToken[tok].map { (tok, $0) }
+                }
+            }
+        }
+        self.allTrieTokenIDs = sortedTokens
+        self.activeContinuationTokenSlots = activeSlots
+        self.directChildTokenSlots = directSlots
     }
 
     /// Convenience initializer compiling raw hotword strings via canonical SentencePiece `Tokenizer`.
@@ -261,9 +405,11 @@ public struct ParakeetBiasingAutomaton: Sendable {
 
         let vocabCount = tokenizer.vocabulary.count
         var mask = [Bool](repeating: false, count: vocabCount)
+        var deferredMask = [Bool](repeating: false, count: vocabCount)
         if !encoded.isEmpty {
             for id in 0..<vocabCount {
                 mask[id] = tokenizer.isTrailingWordBoundary(token: id)
+                deferredMask[id] = tokenizer.isBareApostrophe(token: id)
             }
         }
 
@@ -273,7 +419,9 @@ public struct ParakeetBiasingAutomaton: Sendable {
             potentialBeta: config.potentialBeta,
             maxPotentialDepth: config.maxPotentialDepth,
             wordBoundaryMask: mask,
-            wordBoundaryTokenSet: nil
+            wordBoundaryTokenSet: nil,
+            deferredBoundaryMask: deferredMask,
+            deferredBoundaryTokenSet: nil
         )
     }
 
@@ -361,10 +509,50 @@ public struct ParakeetBiasingAutomaton: Sendable {
 
         let currentNode = nodes[state]
         let phiBefore = currentNode.potential
+
+        // Word-internal apostrophe boundary guard (engine#332):
+        // Bare apostrophes (`'` / `’`) defer pending completion until the following
+        // token or EOS rather than immediately confirming inside contractions
+        // (`can't` = `▁can`, `'`, `t`).
+        if isDeferredWordBoundary(token: tokenID) {
+            var cursor = state
+            while cursor != 0 && nodes[cursor].children[tokenID] == nil {
+                cursor = nodes[cursor].failure
+            }
+            if let matched = nodes[cursor].children[tokenID] {
+                let phiAfter = nodes[matched].potential
+                return Transition(
+                    nextState: matched,
+                    delta: phiAfter - phiBefore,
+                    completionReward: 0,
+                    completedTokens: 0,
+                    isTrieMatch: true
+                )
+            }
+            if !currentNode.isDeferredBoundary, let deferred = currentNode.deferredBoundaryState {
+                let phiAfter = nodes[deferred].potential
+                return Transition(
+                    nextState: deferred,
+                    delta: phiAfter - phiBefore,
+                    completionReward: 0,
+                    completedTokens: 0,
+                    isTrieMatch: false
+                )
+            }
+            return Transition(
+                nextState: 0,
+                delta: -phiBefore,
+                completionReward: 0,
+                completedTokens: 0,
+                isTrieMatch: false
+            )
+        }
+
         let isBoundary = isWordBoundary(token: tokenID)
 
-        // 1. Confirm a pending completion at `state` ONLY if `tokenID` is a trailing word boundary.
-        //    Non-boundary subword continuations (e.g. `al` after `▁cat` in `catalog`) never confirm it.
+        // 1. Confirm a pending completion at `state` ONLY if `tokenID` is a definite trailing
+        //    word boundary. Non-boundary subword continuations (e.g. `al` after `▁cat` in
+        //    `catalog`, or `t` after deferred `▁can` + `'` in `can't`) never confirm it.
         var rComplete: Float = 0
         var completedTokens = 0
         if currentNode.terminalReward > 0 && isBoundary {

@@ -24,11 +24,13 @@ public struct Tokenizer: Sendable {
 
     private struct EncodingTables: Sendable {
         let unkTokenID: Int?
-        /// Mergeable NORMAL BPE pieces mapped to their lowest vocabulary ID
-        /// (lower ID == higher SentencePiece BPE merge priority).
-        let normalPieceToID: [String: Int]
+        /// Mergeable NORMAL BPE pieces keyed by exact UTF-8 bytes (matching C++
+        /// SentencePiece `std::string`, never Swift Unicode canonical equivalence
+        /// so `"e" + "\u{0301}"` never falsely matches `"é"`; engine#332).
+        /// Lower vocabulary ID == higher SentencePiece BPE merge priority.
+        let normalPieceToID: [[UInt8]: Int]
         /// Non-mergeable USER_DEFINED lexical symbols (e.g. digits `"0"..."9"` under `split_digits`).
-        let userDefinedLexicalToID: [String: Int]
+        let userDefinedLexicalToID: [[UInt8]: Int]
 
         static func build(from vocabulary: [String]) -> EncodingTables {
             // Detect whether the vocabulary uses SentencePiece `split_digits`
@@ -44,9 +46,9 @@ public struct Tokenizer: Sendable {
             }
 
             var unkID: Int?
-            var normalMap: [String: Int] = [:]
+            var normalMap: [[UInt8]: Int] = [:]
             normalMap.reserveCapacity(vocabulary.count)
-            var userDefMap: [String: Int] = [:]
+            var userDefMap: [[UInt8]: Int] = [:]
 
             for (id, piece) in vocabulary.enumerated() {
                 if piece == "<unk>" {
@@ -56,17 +58,18 @@ public struct Tokenizer: Sendable {
                 if piece.isEmpty || Tokenizer.isControlOrSpecialPiece(piece) {
                     continue
                 }
+                let utf8Bytes = Array(piece.utf8)
                 if !hasMultiCharDigitPiece,
                    piece.unicodeScalars.count == 1,
                    let scalar = piece.unicodeScalars.first,
                    scalar.value >= 0x30 && scalar.value <= 0x39 {
-                    if userDefMap[piece] == nil {
-                        userDefMap[piece] = id
+                    if userDefMap[utf8Bytes] == nil {
+                        userDefMap[utf8Bytes] = id
                     }
                     continue
                 }
-                if normalMap[piece] == nil {
-                    normalMap[piece] = id
+                if normalMap[utf8Bytes] == nil {
+                    normalMap[utf8Bytes] = id
                 }
             }
 
@@ -174,11 +177,28 @@ public struct Tokenizer: Sendable {
         return stripped.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) }
     }
 
-    /// Returns true if emitting token `id` terminates the preceding word:
+    /// Returns true if token `id` is a bare (non-word-start) apostrophe piece
+    /// (`'` or `’`). Bare apostrophes defer completion confirmation in
+    /// `ParakeetBiasingAutomaton` so contractions (`can't` = `▁can`, `'`, `t`)
+    /// never confirm the preceding stem (`can`), while closing quotes or plural
+    /// possessives (`'can' `, `cats'`) confirm once a trailing boundary or EOS
+    /// follows (engine#332).
+    public func isBareApostrophe(token id: Int) -> Bool {
+        guard id >= 0, id < vocabulary.count, !isSpecial(token: id) else { return false }
+        let piece = vocabulary[id]
+        return piece == "'" || piece == "\u{2019}"
+    }
+
+    /// Returns true if emitting token `id` definitely terminates the preceding word:
     /// starts with the SentencePiece word-boundary marker `"▁"`, or begins with a
-    /// punctuation/symbol separator (e.g. `.`, `,`, `?`, `!`, `:`, `'`, `-`).
+    /// non-apostrophe punctuation/symbol separator (e.g. `.`, `,`, `?`, `!`, `:`, `-`).
+    /// Bare apostrophes (`'` / `’`) return `false` here and are handled via
+    /// `isBareApostrophe(token:)` deferral in `ParakeetBiasingAutomaton`.
     public func isTrailingWordBoundary(token id: Int) -> Bool {
         guard id >= 0, id < vocabulary.count, !isSpecial(token: id) else { return false }
+        if isBareApostrophe(token: id) {
+            return false
+        }
         guard let first = vocabulary[id].unicodeScalars.first else { return false }
         if first == "\u{2581}" {
             return true
@@ -280,6 +300,12 @@ public struct Tokenizer: Sendable {
 
         for scalar in text.unicodeScalars {
             if isNmtRemovedScalar(scalar) {
+                // SentencePiece `nmt_nfkc` applies normalization left-to-right before
+                // dropping control scalars, so removing a control scalar must flush
+                // the preceding NFKC chunk and never merge an adjacent combining mark
+                // into the preceding base character (e.g., `cafe\u{0001}\u{0301}`
+                // stays `cafe` + `\u{0301}`, never composing `é`; engine#332).
+                flushChunk()
                 continue
             }
             if isNmtSpaceScalar(scalar) {
@@ -365,7 +391,7 @@ public struct Tokenizer: Sendable {
     // MARK: - Private BPE Implementation
 
     private struct BPESymbol {
-        var text: String
+        var bytes: [UInt8]
         var mergeable: Bool
     }
 
@@ -384,18 +410,19 @@ public struct Tokenizer: Sendable {
 
         let tables = encodingTablesBox.getOrBuild(vocabulary: vocabulary)
 
-        // Split into Unicode scalars (matching C++ SentencePiece UTF-8 code-point units).
+        // Split into Unicode scalars as exact UTF-8 byte slices (matching C++ SentencePiece
+        // UTF-8 code-point units without Swift canonical string equivalence).
         // Mark user-defined lexical symbols (e.g. digits under split_digits) as non-mergeable.
         var symbols: [BPESymbol] = []
         symbols.reserveCapacity(normalized.unicodeScalars.count)
         for scalar in normalized.unicodeScalars {
-            let s = String(scalar)
-            let isUserDef = (tables.userDefinedLexicalToID[s] != nil)
-            symbols.append(BPESymbol(text: s, mergeable: !isUserDef))
+            let scalarBytes = Array(String(scalar).utf8)
+            let isUserDef = (tables.userDefinedLexicalToID[scalarBytes] != nil)
+            symbols.append(BPESymbol(bytes: scalarBytes, mergeable: !isUserDef))
         }
 
         // Exact SentencePiece BPE greedy pair merging:
-        // At each iteration, merge the adjacent mergeable pair whose concatenation
+        // At each iteration, merge the adjacent mergeable pair whose UTF-8 concatenation
         // has the highest BPE score (lowest vocabulary ID in `normalPieceToID`),
         // breaking ties by leftmost index.
         while symbols.count >= 2 {
@@ -404,7 +431,8 @@ public struct Tokenizer: Sendable {
 
             for i in 0..<(symbols.count - 1) {
                 guard symbols[i].mergeable && symbols[i + 1].mergeable else { continue }
-                let candidate = symbols[i].text + symbols[i + 1].text
+                var candidate = symbols[i].bytes
+                candidate.append(contentsOf: symbols[i + 1].bytes)
                 if let rank = tables.normalPieceToID[candidate], rank < bestRank {
                     bestRank = rank
                     bestIndex = i
@@ -415,16 +443,16 @@ public struct Tokenizer: Sendable {
                 break
             }
 
-            symbols[bestIndex].text += symbols[bestIndex + 1].text
+            symbols[bestIndex].bytes.append(contentsOf: symbols[bestIndex + 1].bytes)
             symbols.remove(at: bestIndex + 1)
         }
 
         var ids: [Int] = []
         ids.reserveCapacity(symbols.count)
         for sym in symbols {
-            if !sym.mergeable, let id = tables.userDefinedLexicalToID[sym.text] {
+            if !sym.mergeable, let id = tables.userDefinedLexicalToID[sym.bytes] {
                 ids.append(id)
-            } else if let id = tables.normalPieceToID[sym.text] {
+            } else if let id = tables.normalPieceToID[sym.bytes] {
                 ids.append(id)
             } else if allowUnknown, let unk = tables.unkTokenID {
                 ids.append(unk)

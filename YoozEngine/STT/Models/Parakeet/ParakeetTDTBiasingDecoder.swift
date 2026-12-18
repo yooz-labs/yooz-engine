@@ -105,6 +105,19 @@ public struct TDTBiasedDecodeResult: Sendable {
 
 // MARK: - Step Evaluator Seam (MLX + Deterministic Test Double)
 
+/// Sparse joint-network log-probability output for one active beam hypothesis at frame `t`.
+/// Carries only the exact quantities C2.2 reads (`blankLP`, `topNB`, `topK` cutoff,
+/// 5 duration log-probs, and the `O(M)` automaton token log-probs), avoiding copying
+/// or scanning the full 8,192-token vocabulary on CPU per frame.
+public struct TDTSparseJointOutput: Sendable {
+    public let blankLogProb: Float
+    public let topNonBlankToken: Int
+    public let topNonBlankLogProb: Float
+    public let topKThresholdLogProb: Float
+    public let durationLogProbs: [Float]
+    public let queriedTokenLogProbs: [Float]
+}
+
 /// Abstraction over TDT prediction + joint evaluation so `C2.0`, `C2.1`, and `C2.2`
 /// run identically on live MLX weights and deterministic synthetic logit tables.
 public protocol TDTStepEvaluator {
@@ -125,6 +138,12 @@ public protocol TDTStepEvaluator {
         frame: Int,
         states: [PredictorState]
     ) -> [(tokenLogProbs: [Float], durationLogProbs: [Float])]
+    func evaluateJointSparse(
+        frame: Int,
+        states: [PredictorState],
+        queriedTokenIDs: [Int],
+        topK: Int
+    ) -> [TDTSparseJointOutput]
 }
 
 public extension TDTStepEvaluator {
@@ -142,6 +161,32 @@ public extension TDTStepEvaluator {
             (
                 tokenLogProbs: ParakeetTDTBiasingAlgorithms.logSoftmax($0.tokenLogits),
                 durationLogProbs: ParakeetTDTBiasingAlgorithms.logSoftmax($0.durationLogits)
+            )
+        }
+    }
+
+    func evaluateJointSparse(
+        frame: Int,
+        states: [PredictorState],
+        queriedTokenIDs: [Int],
+        topK: Int
+    ) -> [TDTSparseJointOutput] {
+        let blank = blankToken
+        return evaluateJointLogProbs(frame: frame, states: states).map { row in
+            let tokLP = row.tokenLogProbs
+            let ranked = ParakeetTDTBiasingAlgorithms.topKIndices(tokLP, limit: blank, k: max(1, topK))
+            let topNB = ranked[0]
+            let kthLP = ranked.last?.value ?? topNB.value
+            let queried = queriedTokenIDs.map { id -> Float in
+                (id >= 0 && id < blank) ? tokLP[id] : -Float.infinity
+            }
+            return TDTSparseJointOutput(
+                blankLogProb: tokLP[blank],
+                topNonBlankToken: topNB.index,
+                topNonBlankLogProb: topNB.value,
+                topKThresholdLogProb: kthLP,
+                durationLogProbs: row.durationLogProbs,
+                queriedTokenLogProbs: queried
             )
         }
     }
@@ -175,11 +220,24 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
     private let joint: JointNetwork
     private let totalJointOutputs: Int
     private var nextStateID: Int = 0
+    private var evaluatedStateIDs: Set<Int> = []
+    private var cachedQueriedTokenIDs: [Int] = []
+    private var cachedQueriedIndexArray: MLXArray?
 
     private func allocateStateID() -> Int {
         let id = nextStateID
         nextStateID += 1
         return id
+    }
+
+    private func pendingHiddenTensors(for states: [State]) -> [MLXArray] {
+        var pending: [MLXArray] = []
+        for state in states where !evaluatedStateIDs.contains(state.stateID) {
+            evaluatedStateIDs.insert(state.stateID)
+            pending.append(state.nextHidden.0)
+            pending.append(state.nextHidden.1)
+        }
+        return pending
     }
 
     public func stateKey(_ state: State) -> Int? {
@@ -219,7 +277,7 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
             c.dtype == targetDtype ? c : c.asType(targetDtype)
         )
         let predProj = joint.projectPredictor(decOutCast)
-        eval(predProj, nextHC.0, nextHC.1)
+        // Leave lazy: materialized in the same single `eval` as the next joint step.
         return State(
             stateID: allocateStateID(),
             lastToken: blankToken,
@@ -238,7 +296,7 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
             c.dtype == targetDtype ? c : c.asType(targetDtype)
         )
         let predProj = joint.projectPredictor(decOutCast)
-        eval(predProj, nextHC.0, nextHC.1)
+        // Leave lazy: materialized with the next joint evaluation in ONE Metal submit.
         return State(
             stateID: allocateStateID(),
             lastToken: emittedToken,
@@ -250,9 +308,9 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
 
     public func advancePredictors(requests: [(state: State, emittedToken: Int)]) -> [State] {
         guard !requests.isEmpty else { return [] }
-        // Note: `MultiLayerLSTM` in `Layers/LSTM.swift` is batch-1 (`[1, 1, hidden]`);
-        // deduplicate identical `(parentStateID, emittedToken)` pairs (e.g. duration branches)
-        // and materialize all unique predictor steps in ONE `eval` call.
+        // Deduplicate identical `(parentStateID, emittedToken)` pairs (e.g. duration branches)
+        // and leave lazy so predictor LSTM + projection fuse into the next joint `eval`
+        // without an extra GPU->CPU synchronization barrier per emitted token.
         struct Key: Hashable {
             let parentID: Int
             let token: Int
@@ -260,8 +318,6 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
         var uniqueMap: [Key: Int] = [:]
         var uniqueStates: [State] = []
         uniqueStates.reserveCapacity(requests.count)
-        var arraysToEval: [MLXArray] = []
-        arraysToEval.reserveCapacity(requests.count * 3)
         var resultIndices: [Int] = []
         resultIndices.reserveCapacity(requests.count)
 
@@ -277,9 +333,6 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
             let nextH = h.dtype == targetDtype ? h : h.asType(targetDtype)
             let nextC = c.dtype == targetDtype ? c : c.asType(targetDtype)
             let predProj = joint.projectPredictor(decOutCast)
-            arraysToEval.append(predProj)
-            arraysToEval.append(nextH)
-            arraysToEval.append(nextC)
             let idx = uniqueStates.count
             uniqueMap[key] = idx
             resultIndices.append(idx)
@@ -292,9 +345,6 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
                     nextHidden: (nextH, nextC)
                 )
             )
-        }
-        if !arraysToEval.isEmpty {
-            eval(arraysToEval)
         }
         return resultIndices.map { uniqueStates[$0] }
     }
@@ -314,7 +364,12 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
 
         let jointOut = joint.forwardWithProjected(encProjected: encSlice, predProjected: predBatch)
         let flat = jointOut.reshaped([states.count, totalJointOutputs]).asType(.float32)
-        eval(flat)
+        let pendingHidden = pendingHiddenTensors(for: states)
+        if pendingHidden.isEmpty {
+            eval(flat)
+        } else {
+            eval([flat] + pendingHidden)
+        }
         let allValues = flat.asArray(Float.self)
 
         let tokCount = blankToken + 1
@@ -349,7 +404,12 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
         let tokCount = blankToken + 1
         let tokLP = MLXNN.logSoftmax(flat[0..., 0..<tokCount], axis: -1)
         let durLP = MLXNN.logSoftmax(flat[0..., tokCount...], axis: -1)
-        eval(tokLP, durLP)
+        let pendingHidden = pendingHiddenTensors(for: states)
+        if pendingHidden.isEmpty {
+            eval(tokLP, durLP)
+        } else {
+            eval([tokLP, durLP] + pendingHidden)
+        }
 
         let tokValues = tokLP.asArray(Float.self)
         let durValues = durLP.asArray(Float.self)
@@ -364,6 +424,102 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
                 tokenLogProbs: Array(tokValues[tBase..<(tBase + tokCount)]),
                 durationLogProbs: Array(durValues[dBase..<(dBase + durCount)])
             ))
+        }
+        return out
+    }
+
+    /// GPU-accelerated sparse joint evaluation transferring only `O(B * (8 + M))`
+    /// scalars (blankLP, top-1 non-blank, top-K cutoff, 5 duration log-probs, and
+    /// the `M` automaton token log-probs) instead of `B * 8193` floats per frame,
+    /// fused with any pending predictor LSTM steps in ONE Metal dispatch + sync.
+    /// Mathematically identical to `evaluateJointLogProbs` + CPU `topKIndices`.
+    public func evaluateJointSparse(
+        frame: Int,
+        states: [State],
+        queriedTokenIDs: [Int],
+        topK: Int
+    ) -> [TDTSparseJointOutput] {
+        guard !states.isEmpty else { return [] }
+        let encSlice = allEncProjected[0..., frame..<(frame + 1), 0...]
+        let predBatch: MLXArray
+        if states.count == 1 {
+            predBatch = states[0].predProjected
+        } else {
+            predBatch = concatenated(states.map(\.predProjected), axis: 0)
+        }
+
+        let jointOut = joint.forwardWithProjected(encProjected: encSlice, predProjected: predBatch)
+        let flat = jointOut.reshaped([states.count, totalJointOutputs]).asType(.float32)
+        let tokCount = blankToken + 1
+        let tokLogits = flat[0..., 0..<tokCount]
+        let tokLogZ = tokLogits.logSumExp(axis: -1, keepDims: true)
+        let blankLP = tokLogits[0..., blankToken..<(blankToken + 1)] - tokLogZ
+
+        let nbLogits = tokLogits[0..., 0..<blankToken]
+        let topNBIdx = argMax(nbLogits, axis: -1)
+        let topNBVal = nbLogits.max(axis: -1, keepDims: true)
+        let topNBLP = topNBVal - tokLogZ
+
+        let effectiveK = min(max(1, topK), blankToken)
+        let kthAscIdx = blankToken - effectiveK
+        let kthVal = partitioned(nbLogits, kth: kthAscIdx, axis: -1)[0..., kthAscIdx..<(kthAscIdx + 1)]
+        let topKLP = kthVal - tokLogZ
+
+        let durLP = MLXNN.logSoftmax(flat[0..., tokCount...], axis: -1)
+        let durCount = durations.count
+
+        let autoCount = queriedTokenIDs.count
+        let packedFloats: MLXArray
+        if autoCount > 0 {
+            let idxArray: MLXArray
+            if cachedQueriedTokenIDs == queriedTokenIDs, let existing = cachedQueriedIndexArray {
+                idxArray = existing
+            } else {
+                let clamped = queriedTokenIDs.map { id -> Int32 in
+                    (id >= 0 && id < blankToken) ? Int32(id) : 0
+                }
+                let built = MLXArray(clamped)
+                cachedQueriedTokenIDs = queriedTokenIDs
+                cachedQueriedIndexArray = built
+                idxArray = built
+            }
+            let autoLP = nbLogits.take(idxArray, axis: -1) - tokLogZ
+            packedFloats = concatenated([blankLP, topNBLP, topKLP, durLP, autoLP], axis: -1)
+        } else {
+            packedFloats = concatenated([blankLP, topNBLP, topKLP, durLP], axis: -1)
+        }
+
+        let pendingHidden = pendingHiddenTensors(for: states)
+        if pendingHidden.isEmpty {
+            eval(topNBIdx, packedFloats)
+        } else {
+            eval([topNBIdx, packedFloats] + pendingHidden)
+        }
+
+        let topNBIdxVals = topNBIdx.asArray(Int32.self)
+        let packedVals = packedFloats.asArray(Float.self)
+        let rowStride = 3 + durCount + autoCount
+
+        var out: [TDTSparseJointOutput] = []
+        out.reserveCapacity(states.count)
+        for b in 0..<states.count {
+            let base = b * rowStride
+            let durStart = base + 3
+            let autoStart = durStart + durCount
+            let durSlice = Array(packedVals[durStart..<autoStart])
+            let queriedSlice = autoCount > 0
+                ? Array(packedVals[autoStart..<(autoStart + autoCount)])
+                : []
+            out.append(
+                TDTSparseJointOutput(
+                    blankLogProb: packedVals[base],
+                    topNonBlankToken: Int(topNBIdxVals[b]),
+                    topNonBlankLogProb: packedVals[base + 1],
+                    topKThresholdLogProb: packedVals[base + 2],
+                    durationLogProbs: durSlice,
+                    queriedTokenLogProbs: queriedSlice
+                )
+            )
         }
         return out
     }
@@ -683,6 +839,11 @@ public enum ParakeetTDTBiasingAlgorithms {
                 )
                 state = evaluator.advancePredictor(from: state, emittedToken: chosenToken)
                 automatonState = automaton.step(from: automatonState, token: chosenToken).nextState
+                // Preserve greedy root reset on completed leaves so overlapping phrases
+                // (`New York` / `York City`) do not chain via failure links (engine#332).
+                if automaton.isCompletedLeaf(state: automatonState) {
+                    automatonState = 0
+                }
             }
 
             let (nextTime, nextZero) = advanceTime(
@@ -809,9 +970,11 @@ public enum ParakeetTDTBiasingAlgorithms {
                 )
                 buckets[t].removeAll(keepingCapacity: true)
 
-                let jointOutputs = evaluator.evaluateJointLogProbs(
+                let jointOutputs = evaluator.evaluateJointSparse(
                     frame: t,
-                    states: activeHyps.map(\.predictorState)
+                    states: activeHyps.map(\.predictorState),
+                    queriedTokenIDs: automaton.allTrieTokenIDs,
+                    topK: config.topKNonBlank
                 )
                 totalSteps += 1
 
@@ -819,13 +982,13 @@ public enum ParakeetTDTBiasingAlgorithms {
                 pendingNonBlank.reserveCapacity(activeHyps.count * 3)
 
                 for (hIdx, hyp) in activeHyps.enumerated() {
-                    let tokenLP = jointOutputs[hIdx].tokenLogProbs
-                    let durLP = jointOutputs[hIdx].durationLogProbs
+                    let row = jointOutputs[hIdx]
+                    let durLP = row.durationLogProbs
 
-                    let blankLP = tokenLP[blankToken]
-                    let topK = topKIndices(tokenLP, limit: blankToken, k: config.topKNonBlank)
-                    let topNB = topK[0]
-                    let blankMarginLP = blankLP - topNB.value
+                    let blankLP = row.blankLogProb
+                    let topNBToken = row.topNonBlankToken
+                    let topNBLP = row.topNonBlankLogProb
+                    let blankMarginLP = blankLP - topNBLP
 
                     let durRanked = topKIndices(durLP, limit: evaluator.durations.count, k: 2)
                     let bestDurIdx = durRanked[0].index
@@ -845,7 +1008,7 @@ public enum ParakeetTDTBiasingAlgorithms {
 
                     // 1. Retained unbiased greedy hypothesis (ALWAYS preserved, exact greedy rule).
                     if hyp.isUnbiased {
-                        let greedyToken = blankLP > topNB.value ? blankToken : topNB.index
+                        let greedyToken = blankLP > topNBLP ? blankToken : topNBToken
                         let (nextFrame, nextZero) = advanceTime(
                             frame: t,
                             duration: bestDurFrames,
@@ -867,7 +1030,7 @@ public enum ParakeetTDTBiasingAlgorithms {
                             nextUnbiased.isUnbiased = true
                             buckets[targetBucket].append(nextUnbiased)
                         } else {
-                            let newAc = hyp.acousticLogProb + tokenLP[greedyToken] + durLP[bestDurIdx]
+                            let newAc = hyp.acousticLogProb + topNBLP + durLP[bestDurIdx]
                             pendingNonBlank.append(
                                 PendingNonBlankExpansion(
                                     parentState: hyp.predictorState,
@@ -892,9 +1055,9 @@ public enum ParakeetTDTBiasingAlgorithms {
                     // 2. Beam blank transition (NEVER boosted! Δ = 0, preserves automatonState).
                     //    Fast path: only spawn blank when blank is winning or competitive with topNB
                     //    (avoids spawning doomed blank hypotheses on high-confidence speech frames).
-                    let unbiasedAlreadyEmittedBlank = hyp.isUnbiased && (blankLP > topNB.value)
-                    let blankCompetitive = (blankLP >= topNB.value - config.beamMaxBlankMargin)
-                    if !unbiasedAlreadyEmittedBlank && (blankLP > topNB.value || (blankCompetitive && !hyp.isUnbiased)) {
+                    let unbiasedAlreadyEmittedBlank = hyp.isUnbiased && (blankLP > topNBLP)
+                    let blankCompetitive = (blankLP >= topNBLP - config.beamMaxBlankMargin)
+                    if !unbiasedAlreadyEmittedBlank && (blankLP > topNBLP || (blankCompetitive && !hyp.isUnbiased)) {
                         let posDurFrames = evaluator.durations[bestPosDurIdx]
                         let nextBlankFrame = min(maxLen, t + max(1, posDurFrames))
                         let newAc = hyp.acousticLogProb + blankLP + durLP[bestPosDurIdx]
@@ -911,59 +1074,65 @@ public enum ParakeetTDTBiasingAlgorithms {
                     // Fast path: on strongly blank-dominated frames (`blankMarginLP > beamMaxBlankMargin`),
                     // biasing is ineligible and blank dominates -> skip non-blank LSTM expansions entirely.
                     let allowAutomatonBoost = (blankMarginLP <= config.beamMaxBlankMargin)
-                    if !allowAutomatonBoost && blankLP > topNB.value {
+                    if !allowAutomatonBoost && blankLP > topNBLP {
                         continue
                     }
 
                     // 3. Candidate non-blank transitions (lazy beam: only branch off greedy on
                     //    plausible automaton edges, keeping non-entity frames single-path fast).
-                    let activeTrieTokens = allowAutomatonBoost
-                        ? automaton.activeContinuationTokens(from: hyp.automatonState)
+                    let activeSlots = allowAutomatonBoost
+                        ? automaton.activeContinuationTokenSlots[hyp.automatonState]
                         : []
 
-                    var candTokens: [Int] = []
+                    var candTokens: [(tokenID: Int, logProb: Float)] = []
                     candTokens.reserveCapacity(6)
-                    var seenCand: Set<Int> = []
+
+                    func appendCandidate(_ tokenID: Int, _ logProb: Float) {
+                        for existing in candTokens where existing.tokenID == tokenID {
+                            return
+                        }
+                        candTokens.append((tokenID, logProb))
+                    }
 
                     // Expand top-1 non-blank for non-unbiased hypotheses on speech frames
                     // (or when abandoning a partial match on borderline frames).
-                    if !hyp.isUnbiased && (blankLP <= topNB.value || hyp.automatonState != 0) {
-                        if seenCand.insert(topNB.index).inserted {
-                            candTokens.append(topNB.index)
-                        }
-                    } else if hyp.isUnbiased && blankLP <= topNB.value && activeTrieTokens.contains(topNB.index) {
+                    if !hyp.isUnbiased && (blankLP <= topNBLP || hyp.automatonState != 0) {
+                        appendCandidate(topNBToken, topNBLP)
+                    } else if hyp.isUnbiased && blankLP <= topNBLP
+                        && activeSlots.contains(where: { $0.tokenID == topNBToken }) {
                         // Allow unbiased hypothesis to enter the trie on its own top-1 token.
-                        if seenCand.insert(topNB.index).inserted {
-                            candTokens.append(topNB.index)
-                        }
+                        appendCandidate(topNBToken, topNBLP)
                     }
 
                     // Add top-K acoustic tokens that enter or continue the automaton.
                     if allowAutomatonBoost {
-                        for entry in topK {
-                            if activeTrieTokens.contains(entry.index),
-                               (topNB.value - entry.value) <= config.beamMaxTokenMargin,
-                               seenCand.insert(entry.index).inserted {
-                                candTokens.append(entry.index)
+                        let kthLP = row.topKThresholdLogProb
+                        let queriedLPs = row.queriedTokenLogProbs
+                        for entry in activeSlots {
+                            let lp = queriedLPs[entry.slot]
+                            if lp >= kthLP && (topNBLP - lp) <= config.beamMaxTokenMargin {
+                                appendCandidate(entry.tokenID, lp)
                             }
                         }
                         if hyp.automatonState != 0 {
-                            for (childTok, _) in automaton.directChildren(of: hyp.automatonState) {
-                                guard childTok >= 0 && childTok < blankToken else { continue }
-                                if (topNB.value - tokenLP[childTok]) <= config.beamMaxTokenMargin,
-                                   seenCand.insert(childTok).inserted {
-                                    candTokens.append(childTok)
+                            for child in automaton.directChildTokenSlots[hyp.automatonState] {
+                                guard child.tokenID >= 0 && child.tokenID < blankToken else { continue }
+                                let lp = queriedLPs[child.slot]
+                                if (topNBLP - lp) <= config.beamMaxTokenMargin {
+                                    appendCandidate(child.tokenID, lp)
                                 }
                             }
                         }
                     }
 
-                    for candTok in candTokens {
+                    for cand in candTokens {
+                        let candTok = cand.tokenID
+                        let candLP = cand.logProb
                         let tr = automaton.step(from: hyp.automatonState, token: candTok)
 
                         // Do not spawn a duplicate non-trie child off the unbiased hyp when it's
                         // identical to the retained unbiased greedy non-blank move.
-                        if hyp.isUnbiased && !tr.isTrieMatch && candTok == topNB.index && blankLP <= topNB.value {
+                        if hyp.isUnbiased && !tr.isTrieMatch && candTok == topNBToken && blankLP <= topNBLP {
                             continue
                         }
 
@@ -973,7 +1142,7 @@ public enum ParakeetTDTBiasingAlgorithms {
                         var effectiveCompleted = tr.completedTokens
                         if tr.isTrieMatch {
                             let withinAcoustic = allowAutomatonBoost
-                                && (topNB.value - tokenLP[candTok]) <= config.beamMaxTokenMargin
+                                && (topNBLP - candLP) <= config.beamMaxTokenMargin
                             if !withinAcoustic {
                                 effectiveNextState = 0
                                 // Preserve any word-boundary completion earned by leaving `hyp.automatonState`,
@@ -1007,7 +1176,7 @@ public enum ParakeetTDTBiasingAlgorithms {
                                 maxSymbols: evaluator.maxSymbols
                             )
                             let targetBucket = min(maxLen, nextFrame)
-                            let newAc = hyp.acousticLogProb + tokenLP[candTok] + durLP[durIdx]
+                            let newAc = hyp.acousticLogProb + candLP + durLP[durIdx]
                             let newBias = hyp.biasingScore + effectiveDelta
                             let newTotal = newAc + newBias
 

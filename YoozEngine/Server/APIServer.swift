@@ -704,7 +704,10 @@ final class APIServer: ObservableObject {
                 return false
             default:
                 loadEndpointLogger.warning(
-                    "Unrecognized ?wait query value: \"\(value, privacy: .public)\". Treating as ?wait=false (fire-and-forget); use 'true'/'1'/'yes' for blocking semantics."
+                    """
+                    Unrecognized ?wait query value: "\(value, privacy: .public)". Treating as ?wait=false (fire-and-forget); \
+                    use 'true'/'1'/'yes' for blocking semantics.
+                    """
                 )
                 return false
             }
@@ -2051,7 +2054,7 @@ final class APIServer: ObservableObject {
                 contextAppName: body.contextAppName
             )
 
-            var warnings: [String]? = nil
+            var warnings: [String]?
             if let reason = result.fallbackReason {
                 warnings = [reason]
             }
@@ -2643,7 +2646,9 @@ final class APIServer: ObservableObject {
                         aligned = try await engine.batchTranscribeAligned(
                             samples: body.samples,
                             mode: mode,
-                            context: batchContext
+                            language: language,
+                            context: batchContext,
+                            biasingIntent: body.biasingIntent
                         )
                     } catch YoozSTTError.notReady {
                         // Distinguishable from silent-input 200s: callers
@@ -2711,9 +2716,22 @@ final class APIServer: ObservableObject {
                         language: language.rawValue
                     ))
                 }
-                let result = await engine.batchTranscribe(
-                    samples: body.samples, mode: mode, context: batchContext
-                )
+                let result: ParakeetResult
+                do {
+                    result = try await engine.batchTranscribeText(
+                        samples: body.samples,
+                        mode: mode,
+                        language: language,
+                        context: batchContext,
+                        biasingIntent: body.biasingIntent
+                    )
+                } catch YoozSTTError.notReady {
+                    return errorResponse(
+                        status: .serviceUnavailable,
+                        message: "STT model is not loaded for the requested language",
+                        code: "stt_not_loaded"
+                    )
+                }
                 return try jsonResponse(YoozEngineWire.TranscriptionResult(
                     text: result.text,
                     finalized: result.finalized,
