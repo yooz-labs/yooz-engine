@@ -82,6 +82,17 @@ public struct TouchUpClient: Sendable {
         let data = try await engine.post("/v1/touchup/download/cancel", body: body)
         return try JSONDecoder().decode(TouchUpModelInfo.self, from: data)
     }
+
+    /// Pre-warm the active TouchUp model's prefix KV snapshot for `request.mode`
+    /// and context hints (`POST /v1/touchup/prewarm`). Non-blocking if weights
+    /// are uncached on disk (`.notLoaded`, no HF download) or reloading in the
+    /// background after a 16 GB Air idle-unload (`.reloading`).
+    @discardableResult
+    public func prewarm(_ request: TouchUpPrewarmRequest) async throws -> TouchUpPrewarmResponse {
+        let body = try JSONEncoder().encode(request)
+        let data = try await engine.post("/v1/touchup/prewarm", body: body)
+        return try JSONDecoder().decode(TouchUpPrewarmResponse.self, from: data)
+    }
 }
 
 // MARK: - LLM model management

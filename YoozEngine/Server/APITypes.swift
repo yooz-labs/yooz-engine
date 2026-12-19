@@ -92,6 +92,7 @@ extension LLMModelsResponse: ResponseEncodable {}
 extension TouchUpResponse: ResponseEncodable {}
 extension TouchUpModelInfo: ResponseEncodable {}
 extension TouchUpModelsResponse: ResponseEncodable {}
+extension TouchUpPrewarmResponse: ResponseEncodable {}
 extension GrammarCheckResponse: ResponseEncodable {}
 extension VADResponse: ResponseEncodable {}
 

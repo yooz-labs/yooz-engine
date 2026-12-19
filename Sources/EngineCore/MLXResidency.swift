@@ -67,6 +67,10 @@ public final class MLXResidency: @unchecked Sendable {
     /// so `counts.count` is exactly the number of resident categories.
     private var counts: [MLXModelCategory: Int] = [:]
 
+    /// Optional per-category buffer cache cap overrides (e.g. `384 MB` for `.touchUp`
+    /// when `yooz-quality-v3` 4B is resident on a `<= 16 GB` Air).
+    private var categoryBudgetOverrides: [MLXModelCategory: Int] = [:]
+
     /// Public so tests can use an isolated instance instead of mutating
     /// `shared`.
     public init() {}
@@ -78,6 +82,15 @@ public final class MLXResidency: @unchecked Sendable {
         max(1, count) * EngineConfig.mlxCacheBudgetPerCategoryBytes
     }
 
+    private func lockedBudgetBytes() -> Int {
+        guard !counts.isEmpty else {
+            return Self.budgetBytes(forResidentCount: 0)
+        }
+        return counts.keys.reduce(0) { total, category in
+            total + (categoryBudgetOverrides[category] ?? EngineConfig.mlxCacheBudgetPerCategoryBytes)
+        }
+    }
+
     /// Mark a model in `category` resident. Idempotent at the category level for
     /// the budget (a second model in the same category does not grow it). Never
     /// flushes — a load only grows the budget. Returns the directive to apply.
@@ -87,7 +100,7 @@ public final class MLXResidency: @unchecked Sendable {
         defer { lock.unlock() }
         counts[category, default: 0] += 1
         return MLXResidencyDirective(
-            cacheLimitBytes: Self.budgetBytes(forResidentCount: counts.count),
+            cacheLimitBytes: lockedBudgetBytes(),
             flush: false
         )
     }
@@ -108,8 +121,31 @@ public final class MLXResidency: @unchecked Sendable {
             }
         }
         return MLXResidencyDirective(
-            cacheLimitBytes: Self.budgetBytes(forResidentCount: counts.count),
+            cacheLimitBytes: lockedBudgetBytes(),
             flush: counts.isEmpty
+        )
+    }
+
+    /// Override (or clear with `nil`) the per-category cache cap for `category`
+    /// without altering its resident refcount (ENG-602 16 GB Air governor).
+    @discardableResult
+    public func setCategoryBudgetOverride(
+        _ budgetBytes: Int?,
+        for category: MLXModelCategory
+    ) -> MLXResidencyDirective {
+        lock.lock()
+        defer { lock.unlock() }
+        if let budgetBytes {
+            categoryBudgetOverrides[category] = min(
+                max(1, budgetBytes),
+                EngineConfig.mlxCacheBudgetPerCategoryBytes
+            )
+        } else {
+            categoryBudgetOverrides[category] = nil
+        }
+        return MLXResidencyDirective(
+            cacheLimitBytes: lockedBudgetBytes(),
+            flush: false
         )
     }
 
@@ -119,7 +155,7 @@ public final class MLXResidency: @unchecked Sendable {
     public func currentCacheLimitBytes() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return Self.budgetBytes(forResidentCount: counts.count)
+        return lockedBudgetBytes()
     }
 
     /// Whether any model in `category` is currently resident. Test / diagnostic
@@ -128,5 +164,77 @@ public final class MLXResidency: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (counts[category] ?? 0) > 0
+    }
+}
+
+/// System memory pressure level consumed by `TouchUpEngine`'s Residency Governor.
+public enum TouchUpMemoryPressureLevel: String, Sendable, Equatable {
+    case normal
+    case warning
+    case critical
+}
+
+/// RAM-tiered TouchUp residency policy (ENG-602).
+///
+/// Parameterized by `physicalMemoryBytes` so 16 GB Air rules can be tested
+/// deterministically on 64 GB dev machines without mocking global system APIs.
+public struct TouchUpResidencyPolicy: Equatable, Sendable {
+    public enum MemoryTier: String, Equatable, Sendable {
+        case constrained16GB
+        case standard24GBPlus
+    }
+
+    public let physicalMemoryBytes: UInt64
+    public let tier: MemoryTier
+    /// True on `<= 18 GiB` Macs: keep `yooz-light-v3` permanently hot even when
+    /// `yooz-quality-v3` is active so post-idle-unload requests fall back with zero stall.
+    public let keepLightHotWithQuality: Bool
+    /// `.touchUp` MLX buffer cache cap when 4B (`yooz-quality-v3`) is resident.
+    public let touchUpCacheCapWhen4BLoadedBytes: Int
+    /// Standard `.touchUp` MLX buffer cache cap (`512 MB`).
+    public let standardTouchUpCacheCapBytes: Int
+    /// Idle TTL (seconds) before unloading `yooz-quality-v3` while preserving
+    /// `activeModel == .quality`. `0` disables idle unload (`>= 24 GB` tier).
+    public let qualityIdleTTLSeconds: TimeInterval
+
+    public init(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.physicalMemoryBytes = physicalMemoryBytes
+        self.standardTouchUpCacheCapBytes = EngineConfig.mlxCacheBudgetPerCategoryBytes
+
+        if physicalMemoryBytes <= EngineConfig.constrainedMemoryThresholdBytes {
+            self.tier = .constrained16GB
+            self.keepLightHotWithQuality = true
+
+            let cacheMB: Int
+            if let raw = environment[EngineConfig.mlxAir4BCacheMBEnvVar]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int(raw), parsed > 0 {
+                cacheMB = min(parsed, 512)
+            } else {
+                cacheMB = EngineConfig.defaultAir4BCacheLimitMB
+            }
+            self.touchUpCacheCapWhen4BLoadedBytes = cacheMB * 1024 * 1024
+
+            if let rawTTL = environment[EngineConfig.touchUp4BIdleTTLSecEnvVar]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsedTTL = TimeInterval(rawTTL), parsedTTL >= 0 {
+                self.qualityIdleTTLSeconds = parsedTTL
+            } else {
+                self.qualityIdleTTLSeconds = EngineConfig.defaultAir4BIdleTTLSeconds
+            }
+        } else {
+            self.tier = .standard24GBPlus
+            self.keepLightHotWithQuality = false
+            self.touchUpCacheCapWhen4BLoadedBytes = EngineConfig.mlxCacheBudgetPerCategoryBytes
+            self.qualityIdleTTLSeconds = 0
+        }
+    }
+
+    /// Target `.touchUp` MLX cache cap for the current 4B residency state.
+    public func touchUpCacheCapBytes(isQuality4BLoaded: Bool) -> Int {
+        isQuality4BLoaded ? touchUpCacheCapWhen4BLoadedBytes : standardTouchUpCacheCapBytes
     }
 }

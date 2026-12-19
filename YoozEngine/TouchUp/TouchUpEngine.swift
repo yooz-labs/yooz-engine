@@ -26,7 +26,19 @@ public actor TouchUpEngine {
     /// (the real, disk-backed instance under `EngineConfig.stateDirectory`)
     /// so the persisted-selection contract (engine#226) is only real for
     /// this instance — see `init(selectionStore:)`.
-    public static let shared = TouchUpEngine(selectionStore: .shared)
+    public static let shared: TouchUpEngine = {
+        let engine = TouchUpEngine(
+            selectionStore: .shared,
+            residency: .shared,
+            applyResidencyDirective: { directive in
+                #if canImport(MLXLMCommon)
+                MLXLLMBackend.applyGlobalResidency(directive)
+                #endif
+            }
+        )
+        Task { await engine.installMemoryPressureMonitorIfNeeded() }
+        return engine
+    }()
 
     // MARK: - Properties
 
@@ -69,12 +81,26 @@ public actor TouchUpEngine {
     /// completion via `clearBackgroundPreload`.
     private var backgroundPreloadTasks: [String: Task<Void, Never>] = [:]
 
-    /// Per-tier MLX backend, created on demand (engine#303 — catalogue-backed
+    /// Per-tier LLM backend, created on demand (engine#303 — catalogue-backed
     /// `LLMModelType` replaces the fixed `lightModel`/`qualityModel` pair
     /// this dictionary generalizes). Never pruned on `unload(_:)`: an entry
     /// staying present with `isLoaded == false` is the existing "wrapper
     /// stays, weights free" contract (see `evictModelsExcept`'s doc).
-    private var backends: [LLMModelType: MLXLLMBackend] = [:]
+    private var backends: [LLMModelType: any LLMBackend] = [:]
+
+    /// RAM-tiered residency governor policy (`<= 16 GB` Air vs `>= 24 GB`).
+    let residencyPolicy: TouchUpResidencyPolicy
+    private let residency: MLXResidency
+    private let applyResidencyDirective: @Sendable (MLXResidencyDirective) -> Void
+    private let now: @Sendable () -> Date
+    private let backendFactory: @Sendable (LLMModelType, String) -> any LLMBackend
+
+    private var lastQualityActivityAt: Date?
+    private var qualityInUseCount: Int = 0
+    private var qualityIdleUnloadTask: Task<Void, Never>?
+    private var qualityUnloadedForGovernor: Bool = false
+    private var pendingQualityPrewarm: (prompt: String, workloadClass: MLXWorkloadClass)?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     /// The Apple Intelligence backend (Foundation Models, macOS 26+)
     private var foundationModelsBackend: FoundationModelsBackend?
@@ -189,9 +215,9 @@ public actor TouchUpEngine {
     /// Get-or-create the backend for `modelType`. Every catalogued model
     /// resolves here identically — there is no per-tier special case left,
     /// the point of the catalogue-backed refactor.
-    private func backend(for modelType: LLMModelType) -> MLXLLMBackend {
+    private func backend(for modelType: LLMModelType) -> any LLMBackend {
         if let existing = backends[modelType] { return existing }
-        let created = MLXLLMBackend.create(for: modelType, bundleIdentifier: bundleIdentifier)
+        let created = backendFactory(modelType, bundleIdentifier)
         backends[modelType] = created
         return created
     }
@@ -202,8 +228,116 @@ public actor TouchUpEngine {
     private func ensureLoaded(_ modelType: LLMModelType) async throws {
         let model = backend(for: modelType)
         guard await !model.isLoaded else { return }
-        try await model.load()
+        if modelType == .yoozQuality {
+            applyQualityResidencyCap(loaded: true)
+        }
+        do {
+            try await model.load()
+        } catch {
+            if modelType == .yoozQuality {
+                applyQualityResidencyCap(loaded: false)
+            }
+            throw error
+        }
+        if modelType == .yoozQuality {
+            qualityUnloadedForGovernor = false
+            touchQualityActivity()
+        }
         logger.info("\(modelType.rawValue, privacy: .public) model loaded on demand")
+    }
+
+    private func applyQualityResidencyCap(loaded: Bool) {
+        let overrideBytes: Int? = loaded
+            ? residencyPolicy.touchUpCacheCapWhen4BLoadedBytes
+            : nil
+        let directive = residency.setCategoryBudgetOverride(overrideBytes, for: .touchUp)
+        if residency.isResident(.touchUp) {
+            applyResidencyDirective(directive)
+        }
+    }
+
+    private func touchQualityActivity() {
+        lastQualityActivityAt = now()
+        scheduleQualityIdleUnloadIfNeeded()
+    }
+
+    private func scheduleQualityIdleUnloadIfNeeded() {
+        qualityIdleUnloadTask?.cancel()
+        qualityIdleUnloadTask = nil
+        let ttl = residencyPolicy.qualityIdleTTLSeconds
+        guard ttl > 0, qualityInUseCount == 0 else { return }
+        qualityIdleUnloadTask = Task { [weak self] in
+            let sleepNanos = UInt64(max(0.01, ttl) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: sleepNanos)
+            guard !Task.isCancelled else { return }
+            await self?.evaluateQualityIdleUnloadIfNeeded()
+        }
+    }
+
+    /// Unload `yooz-quality-v3` if the idle TTL has elapsed while preserving
+    /// `activeModel == .yoozQuality` (ENG-602 16 GB Air Residency Governor).
+    @discardableResult
+    public func evaluateQualityIdleUnloadIfNeeded() async -> Bool {
+        let ttl = residencyPolicy.qualityIdleTTLSeconds
+        guard ttl > 0,
+              qualityInUseCount == 0,
+              await isQualityModelLoaded,
+              let last = lastQualityActivityAt,
+              now().timeIntervalSince(last) >= ttl else {
+            return false
+        }
+        await unloadQualityPreservingActiveSelection()
+        return true
+    }
+
+    private func unloadQualityPreservingActiveSelection() async {
+        await unload(.yoozQuality)
+        qualityUnloadedForGovernor = true
+        let row = await catalogRow(for: .yoozQuality)
+        await publishLoadStateChanged(LLMModelType.yoozQuality.rawValue, state: row.loadState)
+        await EngineEventBus.shared.publish(EngineEvent(
+            kind: .residencyChanged,
+            module: Self.selectionStoreModule,
+            modelId: LLMModelType.yoozQuality.rawValue
+        ))
+    }
+
+    /// Handle macOS memory pressure events (`.warning` drops KV cache; `.critical`
+    /// also unloads idle `yooz-quality-v3` while preserving `activeModel == .yoozQuality`).
+    public func handleMemoryPressure(_ level: TouchUpMemoryPressureLevel) async {
+        switch level {
+        case .normal:
+            break
+        case .warning:
+            _ = await clearCache(nil)
+        case .critical:
+            _ = await clearCache(nil)
+            if qualityInUseCount == 0, await isQualityModelLoaded {
+                await unloadQualityPreservingActiveSelection()
+            }
+        }
+    }
+
+    private func installMemoryPressureMonitorIfNeeded() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            let event = source.data
+            let level: TouchUpMemoryPressureLevel
+            if event.contains(.critical) {
+                level = .critical
+            } else if event.contains(.warning) {
+                level = .warning
+            } else {
+                return
+            }
+            Task { await self?.handleMemoryPressure(level) }
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     // MARK: - Initialization
@@ -212,21 +346,27 @@ public actor TouchUpEngine {
     /// `LLMModule` consumers. Production code must go through `.shared` so
     /// the singleton contract holds; tests that need a fresh instance
     /// construct one directly under `@testable import LLMModule`.
-    ///
-    /// `selectionStore`'s default constructs a fresh, isolated instance
-    /// PER CALL (a new temp-file path each time) — every plain
-    /// `TouchUpEngine()` test instance gets its own throwaway persistence,
-    /// never the shared production file. See the `selectionStore` property
-    /// doc for why this matters.
     init(
         bundleIdentifier: String = "live.yooz.engine",
         selectionStore: ModelSelectionStore = ModelSelectionStore(
             fileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("touchup-selection-\(UUID().uuidString).json")
-        )
+        ),
+        residencyPolicy: TouchUpResidencyPolicy = TouchUpResidencyPolicy(),
+        residency: MLXResidency = MLXResidency(),
+        applyResidencyDirective: @escaping @Sendable (MLXResidencyDirective) -> Void = { _ in },
+        now: @escaping @Sendable () -> Date = { Date() },
+        backendFactory: (@Sendable (LLMModelType, String) -> any LLMBackend)? = nil
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.selectionStore = selectionStore
+        self.residencyPolicy = residencyPolicy
+        self.residency = residency
+        self.applyResidencyDirective = applyResidencyDirective
+        self.now = now
+        self.backendFactory = backendFactory ?? { modelType, bundleId in
+            MLXLLMBackend.create(for: modelType, bundleIdentifier: bundleId)
+        }
     }
 
     // MARK: - Lifecycle
@@ -300,6 +440,9 @@ public actor TouchUpEngine {
         inFlightLoadTasks.removeAll()
         loadStates.removeAll()
         lastLoadErrors.removeAll()
+        qualityIdleUnloadTask?.cancel()
+        qualityIdleUnloadTask = nil
+        applyQualityResidencyCap(loaded: false)
 
         for (_, model) in backends {
             await model.unload()
@@ -324,6 +467,12 @@ public actor TouchUpEngine {
         }
         loadStates[modelType] = .idle
         lastLoadErrors[modelType] = nil
+
+        if modelType == .yoozQuality {
+            qualityIdleUnloadTask?.cancel()
+            qualityIdleUnloadTask = nil
+            applyQualityResidencyCap(loaded: false)
+        }
 
         if let model = backends[modelType] {
             await model.unload()
@@ -393,7 +542,9 @@ public actor TouchUpEngine {
         // faster one. A `.loading` tier holds no settled weights yet, so
         // skipping it costs no memory; its own dispatch's superseded-
         // completion path frees the memory copy if the user has moved on.
-        if keep != .yoozLight, loadStates[.yoozLight] != .loading {
+        if keep != .yoozLight,
+           !(keep == .yoozQuality && residencyPolicy.keepLightHotWithQuality),
+           loadStates[.yoozLight] != .loading {
             await unload(.yoozLight)
             evicted.append(.yoozLight)
         }
@@ -649,9 +800,12 @@ public actor TouchUpEngine {
             return TouchUpProcessor.processRegexOnly(text: text, replacements: replacementStructs)
         }
 
-        // If we have replacements, ensure quality model is loaded
+        // If we have replacements, ensure quality model is loaded (unless governor
+        // idle-unloaded it or a background reload is already in flight).
         var qualityLoadError: String?
-        if !replacements.isEmpty {
+        if !replacements.isEmpty,
+           loadStates[.yoozQuality] != .loading,
+           !qualityUnloadedForGovernor {
             do {
                 try await ensureLoaded(.yoozQuality)
             } catch {
@@ -668,19 +822,20 @@ public actor TouchUpEngine {
             qualityAvailable = false
         }
 
-        // Select the proofread prompt and derive the context-matrix column from
-        // the model that actually runs it (replacement-free requests and `.light`
-        // mode always execute on Light even when Quality weights are resident).
+        // Select the proofread prompt via the shared composer and derive the
+        // context-matrix column from the model that actually runs it
+        // (replacement-free requests and `.light` mode always execute on Light
+        // even when Quality weights are resident).
         let usesQualityModel = !replacements.isEmpty && qualityAvailable && backends[.yoozQuality] != nil
         let contextBackend = Self.contextBackend(for: mode, usesQualityModel: usesQualityModel)
-        let proofreadPrompt = Self.withContext(
-            prompt: selectPrompt(for: mode, qualityAvailable: qualityAvailable),
-            backend: contextBackend,
+        let proofreadPrompt = Self.composeMLXProofreadSystemPrompt(
             mode: mode,
-            vocabulary: cappedVocabulary,
-            appName: contextAppName,
-            scenario: contextScenario
-        )
+            qualityPromptSelected: qualityAvailable,
+            contextBackend: contextBackend,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: contextScenario
+        ) ?? TouchUpPrompts.proofread
 
         // Route to appropriate processing
         if replacements.isEmpty || !qualityAvailable {
@@ -704,6 +859,11 @@ public actor TouchUpEngine {
             }
             return result
         } else if let quality = backends[.yoozQuality] {
+            qualityInUseCount += 1
+            defer {
+                qualityInUseCount -= 1
+                touchQualityActivity()
+            }
             return await TouchUpProcessor.process(
                 text: text,
                 replacements: replacementStructs,
@@ -867,39 +1027,90 @@ public actor TouchUpEngine {
         )
     }
 
+    /// Pure system-prompt composer shared by `process`, `processWithActiveModel`,
+    /// and `prewarmPrefix` so prompt text and SHA-256 hash never diverge.
+    static func composeMLXProofreadSystemPrompt(
+        mode: TouchUpMode,
+        qualityPromptSelected: Bool,
+        contextBackend: EngineConfig.TouchUpContextBackend,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
+    ) -> String? {
+        guard mode != .off else { return nil }
+        let base = selectBasePrompt(for: mode, qualityAvailable: qualityPromptSelected)
+        return Self.withContext(
+            prompt: base,
+            backend: contextBackend,
+            mode: mode,
+            vocabulary: Self.cappedContextVocabulary(contextVocabulary),
+            appName: contextAppName,
+            scenario: contextScenario
+        )
+    }
+
+    /// Compose the exact proofreading system prompt that `processWithActiveModel`
+    /// uses for the active TouchUp selection, mode, and sanitized context.
+    public func composeProofreadSystemPrompt(
+        mode: TouchUpMode,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
+    ) async -> String? {
+        guard mode != .off else { return nil }
+        await restorePersistedSelectionIfNeeded()
+        switch await activeModel {
+        case .foundationModels:
+            return Self.foundationModelsSystemPrompt(
+                for: mode,
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario
+            )
+        case .yoozLight:
+            let qualityAvailable = await isQualityModelLoaded
+            return Self.composeMLXProofreadSystemPrompt(
+                mode: mode,
+                qualityPromptSelected: qualityAvailable,
+                contextBackend: Self.contextBackend(for: mode, usesQualityModel: false),
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario
+            )
+        case .yoozQuality:
+            return Self.composeMLXProofreadSystemPrompt(
+                mode: mode,
+                qualityPromptSelected: true,
+                contextBackend: Self.contextBackend(for: mode, usesQualityModel: true),
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario
+            )
+        }
+    }
+
     /// Select the appropriate proofread prompt based on mode and model availability.
-    ///
-    /// Note on `process(...)` vs `processWithActiveModel(...)` (yooz-engine#335):
-    /// `process(...)` uses `qualityAvailable` here so replacement-free `.standard`
-    /// / `.full` calls still receive `YoozPrompts.qualityStandard` / `qualityFull`
-    /// when Quality weights are loaded, even though `process(...)` executes the
-    /// replacement-free proofreading pass on the Light model (`lightModel`) and
-    /// therefore gates context injection via `contextBackend(..., usesQualityModel: false)`
-    /// (`light/standard`). Calls with replacements route Quality through
-    /// `TouchUpPrompts.validateAndProofread` (`usesQualityModel: true`, `quality/*`).
-    private func selectPrompt(
+    private static func selectBasePrompt(
         for mode: TouchUpMode,
         qualityAvailable: Bool
     ) -> String {
         switch mode {
         case .off:
-            // Should not reach here; off mode skips LLM entirely
             return TouchUpPrompts.proofread
         case .light:
             return YoozPrompts.lightStandard
         case .standard:
-            if qualityAvailable {
-                return YoozPrompts.qualityStandard
-            } else {
-                return YoozPrompts.lightStandard
-            }
+            return qualityAvailable ? YoozPrompts.qualityStandard : YoozPrompts.lightStandard
         case .full:
-            if qualityAvailable {
-                return YoozPrompts.qualityFull
-            } else {
-                return YoozPrompts.lightFull
-            }
+            return qualityAvailable ? YoozPrompts.qualityFull : YoozPrompts.lightFull
         }
+    }
+
+    private func selectPrompt(
+        for mode: TouchUpMode,
+        qualityAvailable: Bool
+    ) -> String {
+        Self.selectBasePrompt(for: mode, qualityAvailable: qualityAvailable)
     }
 
     // MARK: - Context injection (engine#280 Phase 4, eval-gated)
@@ -1050,7 +1261,7 @@ public actor TouchUpEngine {
         if let existing = backends[modelType] {
             return await existing.isModelCached
         }
-        let temp = MLXLLMBackend.create(for: modelType, bundleIdentifier: bundleIdentifier)
+        let temp = backendFactory(modelType, bundleIdentifier)
         return await temp.isModelCached
     }
 
@@ -1669,17 +1880,155 @@ public actor TouchUpEngine {
         ))
     }
 
+    /// Pre-warm the active TouchUp model's prefix KV cache (`POST /v1/touchup/prewarm`).
+    ///
+    /// Never triggers an HF download when weights are `.available` (not cached on disk).
+    /// When `activeModel == .yoozQuality` and 4B was unloaded (e.g. 16 GB Air 180s idle TTL)
+    /// while `.cached` on disk, kicks off a non-blocking background 4B reload + prefix prewarm
+    /// and immediately returns `.reloading`.
+    public func prewarmPrefix(
+        mode: TouchUpMode,
+        workloadClass: MLXWorkloadClass = .background,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
+    ) async -> TouchUpPrewarmResponse {
+        let start = ContinuousClock.now
+        let prompt = await composeProofreadSystemPrompt(
+            mode: mode,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: contextScenario
+        )
+        let promptSHA256 = prompt.map(EngineConfig.sha256Hex) ?? ""
+
+        func elapsed() -> Double {
+            let d = start.duration(to: .now)
+            return Double(d.components.seconds) * 1000.0
+                + Double(d.components.attoseconds) / 1_000_000_000_000_000.0
+        }
+
+        guard mode != .off,
+              EngineConfig.isTouchUpPrewarmEnabled(),
+              let prompt else {
+            return TouchUpPrewarmResponse(
+                status: .skipped,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
+        }
+
+        let selection = await activeModel
+        guard selection != .foundationModels else {
+            return TouchUpPrewarmResponse(
+                status: .skipped,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
+        }
+
+        let targetType: LLMModelType = (selection == .yoozQuality) ? .yoozQuality : .yoozLight
+        let targetBackend = backend(for: targetType)
+
+        if await targetBackend.isLoaded {
+            if targetType == .yoozQuality {
+                qualityInUseCount += 1
+            }
+            defer {
+                if targetType == .yoozQuality {
+                    qualityInUseCount -= 1
+                    touchQualityActivity()
+                }
+            }
+            do {
+                let outcome = try await targetBackend.prewarm(
+                    systemPrompt: prompt,
+                    workloadClass: workloadClass
+                )
+                return TouchUpPrewarmResponse(
+                    status: outcome.wasHit ? .hit : .warmed,
+                    tokenCount: outcome.tokenCount,
+                    promptSHA256: promptSHA256,
+                    elapsedMs: elapsed()
+                )
+            } catch {
+                logger.debug("TouchUp prewarm failed (non-fatal): \(error.localizedDescription)")
+                return TouchUpPrewarmResponse(
+                    status: .notLoaded,
+                    tokenCount: 0,
+                    promptSHA256: promptSHA256,
+                    elapsedMs: elapsed()
+                )
+            }
+        }
+
+        // Target is not currently loaded. Never trigger an HF download if uncached.
+        guard await targetBackend.isModelCached else {
+            return TouchUpPrewarmResponse(
+                status: .notLoaded,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
+        }
+
+        // 16 GB Air product rule (or post-critical-pressure unload): Quality 4B is `.cached`
+        // on disk -> start non-blocking background reload + prefix prewarm while user speaks.
+        if targetType == .yoozQuality,
+           residencyPolicy.tier == .constrained16GB || qualityUnloadedForGovernor {
+            pendingQualityPrewarm = (prompt, workloadClass)
+            triggerBackgroundQualityReloadAndPrewarm()
+            return TouchUpPrewarmResponse(
+                status: .reloading,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
+        }
+
+        return TouchUpPrewarmResponse(
+            status: .notLoaded,
+            tokenCount: 0,
+            promptSHA256: promptSHA256,
+            elapsedMs: elapsed()
+        )
+    }
+
+    private func triggerBackgroundQualityReloadAndPrewarm() {
+        let modelId = LLMModelType.yoozQuality.rawValue
+        guard backgroundPreloadTasks[modelId] == nil else { return }
+        backgroundPreloadTasks[modelId] = Task {
+            await self.downloadModel(.yoozQuality)
+            await self.prewarmQualityAfterBackgroundReloadIfNeeded()
+            await self.clearBackgroundPreload(modelId)
+        }
+    }
+
+    private func prewarmQualityAfterBackgroundReloadIfNeeded() async {
+        guard await activeModel == .yoozQuality,
+              let quality = backends[.yoozQuality],
+              await quality.isLoaded,
+              let pending = pendingQualityPrewarm else {
+            return
+        }
+        pendingQualityPrewarm = nil
+        qualityInUseCount += 1
+        defer {
+            qualityInUseCount -= 1
+            touchQualityActivity()
+        }
+        _ = try? await quality.prewarm(
+            systemPrompt: pending.prompt,
+            workloadClass: pending.workloadClass
+        )
+    }
+
     /// Process text through the currently active model. Used by the
     /// `/v1/touchup` route; preserves the existing `mode` semantics
     /// (regex-only vs LLM, prompt strength) while letting the picker
     /// override which backend handles the LLM call.
-    ///
-    /// For `.yoozQuality`, the dispatch must NOT delegate to
-    /// `process(...)` because that method auto-routes to the light
-    /// model when `replacements.isEmpty`. The picker-aware path
-    /// runs inference directly through the loaded quality backend
-    /// so a user-picked Quality is honored regardless of whether
-    /// replacements are present.
     public func processWithActiveModel(
         text: String,
         mode: TouchUpMode,
@@ -1704,6 +2053,33 @@ public actor TouchUpEngine {
                 contextScenario: contextScenario
             )
         case .yoozQuality:
+            // On <= 16 GB Air after idle/pressure unload (or while Quality 4B is reloading
+            // in the background from `prewarm`), never stall this dictation on a 3 GB reload:
+            // serve immediately on already-hot `yooz-light-v3` while 4B finishes warming.
+            if await !isQualityModelLoaded,
+               residencyPolicy.keepLightHotWithQuality
+                || qualityUnloadedForGovernor
+                || loadStates[.yoozQuality] == .loading {
+                if await isCached(.yoozQuality) {
+                    if let fallbackPrompt = Self.composeMLXProofreadSystemPrompt(
+                        mode: mode,
+                        qualityPromptSelected: true,
+                        contextBackend: Self.contextBackend(for: mode, usesQualityModel: true),
+                        contextVocabulary: contextVocabulary,
+                        contextAppName: contextAppName,
+                        contextScenario: contextScenario
+                    ) {
+                        pendingQualityPrewarm = (fallbackPrompt, workloadClass)
+                    }
+                    triggerBackgroundQualityReloadAndPrewarm()
+                }
+                return await process(
+                    text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
+                    contextVocabulary: contextVocabulary, contextAppName: contextAppName,
+                    contextScenario: contextScenario
+                )
+            }
+
             // Force the quality backend on both routing slots so the
             // user's pick is honored even when no replacements are
             // present (the legacy `process(...)` auto-routing only
@@ -1727,14 +2103,19 @@ public actor TouchUpEngine {
                     contextScenario: contextScenario
                 )
             }
-            let proofreadPrompt = Self.withContext(
-                prompt: selectPrompt(for: mode, qualityAvailable: true),
-                backend: .quality,
+            qualityInUseCount += 1
+            defer {
+                qualityInUseCount -= 1
+                touchQualityActivity()
+            }
+            let proofreadPrompt = Self.composeMLXProofreadSystemPrompt(
                 mode: mode,
-                vocabulary: Self.cappedContextVocabulary(contextVocabulary),
-                appName: contextAppName,
-                scenario: contextScenario
-            )
+                qualityPromptSelected: true,
+                contextBackend: Self.contextBackend(for: mode, usesQualityModel: true),
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario
+            ) ?? TouchUpPrompts.proofread
             let replacementStructs = replacements.map {
                 TouchUpProcessor.Replacement(
                     original: $0.original, replacement: $0.replacement

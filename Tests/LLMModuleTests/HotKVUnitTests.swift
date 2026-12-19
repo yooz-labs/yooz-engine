@@ -1,0 +1,420 @@
+// HotKVUnitTests.swift
+// LLMModuleTests
+//
+// Copyright 2026 Yooz Labs. All rights reserved.
+
+import EngineCore
+import MLXLMCommon
+import XCTest
+@testable import LLMModule
+
+/// Pure unit tests for ENG-602 (`KVCacheSimple`-only offset verification,
+/// prompt SHA-256 parity between `prewarmPrefix` and `process`, and the
+/// 16 GB Air vs 64 GB Residency Governor) — runs under `swift test` with zero
+/// Metal / model weights required.
+final class HotKVUnitTests: XCTestCase {
+    private let gib: UInt64 = 1024 * 1024 * 1024
+    private let mib: Int = 1024 * 1024
+
+    // MARK: - Test-only Stub LLMBackend
+
+    private actor StubLLMBackend: LLMBackend {
+        let identifier: String
+        let modelType: LLMModelType
+        private(set) var isLoaded: Bool
+        private(set) var downloadProgress: Double = 0
+        var isModelCached: Bool
+
+        private(set) var loadCount = 0
+        private(set) var unloadCount = 0
+        private(set) var clearSessionCount = 0
+        private(set) var resetSessionCount = 0
+        private(set) var prewarmPrompts: [String] = []
+        private(set) var generateCalls: [(prompt: String, systemPrompt: String)] = []
+        private var cachedPromptHash: String?
+
+        var loadDelayNanoseconds: UInt64 = 0
+        var fixedTokenCount: Int = 128
+
+        init(
+            modelType: LLMModelType,
+            isLoaded: Bool = false,
+            isModelCached: Bool = true
+        ) {
+            self.identifier = modelType.rawValue
+            self.modelType = modelType
+            self.isLoaded = isLoaded
+            self.isModelCached = isModelCached
+        }
+
+        func setLoadDelay(nanoseconds: UInt64) {
+            loadDelayNanoseconds = nanoseconds
+        }
+
+        func setModelCached(_ cached: Bool) {
+            isModelCached = cached
+        }
+
+        func load() async throws {
+            loadCount += 1
+            if loadDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: loadDelayNanoseconds)
+            }
+            isLoaded = true
+            downloadProgress = 1.0
+        }
+
+        func unload() {
+            unloadCount += 1
+            isLoaded = false
+            downloadProgress = 0
+            cachedPromptHash = nil
+        }
+
+        func clearSession() {
+            clearSessionCount += 1
+            cachedPromptHash = nil
+        }
+
+        @discardableResult
+        func clearSessionIfLoaded() -> Bool {
+            guard isLoaded else { return false }
+            clearSession()
+            return true
+        }
+
+        func resetForNewSession() async {
+            resetSessionCount += 1
+            if !EngineConfig.isTouchUpPrewarmEnabled() || EngineConfig.shouldClearPrefixOnSessionReset() {
+                clearSession()
+            }
+        }
+
+        func prewarm(
+            systemPrompt: String,
+            workloadClass: MLXWorkloadClass
+        ) async throws -> MLXPrewarmOutcome {
+            guard isLoaded else { throw LLMError.notLoaded }
+            prewarmPrompts.append(systemPrompt)
+            let hash = EngineConfig.sha256Hex(systemPrompt)
+            let wasHit = (cachedPromptHash == hash)
+            cachedPromptHash = hash
+            return MLXPrewarmOutcome(
+                wasHit: wasHit,
+                tokenCount: fixedTokenCount,
+                promptSHA256: hash,
+                elapsedMs: wasHit ? 0.05 : 12.0
+            )
+        }
+
+        func generate(
+            prompt: String,
+            systemPrompt: String,
+            workloadClass: MLXWorkloadClass,
+            postProcess: Bool
+        ) async throws -> String {
+            guard isLoaded else { throw LLMError.notLoaded }
+            generateCalls.append((prompt: prompt, systemPrompt: systemPrompt))
+            return #"{"result": "\#(prompt)"}"#
+        }
+    }
+
+    private final class ClockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Date
+
+        init(_ initial: Date = Date(timeIntervalSince1970: 1_700_000_000)) {
+            self.current = initial
+        }
+
+        func now() -> Date {
+            lock.lock()
+            defer { lock.unlock() }
+            return current
+        }
+
+        func advance(seconds: TimeInterval) {
+            lock.lock()
+            defer { lock.unlock() }
+            current = current.addingTimeInterval(seconds)
+        }
+    }
+
+    // MARK: - KVCacheSimple-only offset verification
+
+    func testHybridCacheVerificationIgnoresMambaCacheZeroOffset() {
+        // Mimic Qwen3.5 hybrid pattern: 3 MambaCache + 1 KVCacheSimple per 4 layers.
+        let m0 = MambaCache()
+        let m1 = MambaCache()
+        let m2 = MambaCache()
+        let attn3 = KVCacheSimple()
+        let m4 = MambaCache()
+        let m5 = MambaCache()
+        let m6 = MambaCache()
+        let attn7 = KVCacheSimple()
+
+        XCTAssertFalse(m0.isTrimmable)
+        XCTAssertEqual(m0.trim(1), 0)
+        XCTAssertEqual(m0.offset, 0)
+        XCTAssertTrue(attn3.isTrimmable)
+
+        let sysCount = 214
+        attn3.offset = sysCount
+        attn7.offset = sysCount
+
+        let hybridCache: [KVCache] = [m0, m1, m2, attn3, m4, m5, m6, attn7]
+
+        // Old bug condition: layer 0 is MambaCache with offset 0 -> would drop cache!
+        XCTAssertEqual(hybridCache.first?.offset, 0)
+        XCTAssertLessThan((hybridCache.first?.offset ?? 0) - sysCount, 0)
+
+        // New KVCacheSimple-only verification succeeds.
+        XCTAssertTrue(MLXLLMBackend.verifyAttentionOffsets(hybridCache, expectedTokenCount: sysCount))
+
+        // Drifted attention layer fails verification.
+        attn7.offset = sysCount - 1
+        XCTAssertFalse(MLXLLMBackend.verifyAttentionOffsets(hybridCache, expectedTokenCount: sysCount))
+
+        // All-Mamba cache with zero attention layers fails verification.
+        XCTAssertFalse(MLXLLMBackend.verifyAttentionOffsets([m0, m1, m2], expectedTokenCount: sysCount))
+    }
+
+    // MARK: - Prompt SHA-256 parity between prewarmPrefix and process
+
+    func testPrewarmAndProcessPromptSHA256ParityAcrossModesAndModels() async throws {
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: true, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: true, isModelCached: true)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 64 * gib, environment: [:]),
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        let vocab = ["  Kubernetes ", "AWS S3", "kubernetes", "PostgreSQL"]
+        let appName = "Slack\nDesktop"
+
+        // 1. Light active, .standard mode
+        _ = try await engine.setActiveModel(.yoozLight, preload: true)
+        let lightPrewarm = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: vocab,
+            contextAppName: appName,
+            contextScenario: "chat"
+        )
+        XCTAssertEqual(lightPrewarm.status, .warmed)
+        XCTAssertEqual(lightPrewarm.tokenCount, 128)
+
+        let lightHit = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: vocab,
+            contextAppName: appName,
+            contextScenario: "chat"
+        )
+        XCTAssertEqual(lightHit.status, .hit)
+        XCTAssertEqual(lightHit.promptSHA256, lightPrewarm.promptSHA256)
+
+        _ = await engine.processWithActiveModel(
+            text: "deploy kubernetes to aws s3",
+            mode: .standard,
+            contextVocabulary: vocab,
+            contextAppName: appName,
+            contextScenario: "chat"
+        )
+        let lightGeneratePrompt = await lightStub.generateCalls.last?.systemPrompt
+        XCTAssertNotNil(lightGeneratePrompt)
+        XCTAssertEqual(EngineConfig.sha256Hex(lightGeneratePrompt!), lightPrewarm.promptSHA256)
+
+        // 2. Quality active, .full mode
+        _ = try await engine.setActiveModel(.yoozQuality, preload: true)
+        let qualityPrewarm = await engine.prewarmPrefix(
+            mode: .full,
+            contextVocabulary: vocab,
+            contextAppName: appName,
+            contextScenario: "prose"
+        )
+        XCTAssertEqual(qualityPrewarm.status, .warmed)
+
+        _ = await engine.processWithActiveModel(
+            text: "check postgres replication",
+            mode: .full,
+            contextVocabulary: vocab,
+            contextAppName: appName,
+            contextScenario: "prose"
+        )
+        let qualityGeneratePrompt = await qualityStub.generateCalls.last?.systemPrompt
+        XCTAssertNotNil(qualityGeneratePrompt)
+        XCTAssertEqual(EngineConfig.sha256Hex(qualityGeneratePrompt!), qualityPrewarm.promptSHA256)
+    }
+
+    func testPrewarmDoesNotDownloadUncachedWeights() async throws {
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: false)
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 16 * gib, environment: [:]),
+            backendFactory: { _, _ in lightStub }
+        )
+
+        let response = await engine.prewarmPrefix(mode: .standard)
+        XCTAssertEqual(response.status, .notLoaded)
+        let loads = await lightStub.loadCount
+        XCTAssertEqual(loads, 0, "prewarm must never trigger an HF download for uncached weights")
+    }
+
+    // MARK: - 16 GB Air Residency Governor
+
+    func test16GBAirGovernorKeepsLightHotCaps4BIdleUnloadsAndFallsBackWithoutStall() async throws {
+        let clock = ClockBox()
+        let residency = MLXResidency()
+        // Simulate STT already resident to verify combined cap math.
+        _ = residency.register(.stt)
+
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(
+                physicalMemoryBytes: 16 * gib,
+                environment: [:]
+            ),
+            residency: residency,
+            now: { clock.now() },
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        // Load Light, then switch to Quality.
+        _ = try await engine.setActiveModel(.yoozLight, preload: true)
+        let lightLoadedInitial = await engine.isLightModelLoaded
+        XCTAssertTrue(lightLoadedInitial)
+        _ = residency.register(.touchUp) // Simulate MLXLLMBackend.load() residency registration
+
+        _ = try await engine.setActiveModel(.yoozQuality, preload: true)
+        _ = residency.register(.touchUp)
+
+        // On 16 GB Air, Light stays hot when Quality becomes active and .touchUp cap is 384 MB.
+        let lightLoadedAfterSwitch = await engine.isLightModelLoaded
+        let qualityLoadedAfterSwitch = await engine.isQualityModelLoaded
+        XCTAssertTrue(lightLoadedAfterSwitch, "yooz-light-v3 must stay hot on 16 GB Air")
+        XCTAssertTrue(qualityLoadedAfterSwitch)
+        let lightUnloadsAfterSwitch = await lightStub.unloadCount
+        XCTAssertEqual(lightUnloadsAfterSwitch, 0)
+        XCTAssertEqual(residency.currentCacheLimitBytes(), (512 + 384) * mib)
+
+        // Before 180s idle TTL: Quality remains loaded.
+        clock.advance(seconds: 179)
+        let unloadedEarly = await engine.evaluateQualityIdleUnloadIfNeeded()
+        XCTAssertFalse(unloadedEarly)
+        let qualityLoadedBeforeTTL = await engine.isQualityModelLoaded
+        XCTAssertTrue(qualityLoadedBeforeTTL)
+
+        // At 180s idle TTL: Quality unloads, activeModel STAYS .yoozQuality, Light stays hot, cap restores to 512 MB.
+        clock.advance(seconds: 1)
+        let unloadedAtTTL = await engine.evaluateQualityIdleUnloadIfNeeded()
+        XCTAssertTrue(unloadedAtTTL)
+        let qualityLoadedAtTTL = await engine.isQualityModelLoaded
+        let lightLoadedAtTTL = await engine.isLightModelLoaded
+        XCTAssertFalse(qualityLoadedAtTTL)
+        XCTAssertTrue(lightLoadedAtTTL)
+        let activeAfterUnload = await engine.activeModel
+        XCTAssertEqual(activeAfterUnload, .yoozQuality)
+        XCTAssertEqual(residency.currentCacheLimitBytes(), (512 + 512) * mib)
+
+        // Simulate delayed Quality reload (350 ms) so processWithActiveModel arrives mid-reload.
+        await qualityStub.setLoadDelay(nanoseconds: 350_000_000)
+
+        // prewarm arrives at startRecording while Quality 4B is .cached -> returns .reloading immediately!
+        let prewarmResponse = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["YoozLabs"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(prewarmResponse.status, .reloading)
+
+        // process arrives BEFORE 4B finishes reloading -> must serve immediately on already-hot Light!
+        let fallbackResult = await engine.processWithActiveModel(
+            text: "hello world",
+            mode: .standard,
+            contextVocabulary: ["YoozLabs"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(fallbackResult.modelUsed, .light)
+        let lightGenCount = await lightStub.generateCalls.count
+        XCTAssertEqual(lightGenCount, 1)
+        let qualityGenBeforeReload = await qualityStub.generateCalls.count
+        XCTAssertEqual(qualityGenBeforeReload, 0)
+
+        // Wait for background Quality reload + prewarm to complete.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if await engine.isQualityModelLoaded,
+               !(await qualityStub.prewarmPrompts.isEmpty) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let qualityLoadedAfterReload = await engine.isQualityModelLoaded
+        XCTAssertTrue(qualityLoadedAfterReload)
+        let qualityPrewarms = await qualityStub.prewarmPrompts
+        XCTAssertFalse(qualityPrewarms.isEmpty, "background reload must prewarm prefix for next dictation")
+
+        // Next dictation runs directly on reloaded + prewarmed Quality!
+        let nextResult = await engine.processWithActiveModel(
+            text: "second dictation",
+            mode: .standard,
+            contextVocabulary: ["YoozLabs"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(nextResult.modelUsed, .quality)
+        let qualityGenAfterReload = await qualityStub.generateCalls.count
+        XCTAssertEqual(qualityGenAfterReload, 1)
+
+        // Memory pressure .warning drops KV cache without unloading Quality weights.
+        await engine.handleMemoryPressure(.warning)
+        let qualityLoadedAfterWarning = await engine.isQualityModelLoaded
+        XCTAssertTrue(qualityLoadedAfterWarning)
+        let qualityClears = await qualityStub.clearSessionCount
+        XCTAssertGreaterThanOrEqual(qualityClears, 1)
+
+        // Memory pressure .critical drops KV cache AND unloads idle Quality while keeping activeModel == .yoozQuality.
+        await engine.handleMemoryPressure(.critical)
+        let qualityLoadedAfterCritical = await engine.isQualityModelLoaded
+        let lightLoadedAfterCritical = await engine.isLightModelLoaded
+        XCTAssertFalse(qualityLoadedAfterCritical)
+        XCTAssertTrue(lightLoadedAfterCritical)
+        let activeAfterCritical = await engine.activeModel
+        XCTAssertEqual(activeAfterCritical, .yoozQuality)
+    }
+
+    func test64GBGovernorDoesNotIdleUnloadAndEvictsLightOnSwitch() async throws {
+        let clock = ClockBox()
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(
+                physicalMemoryBytes: 64 * gib,
+                environment: [:]
+            ),
+            now: { clock.now() },
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        _ = try await engine.setActiveModel(.yoozLight, preload: true)
+        _ = try await engine.setActiveModel(.yoozQuality, preload: true)
+
+        let lightLoaded64 = await engine.isLightModelLoaded
+        let qualityLoaded64 = await engine.isQualityModelLoaded
+        XCTAssertFalse(lightLoaded64, "64 GB tier retains single-resident eviction of Light")
+        XCTAssertTrue(qualityLoaded64)
+
+        clock.advance(seconds: 3600)
+        let unloaded = await engine.evaluateQualityIdleUnloadIfNeeded()
+        XCTAssertFalse(unloaded, "64 GB tier has 0 idle TTL unload")
+        let qualityStillLoaded64 = await engine.isQualityModelLoaded
+        XCTAssertTrue(qualityStillLoaded64)
+    }
+}

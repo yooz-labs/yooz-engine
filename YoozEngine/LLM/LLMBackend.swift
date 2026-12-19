@@ -141,6 +141,14 @@ public enum LLMError: Error, LocalizedError, Sendable {
 
 // MARK: - Protocol
 
+/// Outcome returned by `LLMBackend.prewarm(systemPrompt:workloadClass:)`.
+struct MLXPrewarmOutcome: Sendable {
+    let wasHit: Bool
+    let tokenCount: Int
+    let promptSHA256: String
+    let elapsedMs: Double
+}
+
 /// Protocol for LLM backends used in touch-up processing.
 ///
 /// Kept `internal` on purpose; `TouchUpEngine` is the only out-of-module
@@ -149,9 +157,19 @@ protocol LLMBackend: Actor {
     var identifier: String { get }
     var modelType: LLMModelType { get }
     var isLoaded: Bool { get }
+    var downloadProgress: Double { get }
+    var isModelCached: Bool { get }
 
     func load() async throws
     func unload()
+    func clearSession()
+    @discardableResult
+    func clearSessionIfLoaded() -> Bool
+    func resetForNewSession() async
+    func prewarm(
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass
+    ) async throws -> MLXPrewarmOutcome
     /// `workloadClass` (engine#228) tells the backend whether this call is
     /// latency-sensitive (`.interactive`, admitted immediately) or
     /// throughput work that can queue/yield behind interactive activity

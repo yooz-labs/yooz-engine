@@ -3,6 +3,7 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import CryptoKit
 import EngineCore
 import Foundation
 import os.log
@@ -24,18 +25,85 @@ import HuggingFace
 private let logger = Logger(subsystem: "live.yooz.engine", category: "MLXLLMBackend")
 
 #if canImport(MLXLMCommon)
+/// Verified pre-user prefix KV snapshot keyed by `(modelId, systemPromptSHA256, tokenCount)`.
+/// Captured strictly after prefix-only prefill (BEFORE any user/assistant tokens) with
+/// deep-cloned independent state tensors so `MambaCache` / `KVCacheSimple` updates
+/// during decoding can never mutate the stored snapshot.
+private struct CachedPromptKVSnapshot {
+    let modelId: String
+    let systemPromptSHA256: String
+    let systemPrompt: String
+    let tokenCount: Int
+    let prefixTokenIDs: [Int]
+    let layerStates: [[MLXArray]]
+    let isVerifiedPreUser: Bool
+
+    func matches(modelId: String, promptSHA256: String, systemPrompt: String) -> Bool {
+        isVerifiedPreUser
+            && self.modelId == modelId
+            && self.systemPromptSHA256 == promptSHA256
+            && self.systemPrompt == systemPrompt
+    }
+}
+
+/// Telemetry from the most recent `generate()` call (internal `@testable` seam for evals).
+struct MLXGenerateMetrics: Sendable {
+    let usedCachedPrefix: Bool
+    let prefixTokenCount: Int
+    let userTokenCount: Int
+    let ttftMs: Double
+    let totalMs: Double
+    let layerCount: Int
+    let trimmableLayerCount: Int
+    let nonTrimmableLayerCount: Int
+    let attentionOffsetsAfterPrefix: [Int]
+    let firstLayerOffsetAfterGeneration: Int
+    let hasValidSnapshotAfterGenerate: Bool
+}
+
+/// Prepared prefix tokenization boundary computed from `[.system, .user("_")]` vs `.user("A")`.
+private struct PreparedSystemPrefix {
+    let tokenCount: Int
+    let prefixTokenIDs: [Int]
+    let prefixTokens: MLXArray
+}
+
+/// Metadata passed into `prefillPrefixAndSnapshot` so parameter count stays within SwiftLint bounds.
+private struct PrefixSnapshotSpec {
+    let prefix: PreparedSystemPrefix
+    let modelId: String
+    let systemPrompt: String
+    let systemPromptSHA256: String
+    let parameters: GenerateParameters
+}
+
+/// Result from `runLegacyCacheOffsetProbe` confirming the shipped `cache.first?.offset` bug
+/// on Qwen3.5 hybrid (`MambaCache` + `KVCacheSimple`) layers.
+struct MLXLegacyCacheProbeResult: Sendable {
+    let modelId: String
+    let sysOnlyTokenCount: Int
+    let layerCount: Int
+    let mambaLayerCount: Int
+    let attentionLayerCount: Int
+    let layer0Type: String
+    let layer0IsTrimmable: Bool
+    let layer0TrimReturned: Int
+    let layer0OffsetAfterGenerate: Int
+    let layer0OffsetAfterTrim: Int
+    let legacyTrimAmount: Int
+    let legacyLogicDropsSnapshot: Bool
+    let attentionOffsetsAfterGenerate: [Int]
+}
+
 /// Per-generate-call result captured inside the `container.perform`
 /// closure and returned to the actor for post-processing. Lifted into a
 /// struct so the closure return type stays under the swiftlint
 /// `large_tuple` cap.
 private struct GenerateResult {
     let text: String
-    let kvSnapshot: [[MLXArray]]?
-    /// Why generation stopped, from the stream's `.info` frame. nil only if
-    /// the stream never emitted one (shouldn't happen in practice, but the
-    /// property is optional rather than defaulted so a missing `.info`
-    /// frame is visible instead of silently reading as `.stop`).
+    let kvSnapshot: CachedPromptKVSnapshot?
     let stopReason: GenerateStopReason?
+    let metrics: MLXGenerateMetrics
 }
 #endif
 
@@ -64,22 +132,17 @@ actor MLXLLMBackend: LLMBackend {
     #if canImport(MLXLMCommon)
     private var modelContainer: ModelContainer?
 
-    /// Cached KV state containing only system prompt tokens.
-    /// After the first call with a given system prompt, we snapshot the KV cache
-    /// at the system prompt boundary so subsequent calls skip re-computing it.
-    private var cachedPromptKVState: [[MLXArray]]?
-
-    /// Number of tokens in the cached system prompt KV state
-    private var cachedPromptTokenCount: Int = 0
-
-    /// System prompt that produced the cached KV state
-    private var cachedSystemPrompt: String?
+    /// Verified pre-user prefix KV snapshot (`0..<sysOnlyTokenCount`).
+    private var cachedPromptKVSnapshot: CachedPromptKVSnapshot?
 
     /// Why the most recent `generate()` call's stream stopped (engine#279
     /// review — a `.length` stop is a silent truncation otherwise). Internal
     /// visibility only: not part of `LLMBackend`, a test-only seam reached
     /// via `@testable import LLMModule` rather than a public API change.
     private(set) var lastStopReason: GenerateStopReason?
+
+    /// Internal metrics from the most recent `generate()` call (reached via `@testable import LLMModule`).
+    private(set) var lastGenerateMetrics: MLXGenerateMetrics?
     #endif
 
     // MARK: - Initialization
@@ -97,11 +160,15 @@ actor MLXLLMBackend: LLMBackend {
 
     /// Apply an `MLXResidency` directive to the process-global MLX cache knobs.
     /// The only place this backend mutates `MLX.Memory`.
-    private func applyResidency(_ directive: MLXResidencyDirective) {
+    static func applyGlobalResidency(_ directive: MLXResidencyDirective) {
         Memory.cacheLimit = directive.cacheLimitBytes
         if directive.flush {
             Memory.clearCache()
         }
+    }
+
+    private func applyResidency(_ directive: MLXResidencyDirective) {
+        Self.applyGlobalResidency(directive)
     }
 
     /// Resolve a locally-bundled/preinstalled snapshot directory for `modelType`
@@ -350,9 +417,8 @@ actor MLXLLMBackend: LLMBackend {
         let wasLoaded = isLoaded
         #if canImport(MLXLMCommon)
         modelContainer = nil
-        cachedPromptKVState = nil
-        cachedPromptTokenCount = 0
-        cachedSystemPrompt = nil
+        cachedPromptKVSnapshot = nil
+        lastGenerateMetrics = nil
         #endif
         isLoaded = false
         downloadProgress = 0
@@ -373,14 +439,6 @@ actor MLXLLMBackend: LLMBackend {
 
     /// Clear the cache ONLY if this backend is currently resident, reporting
     /// whether it did.
-    ///
-    /// The two-step `isLoaded` check followed by `clearSession()` is not safe
-    /// from an actor's caller: each is a separate hop, and a concurrent
-    /// `unload()` landing between them makes the caller report "cache dropped,
-    /// weights still resident" for a tier that was in fact fully unloaded --
-    /// which is precisely the distinction `/v1/llm/clear-cache` exists to
-    /// make (engine#299). Both halves are synchronous, so doing them in one
-    /// hop closes the window entirely.
     @discardableResult
     func clearSessionIfLoaded() -> Bool {
         guard isLoaded else { return false }
@@ -391,9 +449,7 @@ actor MLXLLMBackend: LLMBackend {
     /// Clear the cached system prompt KV state, forcing re-computation on the next call.
     func clearSession() {
         #if canImport(MLXLMCommon)
-        cachedPromptKVState = nil
-        cachedPromptTokenCount = 0
-        cachedSystemPrompt = nil
+        cachedPromptKVSnapshot = nil
         #endif
         logger.debug("Prompt cache cleared")
     }
@@ -447,6 +503,302 @@ actor MLXLLMBackend: LLMBackend {
         max(160, userTokenCount + 64)
     }
 
+    // MARK: - Hybrid Prefix Verification & Cloning (ENG-602)
+
+    /// Pure `KVCacheSimple`-only offset check (testable under `swift test` without Metal):
+    /// requires at least one trimmable attention layer (`isTrimmable == true`) and verifies
+    /// every trimmable attention layer's `offset` equals `expectedTokenCount`. Non-trimmable
+    /// recurrent layers (`MambaCache`, where `offset` remains `0`) are never required to match.
+    static func verifyAttentionOffsets(
+        _ cache: [KVCache],
+        expectedTokenCount: Int
+    ) -> Bool {
+        guard expectedTokenCount > 0 else { return false }
+        let attentionLayers = cache.filter(\.isTrimmable)
+        guard !attentionLayers.isEmpty else { return false }
+        return attentionLayers.allSatisfy { $0.offset == expectedTokenCount }
+    }
+
+    #if canImport(MLXLMCommon)
+    /// Full prefix-snapshot check after prefix-only prefill + `eval(cache)`.
+    private static func verifyEvaluatedPrefixCache(
+        _ cache: [KVCache],
+        expectedTokenCount: Int
+    ) -> Bool {
+        guard verifyAttentionOffsets(cache, expectedTokenCount: expectedTokenCount) else {
+            return false
+        }
+        let recurrentLayers = cache.filter { !$0.isTrimmable }
+        return recurrentLayers.allSatisfy { !$0.state.isEmpty }
+    }
+
+    /// Deep-clone evaluated per-layer tensors so subsequent in-place / slice
+    /// decode updates on a `KVCache` never alias or mutate the cached prefix snapshot.
+    private static func cloneCacheState(_ cache: [KVCache]) -> [[MLXArray]] {
+        let cloned: [[MLXArray]] = cache.map { layer in
+            layer.state.map { contiguous($0) }
+        }
+        eval(cloned.flatMap { $0 })
+        return cloned
+    }
+
+    /// Compute `sysOnlyTokenCount` as the longest common token prefix of
+    /// `[.system(systemPrompt), .user("_")]` and `[.system(systemPrompt), .user("A")]`
+    /// with `Self.templateContext`.
+    private func prepareSystemPrefix(
+        systemPrompt: String,
+        using container: ModelContainer
+    ) async throws -> PreparedSystemPrefix? {
+        guard !systemPrompt.isEmpty else { return nil }
+        let probeA = UserInput(
+            chat: [.system(systemPrompt), .user("_")],
+            additionalContext: Self.templateContext
+        )
+        let probeB = UserInput(
+            chat: [.system(systemPrompt), .user("A")],
+            additionalContext: Self.templateContext
+        )
+        let inputA = try await container.prepare(input: probeA)
+        let inputB = try await container.prepare(input: probeB)
+        let tokensA = inputA.text.tokens.asArray(Int.self)
+        let tokensB = inputB.text.tokens.asArray(Int.self)
+        let minLen = min(tokensA.count, tokensB.count)
+        var prefixLen = 0
+        while prefixLen < minLen && tokensA[prefixLen] == tokensB[prefixLen] {
+            prefixLen += 1
+        }
+        guard prefixLen > 0 else { return nil }
+        return PreparedSystemPrefix(
+            tokenCount: prefixLen,
+            prefixTokenIDs: Array(tokensA[..<prefixLen]),
+            prefixTokens: inputA.text.tokens[..<prefixLen]
+        )
+    }
+
+    /// Prefill ONLY `prefixTokens` (`0..<sysCount`) into a fresh cache, verify
+    /// attention layer offsets (`isTrimmable == true`) and recurrent `MambaCache`
+    /// state presence, and snapshot deep-cloned state BEFORE feeding user tokens.
+    private static func prefillPrefixAndSnapshot(
+        spec: PrefixSnapshotSpec,
+        context: ModelContext
+    ) -> (cache: [KVCache], snapshot: CachedPromptKVSnapshot?) {
+        let cache = context.model.newCache(parameters: spec.parameters)
+        let stepSize = max(1, spec.parameters.prefillStepSize)
+        var remaining = LMInput.Text(tokens: spec.prefix.prefixTokens)
+        withPreparedCache(cache, lengths: remaining.sequenceLengths) {
+            var state: LMOutput.State?
+            while remaining.tokens.size > 0 {
+                let chunkLen = min(stepSize, remaining.tokens.size)
+                let chunk = remaining[.newAxis, ..<chunkLen]
+                let output = context.model(chunk, cache: cache.isEmpty ? nil : cache, state: state)
+                state = output.state
+                asyncEval(cache)
+                remaining = remaining[chunkLen...]
+            }
+            eval(cache)
+        }
+
+        let sysCount = spec.prefix.tokenCount
+        guard verifyEvaluatedPrefixCache(cache, expectedTokenCount: sysCount) else {
+            return (cache, nil)
+        }
+
+        let snapshot = CachedPromptKVSnapshot(
+            modelId: spec.modelId,
+            systemPromptSHA256: spec.systemPromptSHA256,
+            systemPrompt: spec.systemPrompt,
+            tokenCount: sysCount,
+            prefixTokenIDs: spec.prefix.prefixTokenIDs,
+            layerStates: cloneCacheState(cache),
+            isVerifiedPreUser: true
+        )
+        return (cache, snapshot)
+    }
+
+    /// Exposed for `@testable` zero-bleed evaluations to prove `cachedPromptKVSnapshot`
+    /// tensor bytes never mutate across turns.
+    func snapshotTensorDigest() -> String? {
+        guard let snapshot = cachedPromptKVSnapshot else { return nil }
+        var hasher = SHA256()
+        hasher.update(data: Data(snapshot.modelId.utf8))
+        hasher.update(data: Data(snapshot.systemPromptSHA256.utf8))
+        for layer in snapshot.layerStates {
+            for tensor in layer {
+                let flat = contiguous(tensor)
+                eval(flat)
+                flat.asData(access: .copy).data.withUnsafeBytes { bytes in
+                    hasher.update(bufferPointer: bytes)
+                }
+            }
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether a verified pre-user prefix KV snapshot is currently resident for `systemPrompt`.
+    func hasVerifiedPrefixSnapshot(for systemPrompt: String) -> Bool {
+        let hash = EngineConfig.sha256Hex(systemPrompt)
+        return cachedPromptKVSnapshot?.matches(
+            modelId: modelType.rawValue,
+            promptSHA256: hash,
+            systemPrompt: systemPrompt
+        ) ?? false
+    }
+
+    /// Step 0 diagnostic probe: executes the pre-ENG-602 `cache.first?.offset`
+    /// post-generation trim logic against a real model run to confirm why v3
+    /// Qwen3.5 models drop `cachedPromptKVState` when layer 0 is `MambaCache`.
+    func runLegacyCacheOffsetProbe(
+        prompt: String,
+        systemPrompt: String
+    ) async throws -> MLXLegacyCacheProbeResult {
+        guard isLoaded, let container = modelContainer else {
+            throw LLMError.notLoaded
+        }
+        guard let prefix = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container) else {
+            throw LLMError.generationFailed("Probe requires non-empty system prefix")
+        }
+        let userInput = UserInput(
+            chat: [.system(systemPrompt), .user(prompt)],
+            additionalContext: Self.templateContext
+        )
+        let fullInput = try await container.prepare(input: userInput)
+        let sysCount = prefix.tokenCount
+        let maxTokens = Self.computeMaxTokens(userTokenCount: max(1, fullInput.text.tokens.size - sysCount))
+        let params = GenerateParameters(
+            maxTokens: maxTokens,
+            temperature: Self.touchUpTemperature,
+            repetitionPenalty: Self.touchUpRepetitionPenalty,
+            repetitionContextSize: Self.touchUpRepetitionContextSize
+        )
+        let modelId = modelType.rawValue
+
+        return try await container.perform { (context: ModelContext) in
+            let cache = context.model.newCache(parameters: params)
+            let stream = try MLXLMCommon.generate(
+                input: fullInput,
+                cache: cache,
+                parameters: params,
+                context: context
+            )
+            for await _ in stream {}
+
+            let attentionOffsets = cache.filter(\.isTrimmable).map(\.offset)
+            let mambaCount = cache.filter { !$0.isTrimmable }.count
+            let layer0 = cache.first
+            let layer0Type = layer0.map { String(describing: type(of: $0)) } ?? "none"
+            let layer0Trimmable = layer0?.isTrimmable ?? false
+            let offsetBeforeTrim = layer0?.offset ?? 0
+            let trimAmount = offsetBeforeTrim - sysCount
+            var trimReturned = 0
+            if trimAmount > 0 {
+                for (idx, layer) in cache.enumerated() {
+                    let trimmed = layer.trim(trimAmount)
+                    if idx == 0 {
+                        trimReturned = trimmed
+                    }
+                }
+                eval(cache)
+            } else if let layer0 {
+                trimReturned = layer0.trim(1)
+            }
+            let offsetAfterTrim = layer0?.offset ?? 0
+            let legacyDrops = !(trimAmount >= 0 && offsetAfterTrim == sysCount)
+
+            return MLXLegacyCacheProbeResult(
+                modelId: modelId,
+                sysOnlyTokenCount: sysCount,
+                layerCount: cache.count,
+                mambaLayerCount: mambaCount,
+                attentionLayerCount: attentionOffsets.count,
+                layer0Type: layer0Type,
+                layer0IsTrimmable: layer0Trimmable,
+                layer0TrimReturned: trimReturned,
+                layer0OffsetAfterGenerate: offsetBeforeTrim,
+                layer0OffsetAfterTrim: offsetAfterTrim,
+                legacyTrimAmount: trimAmount,
+                legacyLogicDropsSnapshot: legacyDrops,
+                attentionOffsetsAfterGenerate: attentionOffsets
+            )
+        }
+    }
+    #endif
+
+    func prewarm(
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass = .background
+    ) async throws -> MLXPrewarmOutcome {
+        let start = ContinuousClock.now
+        guard isLoaded else {
+            throw LLMError.notLoaded
+        }
+
+        #if canImport(MLXLMCommon)
+        guard let container = modelContainer else {
+            throw LLMError.notLoaded
+        }
+
+        let promptSHA256 = EngineConfig.sha256Hex(systemPrompt)
+        let modelId = modelType.rawValue
+        if let existing = cachedPromptKVSnapshot,
+           existing.matches(modelId: modelId, promptSHA256: promptSHA256, systemPrompt: systemPrompt) {
+            return MLXPrewarmOutcome(
+                wasHit: true,
+                tokenCount: existing.tokenCount,
+                promptSHA256: promptSHA256,
+                elapsedMs: start.duration(to: .now).millisecondsDouble
+            )
+        }
+
+        let admissionWorkStart = ContinuousClock.now
+        if workloadClass == .background {
+            try await MLXAdmissionGate.shared.checkpoint(workStartedAt: admissionWorkStart)
+        }
+
+        guard let prefix = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container) else {
+            return MLXPrewarmOutcome(
+                wasHit: false,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: start.duration(to: .now).millisecondsDouble
+            )
+        }
+
+        let params = GenerateParameters(
+            maxTokens: 160,
+            temperature: Self.touchUpTemperature,
+            repetitionPenalty: Self.touchUpRepetitionPenalty,
+            repetitionContextSize: Self.touchUpRepetitionContextSize
+        )
+
+        let snapshotSpec = PrefixSnapshotSpec(
+            prefix: prefix,
+            modelId: modelId,
+            systemPrompt: systemPrompt,
+            systemPromptSHA256: promptSHA256,
+            parameters: params
+        )
+        let snapshot: CachedPromptKVSnapshot? = await container.perform { (context: ModelContext) in
+            let (_, snap) = Self.prefillPrefixAndSnapshot(spec: snapshotSpec, context: context)
+            return snap
+        }
+
+        if let snapshot {
+            cachedPromptKVSnapshot = snapshot
+            logger.info("Prewarmed system prompt KV (\(snapshot.tokenCount) tokens)")
+        }
+
+        return MLXPrewarmOutcome(
+            wasHit: false,
+            tokenCount: snapshot?.tokenCount ?? 0,
+            promptSHA256: promptSHA256,
+            elapsedMs: start.duration(to: .now).millisecondsDouble
+        )
+        #else
+        throw LLMError.notAvailable("MLX framework not linked")
+        #endif
+    }
+
     func generate(
         prompt: String,
         systemPrompt: String,
@@ -463,105 +815,59 @@ actor MLXLLMBackend: LLMBackend {
         }
 
         var phase = "setup"
-        // Anchor for this generation's shared aging budget (engine#228):
-        // every gate checkpoint below passes this instant so the whole
-        // generation defers at most one `agingInterval` total under
-        // sustained interactive load, instead of paying the ceiling once
-        // per token batch.
+        let totalStart = ContinuousClock.now
         let admissionWorkStart = ContinuousClock.now
         do {
-            // GPU admission (engine#228): a background submission (TouchUp
-            // generation, raw `/v1/llm/generate`) checks the gate before
-            // doing any GPU work, so it queues/yields to a concurrently
-            // active interactive workload (a live streaming STT session)
-            // instead of contending for the GPU — the whisper#263 evidence.
-            // Interactive calls skip the gate: they are never expected to
-            // wait behind another submission.
             if workloadClass == .background {
                 try await MLXAdmissionGate.shared.checkpoint(
                     workStartedAt: admissionWorkStart
                 )
             }
 
-            // Invalidate cache if system prompt changed
-            if systemPrompt != cachedSystemPrompt {
-                cachedPromptKVState = nil
-                cachedPromptTokenCount = 0
-                cachedSystemPrompt = nil
+            let promptSHA256 = EngineConfig.sha256Hex(systemPrompt)
+            let modelId = modelType.rawValue
+            if let existing = cachedPromptKVSnapshot,
+               !existing.matches(modelId: modelId, promptSHA256: promptSHA256, systemPrompt: systemPrompt) {
+                cachedPromptKVSnapshot = nil
             }
 
-            // Tokenize the full [system, user] message sequence
             let messages: [Chat.Message] = [
                 .system(systemPrompt),
                 .user(prompt)
             ]
-            // `enable_thinking` is a CHAT-TEMPLATE variable, not a prompt
-            // convention: Qwen3.5 templates read it to decide whether to append a
-            // `<think>` generation prompt, and default it to TRUE when undefined.
-            // Never setting it left the render in thinking mode for every model
-            // whose template supports it (engine#312) -- a `/no_think` text prefix
-            // cannot undo that, because it is text, not a template variable.
             let userInput = UserInput(chat: messages, additionalContext: Self.templateContext)
             let fullInput = try await container.prepare(input: userInput)
+            let fullTokens = fullInput.text.tokens
+            let fullTokenIDs = fullTokens.asArray(Int.self)
 
-            let savedKVState = cachedPromptKVState
-            let savedTokenCount = cachedPromptTokenCount
+            var matchedSnapshot: CachedPromptKVSnapshot?
+            var coldPrefix: PreparedSystemPrefix?
 
-            // On the first call, find the system prompt token boundary by comparing
-            // two full sequences with different user messages. Chat templates are not
-            // additive (system-only tokenization differs from the system portion of a
-            // full sequence), so we find the common prefix of two full sequences instead.
-            var sysOnlyTokenCount = savedTokenCount
-            if savedKVState == nil {
-                let probeMessages: [Chat.Message] = [
-                    .system(systemPrompt),
-                    .user("_")
-                ]
-                // MUST match the real input's context: this probe exists to find
-                // the system-prompt token boundary by common prefix, and a
-                // different template rendering would make that boundary wrong.
-                let probeInput = UserInput(
-                    chat: probeMessages, additionalContext: Self.templateContext)
-                let probeLMInput = try await container.prepare(input: probeInput)
-
-                let fullTokens = fullInput.text.tokens
-                let probeTokens = probeLMInput.text.tokens
-                let minLen = min(fullTokens.size, probeTokens.size)
-
-                // Find where the two sequences diverge; that's the user content boundary
-                if minLen > 0 {
-                    let match = (fullTokens[..<minLen] .== probeTokens[..<minLen])
-                    let matchArray = match.asArray(Bool.self)
-                    var prefixLen = 0
-                    for v in matchArray {
-                        if v { prefixLen += 1 } else { break }
-                    }
-                    sysOnlyTokenCount = prefixLen
-                }
+            if let existing = cachedPromptKVSnapshot,
+               existing.matches(modelId: modelId, promptSHA256: promptSHA256, systemPrompt: systemPrompt),
+               fullTokenIDs.count > existing.tokenCount,
+               Array(fullTokenIDs[..<existing.tokenCount]) == existing.prefixTokenIDs {
+                matchedSnapshot = existing
+            } else if let computed = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container),
+                      fullTokenIDs.count > computed.tokenCount,
+                      Array(fullTokenIDs[..<computed.tokenCount]) == computed.prefixTokenIDs {
+                coldPrefix = computed
             }
-            let sysCount = sysOnlyTokenCount
 
-            // Now that the system-prompt boundary is known, size maxTokens off
-            // the USER-only portion (see `computeMaxTokens`'s doc for why).
-            let userTokenCount = fullInput.text.tokens.size - sysCount
+            let sysCount = matchedSnapshot?.tokenCount ?? coldPrefix?.tokenCount ?? 0
+            let userTokenCount = fullTokens.size - sysCount
             let maxTokens = Self.computeMaxTokens(userTokenCount: userTokenCount)
 
             let params = GenerateParameters(
                 maxTokens: maxTokens,
-                // topP is inert under temperature 0 (sampler() checks
-                // temperature first) so it is dropped rather than kept as
-                // dead configuration.
                 temperature: Self.touchUpTemperature,
                 repetitionPenalty: Self.touchUpRepetitionPenalty,
                 repetitionContextSize: Self.touchUpRepetitionContextSize
             )
 
-            // If we have a cached system prompt KV state, skip the system tokens and
-            // only feed the user portion. Otherwise, feed all tokens.
-            let hasCachedState = savedKVState != nil && sysCount > 0
             let inputForModel: LMInput
-            if hasCachedState {
-                let userTokens = fullInput.text.tokens[sysCount...]
+            if sysCount > 0 {
+                let userTokens = fullTokens[sysCount...]
                 inputForModel = LMInput(text: .init(tokens: userTokens))
             } else {
                 inputForModel = fullInput
@@ -570,18 +876,68 @@ actor MLXLLMBackend: LLMBackend {
             phase = "generation"
 
             let result: GenerateResult = try await container.perform { (context: ModelContext) in
-                // Create fresh KV cache and restore cached system prompt state if available
-                var cache = context.model.newCache(parameters: params)
-                if let savedState = savedKVState {
-                    for i in 0..<min(cache.count, savedState.count) {
-                        cache[i].state = savedState[i]
+                let gpuStart = ContinuousClock.now
+                var cache: [KVCache]
+                var capturedSnapshot: CachedPromptKVSnapshot?
+                var usedCached = false
+
+                if let saved = matchedSnapshot {
+                    var restored = context.model.newCache(parameters: params)
+                    for i in 0..<min(restored.count, saved.layerStates.count) {
+                        restored[i].state = saved.layerStates[i].map { $0[.ellipsis] }
                     }
-                    eval(cache)
+                    eval(restored)
+                    if Self.verifyAttentionOffsets(restored, expectedTokenCount: sysCount) {
+                        cache = restored
+                        capturedSnapshot = saved
+                        usedCached = true
+                    } else if let fallbackPrefix = coldPrefix {
+                        let spec = PrefixSnapshotSpec(
+                            prefix: fallbackPrefix,
+                            modelId: modelId,
+                            systemPrompt: systemPrompt,
+                            systemPromptSHA256: promptSHA256,
+                            parameters: params
+                        )
+                        let (freshCache, freshSnap) = Self.prefillPrefixAndSnapshot(spec: spec, context: context)
+                        cache = freshCache
+                        capturedSnapshot = freshSnap
+                    } else {
+                        cache = context.model.newCache(parameters: params)
+                        capturedSnapshot = saved
+                    }
+                } else if let coldPrefix {
+                    // Snapshot RIGHT AFTER prefix-only prefill (BEFORE any user tokens).
+                    let spec = PrefixSnapshotSpec(
+                        prefix: coldPrefix,
+                        modelId: modelId,
+                        systemPrompt: systemPrompt,
+                        systemPromptSHA256: promptSHA256,
+                        parameters: params
+                    )
+                    let (freshCache, freshSnap) = Self.prefillPrefixAndSnapshot(spec: spec, context: context)
+                    cache = freshCache
+                    capturedSnapshot = freshSnap
+                } else {
+                    cache = context.model.newCache(parameters: params)
+                    capturedSnapshot = nil
                 }
 
-                // Generate using the lower-level API with our managed cache
+                let attentionOffsetsAfterPrefix = cache.filter(\.isTrimmable).map(\.offset)
+                let trimmableCount = attentionOffsetsAfterPrefix.count
+                let nonTrimmableCount = cache.count - trimmableCount
+
+                let effectiveInput: LMInput
+                if sysCount > 0 && capturedSnapshot == nil && !usedCached {
+                    // Prefix prefill failed verification; fall back to full prompt in a clean cache.
+                    cache = context.model.newCache(parameters: params)
+                    effectiveInput = fullInput
+                } else {
+                    effectiveInput = inputForModel
+                }
+
                 let stream = try MLXLMCommon.generate(
-                    input: inputForModel,
+                    input: effectiveInput,
                     cache: cache,
                     parameters: params,
                     context: context
@@ -589,28 +945,19 @@ actor MLXLLMBackend: LLMBackend {
 
                 var text = ""
                 var stopReason: GenerateStopReason?
+                var firstChunkInstant: ContinuousClock.Instant?
                 for await generation in stream {
-                    // Chunk-level yielding (engine#228): re-check the gate
-                    // between token batches so an in-flight background
-                    // generation pauses if an interactive workload becomes
-                    // active mid-generation, rather than only queuing at
-                    // submission time. Fast no-op path when no interactive
-                    // workload is active (the common case). `workStartedAt`
-                    // shares one aging budget across all this generation's
-                    // checkpoints — see `MLXAdmissionGate.checkpoint`.
                     if workloadClass == .background {
                         try await MLXAdmissionGate.shared.checkpoint(
                             workStartedAt: admissionWorkStart
                         )
                     }
-                    // ml-explore `Generation.chunk` carries the decoded String.
                     if case let .chunk(chunk) = generation {
+                        if firstChunkInstant == nil {
+                            firstChunkInstant = .now
+                        }
                         text += chunk
                     } else if case let .info(completionInfo) = generation {
-                        // `.length` means the maxTokens cap was hit — a silent
-                        // truncation (possibly mid-JSON) if this went
-                        // unlogged (engine#279 review). `.stop`/`.cancelled`
-                        // are the expected, unremarkable paths.
                         stopReason = completionInfo.stopReason
                         if completionInfo.stopReason == .length {
                             let generated = completionInfo.generationTokenCount
@@ -620,107 +967,51 @@ actor MLXLLMBackend: LLMBackend {
                     }
                 }
 
-                // Reset the cache to hold ONLY the system-prompt tokens, then
-                // snapshot it for the next call's prompt-cache reuse. This is the
-                // "keep the system prompt, drop this turn's transcription +
-                // response" step: trimming the user + generated tokens off the
-                // tail is what keeps the persistent cache from carrying one
-                // recording's content into the next (engine#212 KV-cache bleed).
-                //
-                // The trim is VERIFIED, not trusted. A snapshot is kept only when
-                // the cache provably holds exactly `sysCount` tokens afterwards.
-                // `trim()` removes from the tail and positions 0..<sysCount are
-                // always the system prefix (fed in order on the cold call,
-                // restored from a clean snapshot on warm calls), so an offset that
-                // lands back on `sysCount` proves the remaining KV is the untouched
-                // system prompt. If the offset bookkeeping has drifted, the trim
-                // would leave stale transcription/response KV behind — so we keep
-                // no snapshot and the actor drops the whole prompt cache below.
-                var snapshot: [[MLXArray]]?
-                if sysCount > 0 {
-                    let currentOffset = cache.first?.offset ?? 0
-                    let trimAmount = currentOffset - sysCount
-                    if trimAmount > 0 {
-                        for layer in cache {
-                            layer.trim(trimAmount)
-                        }
-                        eval(cache)
-                    }
-                    let trimmedOffset = cache.first?.offset ?? 0
-                    if trimAmount >= 0 && trimmedOffset == sysCount {
-                        snapshot = cache.map(\.state)
-                    }
-                }
+                let ttftMs = gpuStart.duration(to: firstChunkInstant ?? .now).millisecondsDouble
+                let firstOffsetAfterGen = cache.first?.offset ?? 0
+                let metrics = MLXGenerateMetrics(
+                    usedCachedPrefix: usedCached,
+                    prefixTokenCount: sysCount,
+                    userTokenCount: userTokenCount,
+                    ttftMs: ttftMs,
+                    totalMs: gpuStart.duration(to: .now).millisecondsDouble,
+                    layerCount: cache.count,
+                    trimmableLayerCount: trimmableCount,
+                    nonTrimmableLayerCount: nonTrimmableCount,
+                    attentionOffsetsAfterPrefix: attentionOffsetsAfterPrefix,
+                    firstLayerOffsetAfterGeneration: firstOffsetAfterGen,
+                    hasValidSnapshotAfterGenerate: capturedSnapshot != nil
+                )
+
+                // Never drop a valid pre-user snapshot just because MambaCache cannot be trimmed post-hoc.
                 return GenerateResult(
                     text: text,
-                    kvSnapshot: snapshot,
-                    stopReason: stopReason
+                    kvSnapshot: capturedSnapshot,
+                    stopReason: stopReason,
+                    metrics: metrics
                 )
             }
 
             lastStopReason = result.stopReason
+            lastGenerateMetrics = result.metrics
 
-            // Update cached state. A non-nil snapshot is provably system-prompt
-            // only (verified above), so persist it for reuse. A nil snapshot means
-            // either there was no system prefix to cache, or the trim could not be
-            // proven clean — drop the prompt cache entirely so the next call starts
-            // cold (recomputing the system prompt) instead of reusing a snapshot we
-            // cannot trust. This is the self-healing "otherwise delete all cache"
-            // fallback: by induction every kept snapshot is clean, so no call ever
-            // restores transcription/response KV from a prior recording.
             if let snapshot = result.kvSnapshot {
-                cachedPromptKVState = snapshot
-                cachedPromptTokenCount = sysCount
-                cachedSystemPrompt = systemPrompt
-                if savedKVState == nil {
-                    logger.info("Cached system prompt KV (\(sysCount) tokens)")
+                if cachedPromptKVSnapshot == nil {
+                    logger.info("Cached system prompt KV (\(snapshot.tokenCount) tokens)")
                 }
-            } else {
-                // Either there was no system prefix to cache (sysCount == 0) or
-                // the trim could not be proven clean. Drop any prior prompt cache
-                // so the next call recomputes the system prompt instead of reusing
-                // a snapshot we cannot trust. Log only when an actual cache was
-                // evicted, so a benign cold call (nothing cached yet) stays quiet.
-                let hadCache = cachedPromptKVState != nil
-                cachedPromptKVState = nil
-                cachedPromptTokenCount = 0
-                cachedSystemPrompt = nil
-                if hadCache {
-                    logger.debug("Dropped prompt cache (unverified system-only trim); next call recomputes")
-                }
+                cachedPromptKVSnapshot = snapshot
             }
 
-            logger.debug("Generation complete, got \(result.text.count) chars")
-            // `postProcess` is PROOFREADING salvage, and it is wrong for any
-            // other workload (engine#312). Its commentary branch treats a reply
-            // opening with "i'm sorry"/"i apologize" as chatter and, failing to
-            // extract prose from it, returns the ORIGINAL INPUT -- which is
-            // right for touch-up ("nothing to correct here") and catastrophic
-            // for a structured verdict: a model politely declining a fork bomb
-            // came back to the caller as an exact echo of the command, so a
-            // refusal was indistinguishable from an answer.
-            //
-            // Raw `/v1/llm/generate` therefore opts out and receives what the
-            // model actually produced, including nothing at all.
+            logger.debug("Generation complete, got \(result.text.count) chars in \(Int(totalStart.duration(to: .now).millisecondsDouble))ms")
             guard postProcess else { return result.text }
             return postProcessResponse(result.text, originalInput: prompt)
         } catch is CancellationError {
-            // Task cancellation (client disconnect, caller teardown) is not a
-            // model fault: rethrow it typed instead of wrapping it into
-            // `generationFailed`, so callers and error-rate triage can tell
-            // "the caller went away while queued at the admission gate /
-            // mid-generation" apart from a real MLX/tokenizer failure. The
-            // gate's `checkpoint()` is the newest cancellation source here
-            // (engine#228). Debug-level log on purpose — this is not a fault.
-            cachedPromptKVState = nil
-            cachedPromptTokenCount = 0
-            cachedSystemPrompt = nil
+            // Do not destroy an already-verified pre-user prefix snapshot on cancellation:
+            // the snapshot never observed user tokens from this cancelled request.
             logger.debug("Generation cancelled during \(phase)")
             throw CancellationError()
         } catch {
-            cachedPromptKVState = nil
-            cachedPromptTokenCount = 0
-            cachedSystemPrompt = nil
+            cachedPromptKVSnapshot = nil
             logger.error("Generation failed during \(phase): \(error.localizedDescription)")
             throw LLMError.generationFailed("[\(phase)] \(error.localizedDescription)")
         }
@@ -867,13 +1158,27 @@ extension MLXLLMBackend {
 
 // MARK: - SessionResettable
 
-/// Per-recording-session reset boundary (engine issue #114). Drops the
-/// cached system-prompt KV state so the next recording starts cold,
-/// preventing recording N's context from leaking into recording N+1's
-/// touch-up output. Idempotent and weight-preserving — `unload()` is a
-/// separate operation that throws away the model container.
+/// Per-recording-session reset boundary (engine issue #114).
+///
+/// Since ENG-602, verified pre-user prefix KV snapshots (`0..<sysOnlyTokenCount`)
+/// never observe user or assistant tokens and are retained across recording
+/// boundaries unless `YOOZ_TOUCHUP_PREWARM_ENABLED=0` or
+/// `YOOZ_TOUCHUP_CLEAR_PREFIX_ON_RESET=1`.
 extension MLXLLMBackend: SessionResettable {
     func resetForNewSession() async {
-        clearSession()
+        #if canImport(MLXLMCommon)
+        if !EngineConfig.isTouchUpPrewarmEnabled()
+            || EngineConfig.shouldClearPrefixOnSessionReset()
+            || cachedPromptKVSnapshot?.isVerifiedPreUser != true {
+            clearSession()
+        }
+        #endif
+    }
+}
+
+private extension Duration {
+    var millisecondsDouble: Double {
+        Double(components.seconds) * 1000.0
+            + Double(components.attoseconds) / 1_000_000_000_000_000.0
     }
 }
