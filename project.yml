@@ -677,17 +677,13 @@ targets:
         basedOnDependencyAnalysis: false
 
   # Dev-only harness (engine#227) — NOT shipped, NOT archived. Embeds
-  # `YoozEngineXPC.xpc` under its own `Contents/XPCServices/` and round-trips
-  # health + streaming STT through `XPCTransport` against the packaged
-  # service. See `XPCServiceHarness/HarnessMain.swift`'s header comment for
-  # how to run it (a plain executable, not an XCTest target — XPC services
-  # are launchd-managed with no GUI test runner involved).
-  #
-  # Only links `YoozEngineWire` + `YoozEngineClient` directly (for
-  # `XPCTransport` + the wire types `HarnessMain.swift` decodes) — it talks
-  # to the engine exclusively through `XPCTransport`, never touches
-  # `EngineCore`/the module frameworks itself, so it has no reason to embed
-  # them. `YoozEngineXPC` carries its own full module closure independently.
+  # `YoozEngineXPC.xpc` under its own `Contents/XPCServices/` for XPC
+  # health + streaming STT round-trips via `XPCTransport`, and also hosts
+  # direct in-process benchmark modes (e.g. `--bench-parakeet-ane`, ENG-601b)
+  # that link `EngineCore`, `STTModule`, and `MLX` directly (with
+  # `embed-xpc-package-frameworks.sh` embedding transitive SPM package
+  # frameworks into the harness app bundle). `YoozEngineXPC` still carries
+  # its own full module closure independently.
   YoozEngineXPCHarness:
     type: application
     platform: macOS

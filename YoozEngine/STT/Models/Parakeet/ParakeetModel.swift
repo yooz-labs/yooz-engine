@@ -338,19 +338,20 @@ public final class ParakeetModel: Module {
         return created
     }
 
-    /// Decode encoder features `[frames, dModel]` on CPU using exact unmodified
-    /// unbiased TDT greedy search (0 MLX allocations, 0 Metal GPU dispatches).
+    /// Decode encoder features `[frames, dModel]` in FP32 on CPU using unbiased
+    /// TDT greedy search (0 MLX allocations, 0 Metal GPU dispatches; mirrors the
+    /// MLX BF16 predictor/joint algorithm without biasing).
     public func tdtDecodeCPU(
         features: [Float],
         frames: Int,
         dModel: Int
-    ) -> [AlignedToken] {
+    ) throws -> [AlignedToken] {
         guard frames > 0 else { return [] }
         let weights = cpuTDTWeights()
         let timeToSeconds = Float(config.encoder.subsamplingFactor)
             / Float(config.preprocessor.sampleRate)
             * Float(config.preprocessor.hopLength)
-        let evaluator = AccelerateTDTStepEvaluator(
+        let evaluator = try AccelerateTDTStepEvaluator(
             features: features,
             maxLength: frames,
             dModel: dModel,
@@ -363,22 +364,23 @@ public final class ParakeetModel: Module {
         return evaluator.decodeGreedy(tokenizer: tdtDecoder.tokenizer)
     }
 
-    /// Decode encoder features `[frames, dModel]` on CPU with frozen Track C2.2
-    /// contextual biasing (0 MLX allocations, 0 Metal GPU dispatches).
+    /// Decode encoder features `[frames, dModel]` in FP32 on CPU with frozen Track C2.2
+    /// contextual biasing (0 MLX allocations, 0 Metal GPU dispatches; mirrors the
+    /// MLX BF16 predictor/joint algorithm).
     public func tdtDecodeBiasedCPU(
         features: [Float],
         frames: Int,
         dModel: Int,
         context: ParakeetBiasingContext?,
         config biasingConfig: ParakeetBiasingConfig
-    ) -> TDTBiasedDecodeResult {
+    ) throws -> TDTBiasedDecodeResult {
         guard biasingConfig.isEnabled, let context, !context.isEmpty else {
-            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            let tokens = try tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
             return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: false)
         }
 
         if let audioRMS = context.audioRMS, audioRMS < biasingConfig.silenceRMSThreshold {
-            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            let tokens = try tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
             return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: true)
         }
 
@@ -388,7 +390,7 @@ public final class ParakeetModel: Module {
             config: biasingConfig
         )
         if automaton.isEmpty {
-            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            let tokens = try tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
             return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: false)
         }
 
@@ -396,7 +398,7 @@ public final class ParakeetModel: Module {
         let timeToSeconds = Float(config.encoder.subsamplingFactor)
             / Float(config.preprocessor.sampleRate)
             * Float(config.preprocessor.hopLength)
-        let evaluator = AccelerateTDTStepEvaluator(
+        let evaluator = try AccelerateTDTStepEvaluator(
             features: features,
             maxLength: frames,
             dModel: dModel,

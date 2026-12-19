@@ -12,7 +12,10 @@ import Foundation
 ///   (`"coreml_ane"`) for `<= 1512`-frame (`<= ~15s`) batch utterances when available,
 ///   and fall back cleanly (info log, zero error) to MLX `Conformer` (`"mlx_gpu"`) when
 ///   absent, still warming up, streaming, or exceeding `1512` mel frames.
-/// - `coreml`: Require `CoreMLParakeetEncoder` for `.parakeet`; fail model load if absent.
+/// - `coreml`: Require `CoreMLParakeetEncoder` for `.parakeet`; loads and warms up
+///   synchronously inside `start()` (cold `.mlmodelc` load + ANE specialization can
+///   take ~35s on first launch, within `EngineConfig.modelLoadDeadlineSeconds`) and
+///   fails model load if absent or incompatible.
 /// - `mlx`: Always use the MLX `Conformer` encoder (`"mlx_gpu"`), never probing Core ML.
 public enum ParakeetEncoderBackend: String, Codable, Sendable, CaseIterable {
     case auto

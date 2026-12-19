@@ -157,8 +157,53 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
             )
         }
 
-        func warmup() throws {
+        @discardableResult
+        func warmup() throws -> CoreMLEncoderOutput {
             lock.withLock { warmupCount += 1 }
+            let bucket = CoreMLParakeetEncoder.buckets[0]
+            let validEncFrames = CoreMLParakeetEncoder.expectedEncoderFrames(melFrames: bucket)
+            return CoreMLEncoderOutput(
+                features: [Float](repeating: 0, count: validEncFrames * dModel),
+                validFrames: validEncFrames,
+                dModel: dModel,
+                bucketFrames: bucket
+            )
+        }
+    }
+
+    /// Stub encoder that throws a simulated Core ML prediction error on `encode(...)`
+    /// while tracking how many times `encode(...)` was invoked.
+    private final class FailingStubCoreMLEncoder: ParakeetCoreMLEncoding, @unchecked Sendable {
+        enum StubError: Error, LocalizedError {
+            case simulatedPredictionFailure
+            var errorDescription: String? { "Simulated Core ML ANE prediction failure" }
+        }
+
+        let featureDimension: Int
+        let dModel: Int
+        private let lock = NSLock()
+        private(set) var encodeCallCount: Int = 0
+
+        init(featureDimension: Int, dModel: Int) {
+            self.featureDimension = featureDimension
+            self.dModel = dModel
+        }
+
+        func encode(mel: [Float], melFrames: Int, featIn: Int) throws -> CoreMLEncoderOutput {
+            lock.withLock { encodeCallCount += 1 }
+            throw StubError.simulatedPredictionFailure
+        }
+
+        @discardableResult
+        func warmup() throws -> CoreMLEncoderOutput {
+            let bucket = CoreMLParakeetEncoder.buckets[0]
+            let validEncFrames = CoreMLParakeetEncoder.expectedEncoderFrames(melFrames: bucket)
+            return CoreMLEncoderOutput(
+                features: [Float](repeating: 0, count: validEncFrames * dModel),
+                validFrames: validEncFrames,
+                dModel: dModel,
+                bucketFrames: bucket
+            )
         }
     }
 
@@ -575,7 +620,13 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
                 let mlxFlat = mlxMel.asArray(Float.self)
 
                 let cpuPre = CPUMelSpectrogram(config: cfg)
+                let expectedAligned = CPUMelSpectrogram.expectedAlignedFrames(
+                    forSampleCount: audio.count,
+                    config: cfg,
+                    subsamplingFactor: 8
+                )
                 let cpuRes = cpuPre.compute(samples: audio, subsamplingFactor: 8)
+                XCTAssertEqual(expectedAligned, cpuRes.alignedFrames)
                 XCTAssertEqual(cpuRes.unalignedFrames, mlxFrames)
                 XCTAssertEqual(cpuRes.alignedFrames, CoreMLParakeetEncoder.alignedMelFrames(for: mlxFrames))
                 XCTAssertEqual(cpuRes.featIn, 128)
@@ -599,9 +650,23 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
 
     // MARK: - 6. C2.2 tdtDecodeBiased & Unbiased tdtDecode Pure-CPU Execution Parity
 
-    func testTDTDecodeAndC22BiasedDecodeMatchBetweenCPUAccelerateAndMLX() {
-        Device.withDefaultDevice(.cpu) {
+    func testTDTDecodeAndC22BiasedDecodeMatchBetweenCPUAccelerateAndMLX() throws {
+        try Device.withDefaultDevice(.cpu) {
             let model = Self.makeSyntheticModel(featIn: 16, dModel: 16)
+            // Bias joint output logits so deterministic non-blank tokens with non-zero
+            // durations are guaranteed to emit, making timestamp assertions non-vacuous.
+            let numClasses = Self.miniVocab.count
+            let numDurations = 5
+            var jointBias = [Float](repeating: -2.0, count: numClasses + 1 + numDurations)
+            jointBias[0] = 3.5 // "\u{2581}hello"
+            jointBias[numClasses + 1 + 1] = 3.0 // duration index 1 (step = 1 frame)
+            try model.update(
+                parameters: ModuleParameters.unflattened([
+                    "joint.out.bias": MLXArray(jointBias),
+                ]),
+                verify: .noUnusedKeys
+            )
+            eval(model)
             model.prepareCPUDecoder()
 
             let frames = 8
@@ -610,13 +675,19 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
             let featuresMLX = MLXArray(featuresFlat, [1, frames, dModel])
             eval(featuresMLX)
 
-            // 1. Unbiased greedy decode parity
+            // 1. Unbiased greedy decode parity (id, text, start, duration)
             let mlxUnbiased = model.tdtDecode(features: featuresMLX, length: frames)
-            let cpuUnbiased = model.tdtDecodeCPU(features: featuresFlat, frames: frames, dModel: dModel)
-            XCTAssertEqual(cpuUnbiased.map(\.id), mlxUnbiased.map(\.id))
-            XCTAssertEqual(cpuUnbiased.map(\.text), mlxUnbiased.map(\.text))
+            let cpuUnbiased = try model.tdtDecodeCPU(features: featuresFlat, frames: frames, dModel: dModel)
+            XCTAssertFalse(mlxUnbiased.isEmpty, "Synthetic model should emit tokens so start/duration checks run")
+            XCTAssertEqual(cpuUnbiased.count, mlxUnbiased.count)
+            for (cpuTok, mlxTok) in zip(cpuUnbiased, mlxUnbiased) {
+                XCTAssertEqual(cpuTok.id, mlxTok.id)
+                XCTAssertEqual(cpuTok.text, mlxTok.text)
+                XCTAssertEqual(cpuTok.start, mlxTok.start, accuracy: 1e-5)
+                XCTAssertEqual(cpuTok.duration, mlxTok.duration, accuracy: 1e-5)
+            }
 
-            // 2. Frozen C2.2 completion-reward beam decode parity on CPU
+            // 2. Frozen C2.2 completion-reward beam decode parity on CPU (id, text, start, duration)
             let ctx = ParakeetBiasingContext(hotwords: ["NEMAR", "Yooz"], audioRMS: 0.05)
             let c22Config = ParakeetBiasingConfig.frozenProductionC22
             let mlxC22 = model.tdtDecodeBiased(
@@ -625,14 +696,20 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
                 context: ctx,
                 config: c22Config
             )
-            let cpuC22 = model.tdtDecodeBiasedCPU(
+            let cpuC22 = try model.tdtDecodeBiasedCPU(
                 features: featuresFlat,
                 frames: frames,
                 dModel: dModel,
                 context: ctx,
                 config: c22Config
             )
-            XCTAssertEqual(cpuC22.tokens.map(\.id), mlxC22.tokens.map(\.id))
+            XCTAssertEqual(cpuC22.tokens.count, mlxC22.tokens.count)
+            for (cpuTok, mlxTok) in zip(cpuC22.tokens, mlxC22.tokens) {
+                XCTAssertEqual(cpuTok.id, mlxTok.id)
+                XCTAssertEqual(cpuTok.text, mlxTok.text)
+                XCTAssertEqual(cpuTok.start, mlxTok.start, accuracy: 1e-5)
+                XCTAssertEqual(cpuTok.duration, mlxTok.duration, accuracy: 1e-5)
+            }
             XCTAssertEqual(cpuC22.biasingActive, mlxC22.biasingActive)
             XCTAssertEqual(cpuC22.usedUnbiasedFallback, mlxC22.usedUnbiasedFallback)
             XCTAssertEqual(cpuC22.winningLogProb, mlxC22.winningLogProb, accuracy: 1e-3)
@@ -640,7 +717,7 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
 
             // 3. Silence suppression parity on CPU
             let silentCtx = ParakeetBiasingContext(hotwords: ["NEMAR"], audioRMS: 0.0)
-            let cpuSilent = model.tdtDecodeBiasedCPU(
+            let cpuSilent = try model.tdtDecodeBiasedCPU(
                 features: featuresFlat,
                 frames: frames,
                 dModel: dModel,
@@ -650,6 +727,237 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
             XCTAssertTrue(cpuSilent.suppressedForSilence)
             XCTAssertTrue(cpuSilent.usedUnbiasedFallback)
             XCTAssertEqual(cpuSilent.tokens.map(\.id), cpuUnbiased.map(\.id))
+
+            // 4. Out-of-range queriedTokenIDs agree (-inf) between MLX and CPU evaluators
+            let weights = model.cpuTDTWeights()
+            let timeToSeconds = Float(model.config.encoder.subsamplingFactor)
+                / Float(model.config.preprocessor.sampleRate)
+                * Float(model.config.preprocessor.hopLength)
+            let cpuEval = try AccelerateTDTStepEvaluator(
+                features: featuresFlat,
+                maxLength: frames,
+                dModel: dModel,
+                weights: weights,
+                blankToken: numClasses,
+                durations: model.config.decoding.durations,
+                maxSymbols: 5,
+                timeToSeconds: timeToSeconds
+            )
+            let mlxEval = MLXTDTStepEvaluator(
+                features: featuresMLX,
+                maxLength: frames,
+                blankToken: numClasses,
+                durations: model.config.decoding.durations,
+                maxSymbols: 5,
+                timeToSeconds: timeToSeconds,
+                decoder: model.decoder,
+                joint: model.joint
+            )
+            let queried = [-1, 0, numClasses, 999]
+            let cpuSparse = cpuEval.evaluateJointSparse(
+                frame: 0,
+                states: [cpuEval.initialPredictorState()],
+                queriedTokenIDs: queried,
+                topK: 4
+            )
+            let mlxSparse = mlxEval.evaluateJointSparse(
+                frame: 0,
+                states: [mlxEval.initialPredictorState()],
+                queriedTokenIDs: queried,
+                topK: 4
+            )
+            XCTAssertEqual(cpuSparse[0].queriedTokenLogProbs[0], -.infinity)
+            XCTAssertEqual(mlxSparse[0].queriedTokenLogProbs[0], -.infinity)
+            XCTAssertEqual(cpuSparse[0].queriedTokenLogProbs[1], mlxSparse[0].queriedTokenLogProbs[1], accuracy: 1e-4)
+            XCTAssertEqual(cpuSparse[0].queriedTokenLogProbs[2], -.infinity)
+            XCTAssertEqual(mlxSparse[0].queriedTokenLogProbs[2], -.infinity)
+            XCTAssertEqual(cpuSparse[0].queriedTokenLogProbs[3], -.infinity)
+            XCTAssertEqual(mlxSparse[0].queriedTokenLogProbs[3], -.infinity)
+        }
+    }
+
+    // MARK: - 7. B1: dModel Mismatch Throws Cleanly (Never Traps)
+
+    func testDModelMismatchThrowsInsteadOfTrapping() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let model = Self.makeSyntheticModel(featIn: 16, dModel: 16)
+            model.prepareCPUDecoder()
+            let wrongDModel = 32
+            let badFeatures = [Float](repeating: 0.1, count: 4 * wrongDModel)
+
+            // 1. AccelerateTDTStepEvaluator.init throws encoderDimensionMismatch
+            XCTAssertThrowsError(
+                try AccelerateTDTStepEvaluator(
+                    features: badFeatures,
+                    maxLength: 4,
+                    dModel: wrongDModel,
+                    weights: model.cpuTDTWeights(),
+                    blankToken: Self.miniVocab.count,
+                    durations: model.config.decoding.durations,
+                    maxSymbols: 5,
+                    timeToSeconds: 0.08
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? CoreMLParakeetEncoderError,
+                    .encoderDimensionMismatch(expected: 16, got: wrongDModel)
+                )
+            }
+
+            // 2. tdtDecodeCPU and tdtDecodeBiasedCPU propagate encoderDimensionMismatch
+            XCTAssertThrowsError(
+                try model.tdtDecodeCPU(features: badFeatures, frames: 4, dModel: wrongDModel)
+            ) { error in
+                XCTAssertEqual(
+                    error as? CoreMLParakeetEncoderError,
+                    .encoderDimensionMismatch(expected: 16, got: wrongDModel)
+                )
+            }
+            XCTAssertThrowsError(
+                try model.tdtDecodeBiasedCPU(
+                    features: badFeatures,
+                    frames: 4,
+                    dModel: wrongDModel,
+                    context: ParakeetBiasingContext(hotwords: ["NEMAR"], audioRMS: 0.05),
+                    config: .frozenProductionC22
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? CoreMLParakeetEncoderError,
+                    .encoderDimensionMismatch(expected: 16, got: wrongDModel)
+                )
+            }
+
+            // 3. Warmup validation (.coreml start() check) throws encoderDimensionMismatch
+            let mismatchedStub = RecordingStubCoreMLEncoder(featureDimension: 16, dModel: wrongDModel)
+            XCTAssertThrowsError(
+                try YoozSTTEngine.warmupAndValidateCoreMLEncoder(mismatchedStub, expectedDModel: 16)
+            ) { error in
+                XCTAssertEqual(
+                    error as? CoreMLParakeetEncoderError,
+                    .encoderDimensionMismatch(expected: 16, got: wrongDModel)
+                )
+            }
+
+            // 4. Background warmup under .auto rejects mismatched dModel and stays on "mlx_gpu"
+            let engine = YoozSTTEngine.shared
+            await engine.setBackend(.parakeet)
+            let snapshotID = try XCTUnwrap(
+                engine.installModelForTesting(model, language: .english, coreMLEncoder: nil, encoderBackendPolicy: .auto)
+            )
+            let warmupTask = engine.startBackgroundCoreMLWarmup(
+                forModelID: snapshotID,
+                model: model
+            ) {
+                mismatchedStub
+            }
+            await warmupTask.value
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "mlx_gpu")
+        }
+    }
+
+    // MARK: - 8. B2: Runtime ANE Failure Under .auto Detaches Encoder & Flips Status
+
+    func testRuntimeCoreMLFailureUnderAutoDetachesEncoderAndFlipsToMLXGPU() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let model = Self.makeSyntheticModel(featIn: 16, dModel: 16)
+            model.prepareCPUDecoder()
+            let failingStub = FailingStubCoreMLEncoder(featureDimension: 16, dModel: 16)
+
+            let engine = YoozSTTEngine.shared
+            await engine.setBackend(.parakeet)
+            engine.installModelForTesting(
+                model,
+                language: .english,
+                coreMLEncoder: failingStub,
+                encoderBackendPolicy: .auto
+            )
+
+            let client = YoozEngineClient(transport: InProcessTransport())
+            let initialStatus = try await client.stt.status()
+            XCTAssertEqual(initialStatus.encoderBackend, "coreml_ane")
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "coreml_ane")
+
+            let clip1s = [Float](repeating: 0.01, count: 16_000)
+
+            // First request hits failing stub, detaches it, and succeeds via MLX fallback.
+            _ = try await engine.batchTranscribeText(samples: clip1s, mode: .normal, language: .english)
+            XCTAssertEqual(failingStub.encodeCallCount, 1)
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "mlx_gpu")
+            let afterFailureStatus = try await client.stt.status()
+            XCTAssertEqual(afterFailureStatus.encoderBackend, "mlx_gpu")
+
+            // Second request goes straight to MLX without calling the broken stub again.
+            _ = try await engine.batchTranscribeText(samples: clip1s, mode: .normal, language: .english)
+            XCTAssertEqual(
+                failingStub.encodeCallCount,
+                1,
+                "Detached Core ML encoder must not be called again on subsequent requests"
+            )
+
+            // Explicit .coreml policy must still throw rather than silently falling back.
+            let strictStub = FailingStubCoreMLEncoder(featureDimension: 16, dModel: 16)
+            engine.installModelForTesting(
+                model,
+                language: .english,
+                coreMLEncoder: strictStub,
+                encoderBackendPolicy: .coreml
+            )
+            do {
+                _ = try await engine.batchTranscribeText(samples: clip1s, mode: .normal, language: .english)
+                XCTFail("Expected .coreml policy to rethrow runtime Core ML prediction error")
+            } catch is FailingStubCoreMLEncoder.StubError {
+                XCTAssertEqual(strictStub.encodeCallCount, 1)
+            }
+        }
+    }
+
+    // MARK: - 9. Background Warmup Attach & Stale-ID Guard
+
+    func testBackgroundCoreMLWarmupAttachesForMatchingIDAndIgnoresStaleID() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let model = Self.makeSyntheticModel(featIn: 16, dModel: 16)
+            let engine = YoozSTTEngine.shared
+            await engine.setBackend(.parakeet)
+
+            // 1. Matching snapshot ID -> warmup runs and attaches encoder ("coreml_ane")
+            let id1 = try XCTUnwrap(
+                engine.installModelForTesting(model, language: .english, coreMLEncoder: nil, encoderBackendPolicy: .auto)
+            )
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "mlx_gpu")
+
+            let stub1 = RecordingStubCoreMLEncoder(featureDimension: 16, dModel: 16)
+            let attachTask = engine.startBackgroundCoreMLWarmup(
+                forModelID: id1,
+                model: model
+            ) {
+                stub1
+            }
+            await attachTask.value
+            XCTAssertEqual(stub1.warmupCount, 1)
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "coreml_ane")
+
+            // 2. Stale snapshot ID -> warmup finishes but MUST NOT attach to newer loaded model
+            let id2 = try XCTUnwrap(
+                engine.installModelForTesting(model, language: .english, coreMLEncoder: nil, encoderBackendPolicy: .auto)
+            )
+            XCTAssertNotEqual(id1, id2)
+            XCTAssertEqual(engine.activeEncoderBackendLabel, "mlx_gpu")
+
+            let stub2 = RecordingStubCoreMLEncoder(featureDimension: 16, dModel: 16)
+            let staleTask = engine.startBackgroundCoreMLWarmup(
+                forModelID: id1,
+                model: model
+            ) {
+                stub2
+            }
+            await staleTask.value
+            XCTAssertEqual(stub2.warmupCount, 1)
+            XCTAssertEqual(
+                engine.activeEncoderBackendLabel,
+                "mlx_gpu",
+                "Background warmup for a superseded snapshot ID must not attach to the newer model"
+            )
         }
     }
 }

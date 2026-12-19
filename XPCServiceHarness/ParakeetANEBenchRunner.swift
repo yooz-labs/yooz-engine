@@ -16,7 +16,7 @@ import Darwin
 import EngineCore
 import Foundation
 import MLX
-import STTModule
+@_spi(Testing) import STTModule
 import XPCHarnessSupport
 import YoozEngineClient
 
@@ -146,6 +146,7 @@ private struct ANEReceipt: Codable {
     let gate: String
     let generated_at_utc: String
     let source_head_sha: String?
+    let git_dirty: Bool
     let manifest_path: String
     let coreml_model_path: String
     let active_encoder_backend_coreml: String?
@@ -695,6 +696,7 @@ enum ParakeetANEBenchRunner {
             gate: "GB-1b",
             generated_at_utc: ISO8601DateFormatter().string(from: Date()),
             source_head_sha: resolveGitHeadSHA(),
+            git_dirty: resolveGitDirty(),
             manifest_path: args.manifestPath,
             coreml_model_path: coreMLURL.path,
             active_encoder_backend_coreml: coreMLLabel,
@@ -956,6 +958,16 @@ enum ParakeetANEBenchRunner {
         else { return nil }
         let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func resolveGitDirty() -> Bool {
+        guard let res = try? runProcess(
+            executable: "/usr/bin/git",
+            arguments: ["status", "--porcelain", "--untracked-files=normal"]
+        ), res.exitCode == 0 else {
+            return true
+        }
+        return !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private static func sysctlString(_ name: String) -> String? {

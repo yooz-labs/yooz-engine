@@ -38,6 +38,7 @@ public enum CoreMLParakeetEncoderError: Error, LocalizedError, Equatable {
     case missingOutputFeature(String)
     case unexpectedOutputShape(expected: String, got: [Int])
     case encoderLengthMismatch(expected: Int, got: Int)
+    case encoderDimensionMismatch(expected: Int, got: Int)
     case mlMultiArrayAllocationFailed(String)
 
     public var errorDescription: String? {
@@ -54,6 +55,8 @@ public enum CoreMLParakeetEncoderError: Error, LocalizedError, Equatable {
             return "Unexpected Core ML encoder output shape: expected \(expected), got \(got)"
         case .encoderLengthMismatch(let expected, let got):
             return "Core ML encoder_length \(got) did not match expected subsampled length \(expected)"
+        case .encoderDimensionMismatch(let expected, let got):
+            return "Core ML encoder hidden dimension \(got) did not match expected dModel \(expected)"
         case .mlMultiArrayAllocationFailed(let detail):
             return "Failed to allocate MLMultiArray: \(detail)"
         }
@@ -66,7 +69,8 @@ public enum CoreMLParakeetEncoderError: Error, LocalizedError, Equatable {
 public protocol ParakeetCoreMLEncoding: AnyObject, Sendable {
     var featureDimension: Int { get }
     func encode(mel: [Float], melFrames: Int, featIn: Int) throws -> CoreMLEncoderOutput
-    func warmup() throws
+    @discardableResult
+    func warmup() throws -> CoreMLEncoderOutput
 }
 
 // MARK: - Core ML Artifact Resolution (B10 Distribution Seam)
@@ -336,10 +340,12 @@ public final class CoreMLParakeetEncoder: ParakeetCoreMLEncoding, @unchecked Sen
 
     /// Run one silent `504`-frame (`5s`) prediction to force ANE specialization off the
     /// hot path so subsequent live dictations hit steady-state ANE latency (~13.5 ms).
-    public func warmup() throws {
+    /// Returns the encoded output so callers can validate `dModel` before attaching.
+    @discardableResult
+    public func warmup() throws -> CoreMLEncoderOutput {
         let warmupBucket = Self.buckets[0]
         let silentMel = [Float](repeating: 0, count: warmupBucket * featureDimension)
-        _ = try encode(mel: silentMel, melFrames: warmupBucket, featIn: featureDimension)
+        return try encode(mel: silentMel, melFrames: warmupBucket, featIn: featureDimension)
     }
 
     /// Encode a row-major Float32 mel spectrogram `[melFrames, featIn]` on CPU + ANE,
@@ -412,24 +418,6 @@ public final class CoreMLParakeetEncoder: ParakeetCoreMLEncoding, @unchecked Sen
             bucketFrames: bucketFrames
         )
         return sliced
-    }
-
-    /// Encode mel spectrogram and materialize the sliced result as a CPU `MLXArray`
-    /// of shape `[1, validFrames, dModel]` inside `Device.withDefaultDevice(.cpu)`.
-    public func encodeToMLXArray(
-        mel: [Float],
-        melFrames: Int,
-        featIn: Int,
-        dtype: DType = .float32
-    ) throws -> (features: MLXArray, validFrames: Int) {
-        let out = try encode(mel: mel, melFrames: melFrames, featIn: featIn)
-        let array: MLXArray = Device.withDefaultDevice(.cpu) {
-            let f32 = MLXArray(out.features, [1, out.validFrames, out.dModel])
-            let converted = dtype == .float32 ? f32 : f32.asType(dtype)
-            eval(converted)
-            return converted
-        }
-        return (array, out.validFrames)
     }
 
     // MARK: - Buffer Helpers (Static for Unit Testing)
@@ -635,6 +623,37 @@ public final class CPUMelSpectrogram: @unchecked Sendable {
         if let fftSetup {
             vDSP_destroy_fftsetup(fftSetup)
         }
+    }
+
+    /// Exact aligned mel-frame count that `compute(samples:subsamplingFactor:)` will
+    /// produce for `sampleCount` samples, computed in O(1) without running FFT/mel.
+    public static func expectedAlignedFrames(
+        forSampleCount sampleCount: Int,
+        config: PreprocessConfig,
+        subsamplingFactor: Int = 1
+    ) -> Int {
+        guard sampleCount > 0, config.hopLength > 0 else { return 0 }
+        let paddedLen = config.padTo > 0 ? max(sampleCount, config.padTo) : sampleCount
+        let signalLen = paddedLen + 2 * (config.nFft / 2)
+        guard signalLen >= config.nFft else { return 0 }
+        let unalignedFrames = 1 + (signalLen - config.nFft) / config.hopLength
+        guard unalignedFrames > 0 else { return 0 }
+        return CoreMLParakeetEncoder.alignedMelFrames(
+            for: unalignedFrames,
+            subsamplingFactor: max(1, subsamplingFactor)
+        )
+    }
+
+    /// Convenience wrapper over `Self.expectedAlignedFrames(forSampleCount:config:subsamplingFactor:)`.
+    public func expectedAlignedFrames(
+        forSampleCount sampleCount: Int,
+        subsamplingFactor: Int = 1
+    ) -> Int {
+        Self.expectedAlignedFrames(
+            forSampleCount: sampleCount,
+            config: config,
+            subsamplingFactor: subsamplingFactor
+        )
     }
 
     /// Output buffer from `compute(samples:subsamplingFactor:)`.
@@ -1093,8 +1112,9 @@ public final class CPUTDTWeights: @unchecked Sendable {
     }
 }
 
-/// Pure-CPU (`Accelerate` BLAS/vDSP) `TDTStepEvaluator` matching `MLXTDTStepEvaluator`
-/// for both unbiased greedy decoding and frozen Track C2.2 completion-reward beam
+/// Pure-CPU (`Accelerate` BLAS/vDSP, FP32) `TDTStepEvaluator` mirroring
+/// `MLXTDTStepEvaluator` (which evaluates predictor/joint in BF16) for both
+/// unbiased greedy decoding and frozen Track C2.2 completion-reward beam
 /// decoding with **0 MLX allocations** and **0 Metal GPU dispatches**.
 public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
     public struct State: Sendable {
@@ -1138,8 +1158,19 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         durations: [Int],
         maxSymbols: Int,
         timeToSeconds: Float
-    ) {
-        precondition(dModel == weights.encoderHidden, "Encoder dModel mismatch")
+    ) throws {
+        guard dModel == weights.encoderHidden else {
+            throw CoreMLParakeetEncoderError.encoderDimensionMismatch(
+                expected: weights.encoderHidden,
+                got: dModel
+            )
+        }
+        if maxLength > 0, features.count < maxLength * dModel {
+            throw CoreMLParakeetEncoderError.unexpectedOutputShape(
+                expected: "features count >= \(maxLength * dModel)",
+                got: [features.count]
+            )
+        }
         self.maxLength = maxLength
         self.blankToken = blankToken
         self.durations = durations
@@ -1570,7 +1601,8 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
 
     // MARK: - Fast Unbiased Greedy Decode (Zero Per-Step Heap Churn)
 
-    /// Execute exact unmodified unbiased TDT greedy search on CPU (zero MLX, zero GPU).
+    /// Execute unbiased TDT greedy search in FP32 on CPU (zero MLX, zero GPU;
+    /// mirrors the MLX BF16 predictor/joint greedy algorithm without biasing).
     public func decodeGreedy(tokenizer: Tokenizer) -> [AlignedToken] {
         guard maxLength > 0 else { return [] }
         let jh = weights.jointHidden
