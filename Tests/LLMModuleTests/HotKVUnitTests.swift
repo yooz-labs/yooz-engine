@@ -21,7 +21,7 @@ final class HotKVUnitTests: XCTestCase {
     private actor StubLLMBackend: LLMBackend {
         let identifier: String
         let modelType: LLMModelType
-        private(set) var isLoaded: Bool
+        private var loadedState: Bool
         private(set) var downloadProgress: Double = 0
         var isModelCached: Bool
 
@@ -36,6 +36,28 @@ final class HotKVUnitTests: XCTestCase {
         var loadDelayNanoseconds: UInt64 = 0
         var fixedTokenCount: Int = 128
 
+        private var pauseNextIsLoaded = false
+        private var isLoadedPausedContinuation: CheckedContinuation<Void, Never>?
+        private var isLoadedEnteredContinuation: CheckedContinuation<Void, Never>?
+
+        private var pauseGenerate = false
+        private var generatePausedContinuation: CheckedContinuation<Void, Never>?
+        private var generateEnteredContinuation: CheckedContinuation<Void, Never>?
+
+        var isLoaded: Bool {
+            get async {
+                if pauseNextIsLoaded {
+                    pauseNextIsLoaded = false
+                    isLoadedEnteredContinuation?.resume()
+                    isLoadedEnteredContinuation = nil
+                    await withCheckedContinuation { cont in
+                        isLoadedPausedContinuation = cont
+                    }
+                }
+                return loadedState
+            }
+        }
+
         init(
             modelType: LLMModelType,
             isLoaded: Bool = false,
@@ -43,12 +65,45 @@ final class HotKVUnitTests: XCTestCase {
         ) {
             self.identifier = modelType.rawValue
             self.modelType = modelType
-            self.isLoaded = isLoaded
+            self.loadedState = isLoaded
             self.isModelCached = isModelCached
         }
 
         func setLoadDelay(nanoseconds: UInt64) {
             loadDelayNanoseconds = nanoseconds
+        }
+
+        func armNextIsLoadedPause() {
+            pauseNextIsLoaded = true
+        }
+
+        func waitUntilIsLoadedPaused() async {
+            if isLoadedPausedContinuation != nil { return }
+            await withCheckedContinuation { cont in
+                isLoadedEnteredContinuation = cont
+            }
+        }
+
+        func resumePausedIsLoaded() {
+            isLoadedPausedContinuation?.resume()
+            isLoadedPausedContinuation = nil
+        }
+
+        func armGeneratePause() {
+            pauseGenerate = true
+        }
+
+        func waitUntilGeneratePaused() async {
+            if generatePausedContinuation != nil { return }
+            await withCheckedContinuation { cont in
+                generateEnteredContinuation = cont
+            }
+        }
+
+        func resumePausedGenerate() {
+            pauseGenerate = false
+            generatePausedContinuation?.resume()
+            generatePausedContinuation = nil
         }
 
         func setModelCached(_ cached: Bool) {
@@ -60,13 +115,13 @@ final class HotKVUnitTests: XCTestCase {
             if loadDelayNanoseconds > 0 {
                 try await Task.sleep(nanoseconds: loadDelayNanoseconds)
             }
-            isLoaded = true
+            loadedState = true
             downloadProgress = 1.0
         }
 
         func unload() {
             unloadCount += 1
-            isLoaded = false
+            loadedState = false
             downloadProgress = 0
             cachedPromptHash = nil
         }
@@ -78,7 +133,7 @@ final class HotKVUnitTests: XCTestCase {
 
         @discardableResult
         func clearSessionIfLoaded() -> Bool {
-            guard isLoaded else { return false }
+            guard loadedState else { return false }
             clearSession()
             return true
         }
@@ -94,7 +149,7 @@ final class HotKVUnitTests: XCTestCase {
             systemPrompt: String,
             workloadClass: MLXWorkloadClass
         ) async throws -> MLXPrewarmOutcome {
-            guard isLoaded else { throw LLMError.notLoaded }
+            guard loadedState else { throw LLMError.notLoaded }
             prewarmPrompts.append(systemPrompt)
             let hash = EngineConfig.sha256Hex(systemPrompt)
             let wasHit = (cachedPromptHash == hash)
@@ -113,7 +168,14 @@ final class HotKVUnitTests: XCTestCase {
             workloadClass: MLXWorkloadClass,
             postProcess: Bool
         ) async throws -> String {
-            guard isLoaded else { throw LLMError.notLoaded }
+            guard loadedState else { throw LLMError.notLoaded }
+            if pauseGenerate {
+                generateEnteredContinuation?.resume()
+                generateEnteredContinuation = nil
+                await withCheckedContinuation { cont in
+                    generatePausedContinuation = cont
+                }
+            }
             generateCalls.append((prompt: prompt, systemPrompt: systemPrompt))
             return #"{"result": "\#(prompt)"}"#
         }
@@ -177,6 +239,77 @@ final class HotKVUnitTests: XCTestCase {
 
         // All-Mamba cache with zero attention layers fails verification.
         XCTAssertFalse(MLXLLMBackend.verifyAttentionOffsets([m0, m1, m2], expectedTokenCount: sysCount))
+    }
+
+    func testRestoreVerificationFailureFallsBackToFullPromptAndInvalidatesSnapshot() async {
+        let systemPrompt = "Proofread this dictation."
+        let promptHash = EngineConfig.sha256Hex(systemPrompt)
+        let sysCount = 42
+        let snapshot = CachedPromptKVSnapshot(
+            modelId: LLMModelType.yoozQuality.rawValue,
+            systemPromptSHA256: promptHash,
+            systemPrompt: systemPrompt,
+            tokenCount: sysCount,
+            prefixTokenIDs: Array(0..<sysCount),
+            layerStates: [],
+            isVerifiedPreUser: true
+        )
+
+        let backend = MLXLLMBackend.create(for: .yoozQuality)
+        await backend.seedSnapshotForTesting(snapshot)
+        let seededBefore = await backend.hasVerifiedPrefixSnapshot(for: systemPrompt)
+        XCTAssertTrue(seededBefore)
+
+        // When matchedSnapshot is present (`coldPrefix == nil`) and restored attention offsets
+        // stay at 0 (e.g. RotatingKVCache whose `state` setter does not restore `offset`),
+        // resolution must discard the snapshot, force full-prompt prefill on a fresh cache,
+        // and request actor snapshot invalidation.
+        let resolution = MLXLLMBackend.resolvePrefixCacheForGeneration(
+            PrefixRestoreInput(
+                matchedSnapshot: snapshot,
+                coldPrefix: nil,
+                sysCount: sysCount
+            ),
+            makeFreshCache: { [MambaCache(), KVCacheSimple()] },
+            prefillColdPrefix: { _ in
+                XCTFail("Unexpected cold prefill when coldPrefix is nil")
+                return ([], nil)
+            },
+            evalRestored: { _ in }
+        )
+
+        XCTAssertNil(resolution.capturedSnapshot)
+        XCTAssertFalse(resolution.usedCached)
+        XCTAssertTrue(resolution.usesFullPrompt, "Verification failure must fall back to full [system, user] prompt")
+        XCTAssertTrue(resolution.shouldInvalidateSnapshot, "Verification failure must invalidate cached snapshot")
+        XCTAssertEqual(resolution.cache.filter(\.isTrimmable).map(\.offset), [0])
+
+        await backend.applySnapshotOutcome(
+            snapshot: resolution.capturedSnapshot,
+            shouldInvalidate: resolution.shouldInvalidateSnapshot
+        )
+        let seededAfter = await backend.hasVerifiedPrefixSnapshot(for: systemPrompt)
+        XCTAssertFalse(seededAfter)
+
+        // Verify the contrasting success path when evalRestored brings attention offsets to sysCount.
+        let successResolution = MLXLLMBackend.resolvePrefixCacheForGeneration(
+            PrefixRestoreInput(
+                matchedSnapshot: snapshot,
+                coldPrefix: nil,
+                sysCount: sysCount
+            ),
+            makeFreshCache: { [MambaCache(), KVCacheSimple()] },
+            prefillColdPrefix: { _ in ([], nil) },
+            evalRestored: { cache in
+                for case let attn as KVCacheSimple in cache {
+                    attn.offset = sysCount
+                }
+            }
+        )
+        XCTAssertNotNil(successResolution.capturedSnapshot)
+        XCTAssertTrue(successResolution.usedCached)
+        XCTAssertFalse(successResolution.usesFullPrompt)
+        XCTAssertFalse(successResolution.shouldInvalidateSnapshot)
     }
 
     // MARK: - Prompt SHA-256 parity between prewarmPrefix and process
@@ -416,5 +549,111 @@ final class HotKVUnitTests: XCTestCase {
         XCTAssertFalse(unloaded, "64 GB tier has 0 idle TTL unload")
         let qualityStillLoaded64 = await engine.isQualityModelLoaded
         XCTAssertTrue(qualityStillLoaded64)
+
+        // Critical memory pressure clears KV cache on 64 GB without unloading Quality.
+        await engine.handleMemoryPressure(.critical)
+        let qualityStillLoadedAfterCritical = await engine.isQualityModelLoaded
+        XCTAssertTrue(qualityStillLoadedAfterCritical, "64 GB tier must keep Quality resident on .critical pressure")
+        let qualityClears = await qualityStub.clearSessionCount
+        XCTAssertGreaterThanOrEqual(qualityClears, 1)
+    }
+
+    func testInUseQualityIsNotUnloadedAcrossAsyncCheck() async throws {
+        let clock = ClockBox()
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(
+                physicalMemoryBytes: 16 * gib,
+                environment: [:]
+            ),
+            now: { clock.now() },
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        _ = try await engine.setActiveModel(.yoozQuality, preload: true)
+        clock.advance(seconds: 180)
+
+        // Pause `evaluateQualityIdleUnloadIfNeeded` inside `await isQualityModelLoaded`
+        // while an incoming dictation acquires Quality and enters `generate()`.
+        await qualityStub.armNextIsLoadedPause()
+        await qualityStub.armGeneratePause()
+
+        let idleTask = Task { await engine.evaluateQualityIdleUnloadIfNeeded() }
+        await qualityStub.waitUntilIsLoadedPaused()
+
+        let firstGenTask = Task {
+            await engine.processWithActiveModel(text: "in flight dictation", mode: .standard)
+        }
+        await qualityStub.waitUntilGeneratePaused()
+
+        await qualityStub.resumePausedIsLoaded()
+        let didIdleUnload = await idleTask.value
+        XCTAssertFalse(didIdleUnload, "Idle TTL check must not unload Quality if generation starts during async probe")
+        let unloadsDuringGen = await qualityStub.unloadCount
+        XCTAssertEqual(unloadsDuringGen, 0)
+
+        await qualityStub.resumePausedGenerate()
+        let firstResult = await firstGenTask.value
+        XCTAssertEqual(firstResult.modelUsed, .quality)
+
+        // Repeat the same deterministic interleaving for `.critical` memory pressure.
+        await qualityStub.armNextIsLoadedPause()
+        await qualityStub.armGeneratePause()
+
+        let pressureTask = Task { await engine.handleMemoryPressure(.critical) }
+        await qualityStub.waitUntilIsLoadedPaused()
+
+        let secondGenTask = Task {
+            await engine.processWithActiveModel(text: "second in flight dictation", mode: .standard)
+        }
+        await qualityStub.waitUntilGeneratePaused()
+
+        await qualityStub.resumePausedIsLoaded()
+        await pressureTask.value
+        let unloadsAfterPressureRace = await qualityStub.unloadCount
+        XCTAssertEqual(unloadsAfterPressureRace, 0, "Critical pressure must not unload Quality if generation starts during async probe")
+
+        await qualityStub.resumePausedGenerate()
+        let secondResult = await secondGenTask.value
+        XCTAssertEqual(secondResult.modelUsed, .quality)
+
+        // Once Quality is genuinely idle and TTL has elapsed, idle unload proceeds.
+        clock.advance(seconds: 180)
+        let unloadedWhenIdle = await engine.evaluateQualityIdleUnloadIfNeeded()
+        XCTAssertTrue(unloadedWhenIdle)
+        let finalUnloads = await qualityStub.unloadCount
+        XCTAssertEqual(finalUnloads, 1)
+    }
+
+    func testPreloadWithQualityAppliesGovernorCapAndIdleTTL() async throws {
+        let clock = ClockBox()
+        let residency = MLXResidency()
+        _ = residency.register(.stt)
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(
+                physicalMemoryBytes: 16 * gib,
+                environment: [:]
+            ),
+            residency: residency,
+            now: { clock.now() },
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        try await engine.preload(loadQuality: true)
+        _ = residency.register(.touchUp) // Simulate MLXLLMBackend.load() residency registration
+        XCTAssertEqual(residency.currentCacheLimitBytes(), (512 + 384) * mib)
+
+        clock.advance(seconds: 180)
+        let unloaded = await engine.evaluateQualityIdleUnloadIfNeeded()
+        XCTAssertTrue(unloaded, "preload(loadQuality: true) must arm the governor idle TTL")
     }
 }

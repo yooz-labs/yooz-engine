@@ -279,9 +279,12 @@ public actor TouchUpEngine {
     @discardableResult
     public func evaluateQualityIdleUnloadIfNeeded() async -> Bool {
         let ttl = residencyPolicy.qualityIdleTTLSeconds
-        guard ttl > 0,
-              qualityInUseCount == 0,
-              await isQualityModelLoaded,
+        guard ttl > 0 else { return false }
+        guard await isQualityModelLoaded else { return false }
+        // Re-check synchronously after the `await isQualityModelLoaded` hop so no
+        // concurrent `processWithActiveModel` / `prewarmPrefix` can increment
+        // `qualityInUseCount` before `unload(.yoozQuality)` begins.
+        guard qualityInUseCount == 0,
               let last = lastQualityActivityAt,
               now().timeIntervalSince(last) >= ttl else {
             return false
@@ -302,8 +305,12 @@ public actor TouchUpEngine {
         ))
     }
 
-    /// Handle macOS memory pressure events (`.warning` drops KV cache; `.critical`
-    /// also unloads idle `yooz-quality-v3` while preserving `activeModel == .yoozQuality`).
+    /// Handle macOS memory pressure events.
+    ///
+    /// - `.warning`: drops cached KV state across loaded tiers on all machines.
+    /// - `.critical`: drops cached KV state on all machines, and on `.constrained16GB`
+    ///   (`<= 18 GiB`) systems also unloads idle `yooz-quality-v3` while preserving
+    ///   `activeModel == .yoozQuality`. (`>= 24 GB` machines keep Quality resident.)
     public func handleMemoryPressure(_ level: TouchUpMemoryPressureLevel) async {
         switch level {
         case .normal:
@@ -312,7 +319,11 @@ public actor TouchUpEngine {
             _ = await clearCache(nil)
         case .critical:
             _ = await clearCache(nil)
-            if qualityInUseCount == 0, await isQualityModelLoaded {
+            guard residencyPolicy.tier == .constrained16GB else { return }
+            guard await isQualityModelLoaded else { return }
+            // Re-check synchronously after `await isQualityModelLoaded` with no
+            // suspension point before initiating `unload(.yoozQuality)`.
+            if qualityInUseCount == 0 {
                 await unloadQualityPreservingActiveSelection()
             }
         }
@@ -346,6 +357,12 @@ public actor TouchUpEngine {
     /// `LLMModule` consumers. Production code must go through `.shared` so
     /// the singleton contract holds; tests that need a fresh instance
     /// construct one directly under `@testable import LLMModule`.
+    ///
+    /// `selectionStore`'s default constructs a fresh, isolated instance
+    /// PER CALL (a new temp-file path each time) — every plain
+    /// `TouchUpEngine()` test instance gets its own throwaway persistence,
+    /// never the shared production file. See the `selectionStore` property
+    /// doc for why this matters.
     init(
         bundleIdentifier: String = "live.yooz.engine",
         selectionStore: ModelSelectionStore = ModelSelectionStore(
@@ -379,13 +396,11 @@ public actor TouchUpEngine {
     public func preload(loadQuality: Bool = false) async throws {
         logger.info("Preloading TouchUpEngine...")
 
-        let light = backend(for: .yoozLight)
-        try await light.load()
+        try await ensureLoaded(.yoozLight)
         logger.info("Yooz-Light model loaded")
 
         if loadQuality {
-            let quality = backend(for: .yoozQuality)
-            try await quality.load()
+            try await ensureLoaded(.yoozQuality)
             logger.info("Yooz-Quality model loaded")
         }
 
@@ -1090,12 +1105,22 @@ public actor TouchUpEngine {
     }
 
     /// Select the appropriate proofread prompt based on mode and model availability.
+    ///
+    /// Note on `process(...)` vs `processWithActiveModel(...)` (yooz-engine#335):
+    /// `process(...)` uses `qualityAvailable` here so replacement-free `.standard`
+    /// / `.full` calls still receive `YoozPrompts.qualityStandard` / `qualityFull`
+    /// when Quality weights are loaded, even though `process(...)` executes the
+    /// replacement-free proofreading pass on the Light model (`lightModel`) and
+    /// therefore gates context injection via `contextBackend(..., usesQualityModel: false)`
+    /// (`light/standard`). Calls with replacements route Quality through
+    /// `TouchUpPrompts.validateAndProofread` (`usesQualityModel: true`, `quality/*`).
     private static func selectBasePrompt(
         for mode: TouchUpMode,
         qualityAvailable: Bool
     ) -> String {
         switch mode {
         case .off:
+            // Should not reach here; off mode skips LLM entirely
             return TouchUpPrompts.proofread
         case .light:
             return YoozPrompts.lightStandard
@@ -2029,6 +2054,14 @@ public actor TouchUpEngine {
     /// `/v1/touchup` route; preserves the existing `mode` semantics
     /// (regex-only vs LLM, prompt strength) while letting the picker
     /// override which backend handles the LLM call.
+    ///
+    /// For `.yoozQuality`, the dispatch must NOT delegate to
+    /// `process(...)` because that method auto-routes to the light
+    /// model when `replacements.isEmpty`. The picker-aware path
+    /// runs inference directly through the loaded quality backend
+    /// so a user-picked Quality is honored regardless of whether
+    /// replacements are present (except during the constrained-tier
+    /// fallback window when Quality 4B is currently unloaded/reloading).
     public func processWithActiveModel(
         text: String,
         mode: TouchUpMode,

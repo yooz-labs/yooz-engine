@@ -156,7 +156,7 @@ struct MLXPrewarmOutcome: Sendable {
 protocol LLMBackend: Actor {
     var identifier: String { get }
     var modelType: LLMModelType { get }
-    var isLoaded: Bool { get }
+    var isLoaded: Bool { get async }
     var downloadProgress: Double { get }
     var isModelCached: Bool { get }
 
