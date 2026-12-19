@@ -20,7 +20,7 @@ public class JointNetwork: Module {
     @ModuleInfo(key: "pred") var predProj: Linear
     @ModuleInfo(key: "out") var outLinear: Linear
 
-    private let activation: JointActivation
+    public let activation: JointActivation
 
     public init(config: JointConfig) {
         // num_classes + 1 (blank) + num_extra_outputs (durations)

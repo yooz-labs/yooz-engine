@@ -709,12 +709,18 @@ targets:
         Release:
           ENABLE_HARDENED_RUNTIME: true
     dependencies:
+      - target: EngineCore
+        embed: true
       - target: YoozEngineWire
         embed: true
       - target: YoozEngineClient
         embed: true
+      - target: STTModule
+        embed: true
       - target: XPCHarnessSupport
         embed: true
+      - package: mlx-swift
+        product: MLX
       # Embed under Contents/XPCServices/ (xcodegen infers the destination
       # from the dependency's `xpc-service` product type). `link: false` —
       # an XPC service is a separate launchd-managed executable, never a
@@ -724,6 +730,14 @@ targets:
         codeSign: true
         link: false
     postbuildScripts:
+      # Embed transitive SPM dynamic package frameworks (MLXNN, Hub, Tokenizers,
+      # HuggingFace, ...) required by STTModule in Release builds (same root
+      # cause as engine#248: Xcode only auto-embeds direct package deps, not
+      # transitive ones linked by embedded framework targets like STTModule).
+      - path: scripts/embed-xpc-package-frameworks.sh
+        name: "Embed SPM Package Frameworks for Harness"
+        shell: /bin/bash
+        basedOnDependencyAnalysis: false
       # engine#248: Xcode's "Embed Frameworks" copy of the already-signed
       # YoozEngineXPC.xpc into Contents/XPCServices strips
       # Modules/*.swiftmodule content from its nested SPM package

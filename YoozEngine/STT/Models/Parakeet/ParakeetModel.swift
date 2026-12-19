@@ -15,6 +15,9 @@ public final class ParakeetModel: Module {
 
     private let preprocessor: AudioPreprocessor
     private let tdtDecoder: TDTDecoder
+    private let cpuCacheLock = NSLock()
+    private var cachedCPUTDTWeights: CPUTDTWeights?
+    private var cachedCPUMelPreprocessors: [AudioMode: CPUMelSpectrogram] = [:]
 
     public init(config: ParakeetTDTConfig) {
         self.config = config
@@ -64,6 +67,10 @@ public final class ParakeetModel: Module {
         let params = ModuleParameters.unflattened(weights)
         try model.update(parameters: params, verify: .noUnusedKeys)
 
+        // Put MLXNN.BatchNorm into inference mode before materializing so
+        // FastConformer uses the checkpoint's trained running_mean / running_var
+        // instead of mutating running statistics per utterance (yooz-engine#339).
+        model.train(false)
         eval(model)
         return model
     }
@@ -276,6 +283,173 @@ public final class ParakeetModel: Module {
     /// Canonical SentencePiece tokenizer backed by this model's vocabulary.
     public var tokenizer: Tokenizer {
         tdtDecoder.tokenizer
+    }
+
+    // MARK: - Pure-CPU Mel + TDT / C2.2 Execution (Zero MLX / Zero Metal GPU)
+
+    /// Eagerly extract Float32 CPU copies of `PredictNetwork` + `JointNetwork`
+    /// weights and initialize the default CPU mel frontend so subsequent warm
+    /// ANE batch calls allocate 0 bytes in MLX's Metal allocator and issue 0 GPU
+    /// dispatches.
+    public func prepareCPUDecoder() {
+        _ = cpuTDTWeights()
+        _ = cpuMelSpectrogram(mode: .normal)
+    }
+
+    /// Return (and cache) the pure-CPU Accelerate mel frontend for `mode`.
+    public func cpuMelSpectrogram(mode: AudioMode) -> CPUMelSpectrogram {
+        cpuCacheLock.lock()
+        if let existing = cachedCPUMelPreprocessors[mode] {
+            cpuCacheLock.unlock()
+            return existing
+        }
+        cpuCacheLock.unlock()
+
+        var preprocessConfig = config.preprocessor
+        preprocessConfig.audioMode = mode
+        let created = CPUMelSpectrogram(config: preprocessConfig)
+
+        cpuCacheLock.lock()
+        defer { cpuCacheLock.unlock() }
+        if let existing = cachedCPUMelPreprocessors[mode] {
+            return existing
+        }
+        cachedCPUMelPreprocessors[mode] = created
+        return created
+    }
+
+    /// Return (and cache) the Float32 CPU TDT weight snapshot.
+    public func cpuTDTWeights() -> CPUTDTWeights {
+        cpuCacheLock.lock()
+        if let existing = cachedCPUTDTWeights {
+            cpuCacheLock.unlock()
+            return existing
+        }
+        cpuCacheLock.unlock()
+
+        let created = CPUTDTWeights(decoder: decoder, joint: joint)
+
+        cpuCacheLock.lock()
+        defer { cpuCacheLock.unlock() }
+        if let existing = cachedCPUTDTWeights {
+            return existing
+        }
+        cachedCPUTDTWeights = created
+        return created
+    }
+
+    /// Decode encoder features `[frames, dModel]` on CPU using exact unmodified
+    /// unbiased TDT greedy search (0 MLX allocations, 0 Metal GPU dispatches).
+    public func tdtDecodeCPU(
+        features: [Float],
+        frames: Int,
+        dModel: Int
+    ) -> [AlignedToken] {
+        guard frames > 0 else { return [] }
+        let weights = cpuTDTWeights()
+        let timeToSeconds = Float(config.encoder.subsamplingFactor)
+            / Float(config.preprocessor.sampleRate)
+            * Float(config.preprocessor.hopLength)
+        let evaluator = AccelerateTDTStepEvaluator(
+            features: features,
+            maxLength: frames,
+            dModel: dModel,
+            weights: weights,
+            blankToken: tdtDecoder.vocabulary.count,
+            durations: tdtDecoder.durations,
+            maxSymbols: tdtDecoder.maxSymbols ?? 10,
+            timeToSeconds: timeToSeconds
+        )
+        return evaluator.decodeGreedy(tokenizer: tdtDecoder.tokenizer)
+    }
+
+    /// Decode encoder features `[frames, dModel]` on CPU with frozen Track C2.2
+    /// contextual biasing (0 MLX allocations, 0 Metal GPU dispatches).
+    public func tdtDecodeBiasedCPU(
+        features: [Float],
+        frames: Int,
+        dModel: Int,
+        context: ParakeetBiasingContext?,
+        config biasingConfig: ParakeetBiasingConfig
+    ) -> TDTBiasedDecodeResult {
+        guard biasingConfig.isEnabled, let context, !context.isEmpty else {
+            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: false)
+        }
+
+        if let audioRMS = context.audioRMS, audioRMS < biasingConfig.silenceRMSThreshold {
+            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: true)
+        }
+
+        let automaton = ParakeetBiasingAutomaton(
+            hotwords: context.hotwords,
+            tokenizer: tdtDecoder.tokenizer,
+            config: biasingConfig
+        )
+        if automaton.isEmpty {
+            let tokens = tdtDecodeCPU(features: features, frames: frames, dModel: dModel)
+            return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: false)
+        }
+
+        let weights = cpuTDTWeights()
+        let timeToSeconds = Float(config.encoder.subsamplingFactor)
+            / Float(config.preprocessor.sampleRate)
+            * Float(config.preprocessor.hopLength)
+        let evaluator = AccelerateTDTStepEvaluator(
+            features: features,
+            maxLength: frames,
+            dModel: dModel,
+            weights: weights,
+            blankToken: tdtDecoder.vocabulary.count,
+            durations: tdtDecoder.durations,
+            maxSymbols: tdtDecoder.maxSymbols ?? 10,
+            timeToSeconds: timeToSeconds
+        )
+
+        switch biasingConfig.mode {
+        case .off:
+            let tokens = evaluator.decodeGreedy(tokenizer: tdtDecoder.tokenizer)
+            return Self.unbiasedFallbackResult(tokens: tokens, mode: .off, suppressedForSilence: false)
+        case .blankGuardedGreedy:
+            return ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
+                evaluator: evaluator,
+                tokenizer: tdtDecoder.tokenizer,
+                automaton: automaton,
+                config: biasingConfig,
+                audioRMS: context.audioRMS
+            )
+        case .completionRewardBeam:
+            return ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
+                evaluator: evaluator,
+                tokenizer: tdtDecoder.tokenizer,
+                automaton: automaton,
+                config: biasingConfig,
+                audioRMS: context.audioRMS
+            )
+        }
+    }
+
+    private static func unbiasedFallbackResult(
+        tokens: [AlignedToken],
+        mode: ParakeetBiasingMode,
+        suppressedForSilence: Bool
+    ) -> TDTBiasedDecodeResult {
+        TDTBiasedDecodeResult(
+            tokens: tokens,
+            mode: mode,
+            suppressedForSilence: suppressedForSilence,
+            biasingActive: false,
+            usedUnbiasedFallback: true,
+            winningLogProb: 0,
+            winningAcousticLogProb: 0,
+            winningBiasingScore: 0,
+            unbiasedLogProb: 0,
+            eosRefundApplied: 0,
+            completedBiasedTokens: 0,
+            boostedStepCount: 0,
+            totalSteps: 0
+        )
     }
 }
 

@@ -64,6 +64,10 @@ struct HarnessMain {
     static let serviceName = "live.yooz.engine.xpc"
 
     static func main() async {
+        if CommandLine.arguments.contains("--bench-parakeet-ane") {
+            await ParakeetANEBenchRunner.run(arguments: CommandLine.arguments)
+            return
+        }
         if CommandLine.arguments.contains("--g3-ptt") {
             await G3PTTRunner.runG3PTT(arguments: CommandLine.arguments)
             return

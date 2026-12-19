@@ -97,18 +97,59 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     /// Published under `lock` so each decode retains its weights and their
     /// identity together, independently of later loads and picker selection.
     private struct LoadedModel {
+        let id: UUID
         let model: ParakeetModel
         let language: STTLanguage
         let backend: STTBackendID
+        let modelDirectory: URL?
+        let encoderBackendPolicy: ParakeetEncoderBackend
+        let coreMLEncoder: (any ParakeetCoreMLEncoding)?
 
-        init(model: ParakeetModel, language: STTLanguage) {
+        init(
+            id: UUID = UUID(),
+            model: ParakeetModel,
+            language: STTLanguage,
+            modelDirectory: URL? = nil,
+            encoderBackendPolicy: ParakeetEncoderBackend = .auto,
+            coreMLEncoder: (any ParakeetCoreMLEncoding)? = nil
+        ) {
+            self.id = id
             self.model = model
             self.language = language
-            backend = language.modelFamily == .fastConformer ? .fastConformer : .parakeet
+            self.backend = language.modelFamily == .fastConformer ? .fastConformer : .parakeet
+            self.modelDirectory = modelDirectory
+            self.encoderBackendPolicy = encoderBackendPolicy
+            self.coreMLEncoder = coreMLEncoder
+        }
+
+        func withCoreMLEncoder(_ encoder: (any ParakeetCoreMLEncoding)?) -> LoadedModel {
+            LoadedModel(
+                id: id,
+                model: model,
+                language: language,
+                modelDirectory: modelDirectory,
+                encoderBackendPolicy: encoderBackendPolicy,
+                coreMLEncoder: encoder
+            )
+        }
+
+        func withLanguage(_ newLanguage: STTLanguage) -> LoadedModel {
+            LoadedModel(
+                id: id,
+                model: model,
+                language: newLanguage,
+                modelDirectory: modelDirectory,
+                encoderBackendPolicy: encoderBackendPolicy,
+                coreMLEncoder: coreMLEncoder
+            )
         }
     }
 
     private var loadedModel: LoadedModel?
+    /// Background Core ML `.mlmodelc` load + silent `504`-frame (`5s`) ANE warmup task.
+    /// Guarded by `lock`; independent of `warmupTask` so incoming batch calls never
+    /// stall waiting for ~23.5s cold ANE specialization while MLX `Conformer` is ready.
+    private var coreMLWarmupTask: Task<Void, Never>?
 
     private func modelSnapshot() -> LoadedModel? {
         lock.lock()
@@ -296,8 +337,69 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             NSLog("YoozSTTEngine: Calling ParakeetModel.fromDirectory...")
             let model = try ParakeetModel.fromDirectory(modelDir, dtype: .bfloat16)
 
+            let encoderPolicy = EngineConfig.parakeetEncoderBackend
+            let snapshotID = UUID()
+            var immediateCoreMLEncoder: (any ParakeetCoreMLEncoding)?
+            var shouldKickOffBackgroundCoreML = false
+
+            if language.modelFamily == .parakeetTDT {
+                switch encoderPolicy {
+                case .mlx:
+                    NSLog("YoozSTTEngine: Parakeet encoder backend=mlx (mlx_gpu)")
+                case .coreml:
+                    // Explicit `.coreml` requires the Core ML encoder synchronously
+                    // and fails load if absent.
+                    let encoder = try CoreMLParakeetEncoder.loadIfAvailable(
+                        modelDirectory: modelDir,
+                        featureDimension: model.config.preprocessor.features,
+                        backend: .coreml
+                    )
+                    guard let encoder else {
+                        throw CoreMLParakeetEncoderError.modelNotFound(searchedPaths: [modelDir.path])
+                    }
+                    model.prepareCPUDecoder()
+                    try encoder.warmup()
+                    immediateCoreMLEncoder = encoder
+                    NSLog("YoozSTTEngine: Parakeet Core ML ANE encoder ready (coreml_ane)")
+                case .auto:
+                    let resolution = CoreMLParakeetEncoder.resolveArtifact(
+                        modelDirectory: modelDir,
+                        backend: .auto
+                    )
+                    switch resolution {
+                    case .compiled, .package:
+                        shouldKickOffBackgroundCoreML = true
+                    case .missing(let searched):
+                        NSLog(
+                            "YoozSTTEngine: ParakeetEncoder.mlmodelc absent (searched %@); "
+                                + "using MLX Conformer (mlx_gpu)",
+                            searched.joined(separator: ", ")
+                        )
+                    case .useMLX:
+                        break
+                    }
+                }
+            }
+
+            let newSnapshot = LoadedModel(
+                id: snapshotID,
+                model: model,
+                language: language,
+                modelDirectory: modelDir,
+                encoderBackendPolicy: encoderPolicy,
+                coreMLEncoder: immediateCoreMLEncoder
+            )
+
             lock.withLock {
-                loadedModel = LoadedModel(model: model, language: language)
+                loadedModel = newSnapshot
+            }
+
+            if shouldKickOffBackgroundCoreML {
+                startBackgroundCoreMLWarmup(
+                    forModelID: snapshotID,
+                    model: model,
+                    modelDirectory: modelDir
+                )
             }
 
             await MainActor.run {
@@ -359,7 +461,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             await MainActor.run {
                 self.lock.lock()
                 if let loaded = self.loadedModel, loaded.language.modelIdentifier == language.modelIdentifier {
-                    self.loadedModel = LoadedModel(model: loaded.model, language: language)
+                    self.loadedModel = loaded.withLanguage(language)
                 }
                 self.lock.unlock()
                 self.currentLanguage = language
@@ -562,6 +664,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         }
 
         loadedModel = nil
+        let coreMLWarmup = coreMLWarmupTask
+        coreMLWarmupTask = nil
 
         // Snapshot the in-flight load handle under the lock so the
         // cancel happens off the MainActor hop below. The Task's
@@ -618,6 +722,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // Cancel after clearing the state pointer so the Task's
         // cancellation catch path can't race back through the
         // engine and re-set inFlightLoadTask to nil (already done).
+        coreMLWarmup?.cancel()
         inFlight?.cancel()
 
         print("YoozSTTEngine: Stopped")
@@ -785,6 +890,23 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         modelSnapshot() != nil
     }
 
+    /// Active Parakeet/Conformer encoder backend label surfaced via `STTStatus.encoderBackend`:
+    /// - `"coreml_ane"` when `CoreMLParakeetEncoder` is active for `.parakeet`.
+    /// - `"mlx_gpu"` when MLX `Conformer` is active (`.parakeet` without active Core ML or `.fastConformer`).
+    /// - `nil` when unloaded or on non-Conformer backends (`.appleSTT`, `.qwen3ASRPreview`).
+    public var activeEncoderBackendLabel: String? {
+        guard currentBackend == .parakeet || currentBackend == .fastConformer else {
+            return nil
+        }
+        guard let snapshot = modelSnapshot() else {
+            return nil
+        }
+        if snapshot.backend == .parakeet, snapshot.coreMLEncoder != nil {
+            return "coreml_ane"
+        }
+        return "mlx_gpu"
+    }
+
     enum TranscriptionLogEvent {
         case batchComplete(AudioMode)
         case streamStopped
@@ -868,14 +990,78 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             return []
         }
 
+        let sampleRate = activeModel.config.preprocessor.sampleRate
+        let subsamplingFactor = activeModel.config.encoder.subsamplingFactor
+        let silencePadding = [Float](repeating: 0.0, count: sampleRate / 5)
+        let paddedAudio = samples + silencePadding
+
+        let requestBiasing: ParakeetRequestBiasing? = currentBackend == .parakeet
+            ? Self.resolveParakeetBatchBiasing(
+                backend: snapshot.backend,
+                language: effectiveLanguage,
+                samples: samples,
+                context: context,
+                biasingIntent: biasingIntent
+            )
+            : nil
+
+        // Core ML ANE path (`<= 1512` mel frames / `<= ~15s`):
+        // Pure-CPU Accelerate mel + Core ML CPU/ANE encoder + pure-CPU TDT / C2.2
+        // so 0 Metal GPU dispatches and 0 MLX allocator calls occur.
+        if snapshot.backend == .parakeet, let coreMLEncoder = snapshot.coreMLEncoder {
+            let cpuMel = activeModel.cpuMelSpectrogram(mode: mode).compute(
+                samples: paddedAudio,
+                subsamplingFactor: subsamplingFactor
+            )
+            guard cpuMel.alignedFrames > 0 else {
+                return []
+            }
+            if cpuMel.alignedFrames <= CoreMLParakeetEncoder.maxMelFrames {
+                do {
+                    let encoded = try coreMLEncoder.encode(
+                        mel: cpuMel.mel,
+                        melFrames: cpuMel.alignedFrames,
+                        featIn: cpuMel.featIn
+                    )
+                    if let requestBiasing {
+                        return activeModel.tdtDecodeBiasedCPU(
+                            features: encoded.features,
+                            frames: encoded.validFrames,
+                            dModel: encoded.dModel,
+                            context: requestBiasing.context,
+                            config: requestBiasing.config
+                        ).tokens
+                    }
+                    return activeModel.tdtDecodeCPU(
+                        features: encoded.features,
+                        frames: encoded.validFrames,
+                        dModel: encoded.dModel
+                    )
+                } catch {
+                    if snapshot.encoderBackendPolicy == .coreml {
+                        throw error
+                    }
+                    NSLog(
+                        "YoozSTTEngine: Core ML ANE encode failed under .auto (%@); falling back to MLX Conformer",
+                        error.localizedDescription
+                    )
+                }
+            } else {
+                // Utterances > 1512 mel frames (> ~15s) exceed the Core ML ANE bucket ceiling.
+                // Fall back cleanly to MLX Conformer (waking Metal GPU) rather than truncating speech.
+                NSLog(
+                    "YoozSTTEngine: utterance has %d mel frames (> %d); falling back to MLX Conformer without truncation",
+                    cpuMel.alignedFrames,
+                    CoreMLParakeetEncoder.maxMelFrames
+                )
+            }
+        }
+
+        // MLX Conformer path (used when `.mlx`, `.mlmodelc` absent, background ANE
+        // warmup still in flight, FastConformer, or utterance > 1512 mel frames).
         var preprocessConfig = activeModel.config.preprocessor
         preprocessConfig.audioMode = mode
         let preprocessor = AudioPreprocessor(config: preprocessConfig)
-        let sampleRate = preprocessConfig.sampleRate
-        let subsamplingFactor = activeModel.config.encoder.subsamplingFactor
-
-        let silencePadding = [Float](repeating: 0.0, count: sampleRate / 5)
-        let paddedAudio = samples + silencePadding
         let mel = preprocessor.logMelSpectrogram(MLXArray(paddedAudio))
         guard mel.dim(1) > 0 else {
             return []
@@ -899,13 +1085,7 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         eval(features)
         let encoderLength = features.dim(1)
 
-        if currentBackend == .parakeet, let requestBiasing = Self.resolveParakeetBatchBiasing(
-            backend: snapshot.backend,
-            language: effectiveLanguage,
-            samples: samples,
-            context: context,
-            biasingIntent: biasingIntent
-        ) {
+        if let requestBiasing {
             return activeModel.tdtDecodeBiased(
                 features: features,
                 length: encoderLength,
@@ -1005,17 +1185,30 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         return result
     }
 
-    /// Test-only hook installing or clearing a synthetic `ParakeetModel`
-    /// without invoking `MLX.Memory.clearCache()` (safe under headless `swift test`
-    /// on CPU where `default.metallib` is absent).
-    internal func installModelForTesting(
-        _ testModel: ParakeetModel?,
-        language: STTLanguage = .english
+    /// Install or clear a pre-loaded `ParakeetModel` (with optional Core ML encoder)
+    /// without invoking `MLX.Memory.clearCache()`. Used by benchmarks and tests to
+    /// compare `mlx_gpu` and `coreml_ane` against identical weights.
+    public func setLoadedParakeetModel(
+        _ model: ParakeetModel?,
+        language: STTLanguage = .english,
+        coreMLEncoder: (any ParakeetCoreMLEncoding)? = nil,
+        encoderBackendPolicy: ParakeetEncoderBackend = .auto
     ) {
         lock.lock()
-        loadedModel = testModel.map { LoadedModel(model: $0, language: language) }
+        let prevWarmup = coreMLWarmupTask
+        coreMLWarmupTask = nil
+        loadedModel = model.map {
+            LoadedModel(
+                model: $0,
+                language: language,
+                modelDirectory: nil,
+                encoderBackendPolicy: encoderBackendPolicy,
+                coreMLEncoder: coreMLEncoder
+            )
+        }
         lock.unlock()
-        let ready = testModel != nil
+        prevWarmup?.cancel()
+        let ready = model != nil
         if Thread.isMainThread {
             self.isReady = ready
             self.currentLanguage = language
@@ -1025,6 +1218,23 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
                 self.currentLanguage = language
             }
         }
+    }
+
+    /// Test-only hook installing or clearing a synthetic `ParakeetModel`
+    /// without invoking `MLX.Memory.clearCache()` (safe under headless `swift test`
+    /// on CPU where `default.metallib` is absent).
+    internal func installModelForTesting(
+        _ testModel: ParakeetModel?,
+        language: STTLanguage = .english,
+        coreMLEncoder: (any ParakeetCoreMLEncoding)? = nil,
+        encoderBackendPolicy: ParakeetEncoderBackend = .auto
+    ) {
+        setLoadedParakeetModel(
+            testModel,
+            language: language,
+            coreMLEncoder: coreMLEncoder,
+            encoderBackendPolicy: encoderBackendPolicy
+        )
     }
 
     /// Create an independent transcriber for batch or per-connection streaming.
@@ -1237,6 +1447,70 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         await Self.race(against: deadlineSeconds) { await task.value }
     }
 
+    /// Await any in-flight background Core ML ANE load + `504`-frame warmup,
+    /// bounded by `deadlineSeconds`. Does not throw — callers that want immediate
+    /// non-stalling dispatch (normal live PTT) do not call this and fall through
+    /// to MLX `Conformer` until ANE warmup finishes.
+    public func awaitCoreMLWarmupIfNeeded(deadlineSeconds: Double) async {
+        lock.lock()
+        let task = coreMLWarmupTask
+        lock.unlock()
+        guard let task else { return }
+        await Self.race(against: deadlineSeconds) { await task.value }
+    }
+
+    /// Background load + silent `504`-frame (`5s`) ANE warmup for `.auto` mode.
+    /// Runs off the request hot path without blocking `awaitWarmupIfNeeded`, so
+    /// incoming batch requests are served immediately by MLX `Conformer` until
+    /// ANE specialization completes and the encoder attaches cleanly.
+    private func startBackgroundCoreMLWarmup(
+        forModelID targetModelID: UUID,
+        model: ParakeetModel,
+        modelDirectory: URL
+    ) {
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            do {
+                try Task.checkCancellation()
+                guard let encoder = try CoreMLParakeetEncoder.loadIfAvailable(
+                    modelDirectory: modelDirectory,
+                    featureDimension: model.config.preprocessor.features,
+                    backend: .auto
+                ) else {
+                    return
+                }
+                try Task.checkCancellation()
+                model.prepareCPUDecoder()
+                try encoder.warmup()
+                try Task.checkCancellation()
+
+                var attached = false
+                self.lock.withLock {
+                    guard let current = self.loadedModel, current.id == targetModelID else {
+                        return
+                    }
+                    self.loadedModel = current.withCoreMLEncoder(encoder)
+                    attached = true
+                }
+                if attached {
+                    NSLog("YoozSTTEngine: background Core ML ANE 504-frame warmup complete (coreml_ane active)")
+                }
+            } catch is CancellationError {
+                NSLog("YoozSTTEngine: background Core ML ANE warmup cancelled")
+            } catch {
+                NSLog(
+                    "YoozSTTEngine: background Core ML ANE load/warmup failed (%@); staying on MLX Conformer (mlx_gpu)",
+                    error.localizedDescription
+                )
+            }
+        }
+        lock.lock()
+        let previous = coreMLWarmupTask
+        coreMLWarmupTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
     private func runWarmup(language: STTLanguage) async {
         // Findings C1 + 6: check the cache FIRST, before touching
         // `loadState` via `enqueueLoad`/`start` at all. A cache miss is a
@@ -1265,20 +1539,20 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
                 try await self.start(language: language, allowFetch: false)
             }
             try await loadTask.value
-            // The load alone only materializes weights — it does not
-            // exercise the Conformer/PredictNetwork/JointNetwork MLX
-            // kernels, which is where the JIT cost actually lives. One
-            // silent dummy transcription forces that compilation now.
-            // Bounded (finding 7): a fully synchronous `ParakeetModel`
-            // call cannot be interrupted mid-call (the same caveat
-            // `awaitLoadTask` documents for the load path), so this can't
-            // literally cancel a wedged compile — but it guarantees this
-            // Task gives up and settles at the deadline instead of
-            // running as an unbounded orphaned background job forever.
-            await Self.race(against: EngineConfig.modelLoadDeadlineSeconds) {
-                _ = await self.batchTranscribe(
-                    samples: [Float](repeating: 0, count: 16_000), mode: .normal
-                )
+            // If `.coreml` already attached and warmed Core ML ANE synchronously
+            // inside `start(...)`, skip the MLX Metal dummy pass so warmup stays
+            // GPU-free. Under `.auto`, `start(...)` has already launched the
+            // silent 504-frame Core ML ANE warmup in the background, while this
+            // short MLX dummy pass ensures MLX Conformer is immediately ready to
+            // serve any request that arrives before ANE specialization finishes
+            // (zero stall).
+            let snapshot = modelSnapshot()
+            if snapshot?.coreMLEncoder == nil {
+                await Self.race(against: EngineConfig.modelLoadDeadlineSeconds) {
+                    _ = await self.batchTranscribe(
+                        samples: [Float](repeating: 0, count: 16_000), mode: .normal
+                    )
+                }
             }
             NSLog("YoozSTTEngine: warmup complete for %@", language.rawValue)
         } catch {
