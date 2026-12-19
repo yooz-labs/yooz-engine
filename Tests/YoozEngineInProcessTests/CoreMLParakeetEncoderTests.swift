@@ -15,6 +15,7 @@
 // - Pure-CPU `tdtDecodeCPU` and C2.2 `tdtDecodeBiasedCPU` parity vs MLX CPU execution.
 
 import CoreML
+import Darwin
 @testable import EngineCore
 import Foundation
 import MLX
@@ -959,5 +960,148 @@ final class CoreMLParakeetEncoderTests: XCTestCase {
                 "Background warmup for a superseded snapshot ID must not attach to the newer model"
             )
         }
+    }
+
+    // MARK: - 10. HuggingFace Repo ID, Snapshot Globs & Symlinked .mlmodelc Loading
+
+    func testParakeetRepoIDAndModelGlobsMatchAllNestedCoreMLBundleFiles() throws {
+        XCTAssertEqual(STTLanguage.english.huggingFaceID, "YoozLabs/parakeet-tdt-0.6b-v3")
+        let repo = try XCTUnwrap(STTModelHFDownloader.repoID(for: .english))
+        XCTAssertEqual(repo.namespace, "YoozLabs")
+        XCTAssertEqual(repo.name, "parakeet-tdt-0.6b-v3")
+
+        func matches(_ path: String) -> Bool {
+            STTModelHFDownloader.modelGlobs.contains { glob in
+                fnmatch(glob, path, 0) == 0
+            }
+        }
+
+        let requiredFiles = [
+            "config.json",
+            "model.safetensors",
+            "tokenizer.model",
+            "tokenizer.vocab",
+            "vocab.txt",
+            "ParakeetEncoder.mlmodelc/coremldata.bin",
+            "ParakeetEncoder.mlmodelc/metadata.json",
+            "ParakeetEncoder.mlmodelc/model.mil",
+            "ParakeetEncoder.mlmodelc/weights/weight.bin",
+            "ParakeetEncoder.mlmodelc/analytics/coremldata.bin",
+        ]
+        for path in requiredFiles {
+            XCTAssertTrue(matches(path), "modelGlobs must match \(path)")
+        }
+
+        // `HubClient.downloadSnapshot` passes directory entries from `/tree/main?recursive=true`
+        // directly to `fnmatch(..., 0)`. Matching them would trigger a 404 GET on the directory.
+        let excludedEntries = [
+            "ParakeetEncoder.mlmodelc",
+            "ParakeetEncoder.mlmodelc/analytics",
+            "ParakeetEncoder.mlmodelc/weights",
+            ".gitattributes",
+            "README.md",
+        ]
+        for path in excludedEntries {
+            XCTAssertFalse(matches(path), "modelGlobs must not match \(path)")
+        }
+    }
+
+    func testCoreMLParakeetEncoderLoadsFromHuggingFaceSymlinkedSnapshot() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("parakeet-hf-symlink-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Compile a minimal valid `.mlmodel` so `MLModel(contentsOf:)` exercises real
+        // Core ML bundle parsing on `.cpuAndNeuralEngine` without needing a 1.2 GB weight file.
+        let sourceModelURL = root.appendingPathComponent("TinyEncoder.mlmodel")
+        try Self.minimalCoreMLModelData().write(to: sourceModelURL)
+        let compiledSourceURL = try MLModel.compileModel(at: sourceModelURL).resolvingSymlinksInPath()
+
+        let blobsDir = root.appendingPathComponent("models--YoozLabs--parakeet-tdt-0.6b-v3/blobs", isDirectory: true)
+        let snapshotDir = root.appendingPathComponent(
+            "models--YoozLabs--parakeet-tdt-0.6b-v3/snapshots/713fee0361d2abb07d039f6896fbe9e74663768f",
+            isDirectory: true
+        )
+        let bundleDir = snapshotDir.appendingPathComponent(
+            CoreMLParakeetEncoder.compiledModelFilename,
+            isDirectory: true
+        )
+        try fm.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+
+        guard let enumerator = fm.enumerator(at: compiledSourceURL, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            XCTFail("Failed to enumerate compiled model directory")
+            return
+        }
+
+        var blobCount = 0
+        for case let fileURL as URL in enumerator {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            blobCount += 1
+            let resolvedFile = fileURL.resolvingSymlinksInPath()
+            let relPath = String(resolvedFile.path.dropFirst(compiledSourceURL.path.count + 1))
+            let blobName = "etag-\(blobCount)"
+            let blobURL = blobsDir.appendingPathComponent(blobName)
+            try fm.copyItem(at: resolvedFile, to: blobURL)
+
+            let symlinkURL = bundleDir.appendingPathComponent(relPath)
+            try fm.createDirectory(at: symlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let depthFromSnapshots = 2 + relPath.split(separator: "/").count
+            let relativeTarget = String(repeating: "../", count: depthFromSnapshots) + "blobs/\(blobName)"
+            try fm.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: relativeTarget)
+        }
+        XCTAssertGreaterThan(blobCount, 0)
+
+        let resolution = CoreMLParakeetEncoder.resolveArtifact(
+            modelDirectory: snapshotDir,
+            backend: .auto,
+            environment: [:]
+        )
+        XCTAssertEqual(resolution, .compiled(bundleDir))
+
+        let encoder = try CoreMLParakeetEncoder.loadIfAvailable(
+            modelDirectory: snapshotDir,
+            backend: .auto,
+            environment: [:]
+        )
+        let loaded = try XCTUnwrap(encoder)
+        XCTAssertEqual(loaded.modelURL.standardizedFileURL, bundleDir.standardizedFileURL)
+    }
+
+    private static func minimalCoreMLModelData() -> Data {
+        func encodeVarint(_ value: UInt64) -> [UInt8] {
+            var remaining = value
+            var bytes: [UInt8] = []
+            repeat {
+                var byte = UInt8(remaining & 0x7f)
+                remaining >>= 7
+                if remaining != 0 { byte |= 0x80 }
+                bytes.append(byte)
+            } while remaining != 0
+            return bytes
+        }
+        func fieldBytes(_ number: UInt64, _ payload: [UInt8]) -> [UInt8] {
+            encodeVarint((number << 3) | 2) + encodeVarint(UInt64(payload.count)) + payload
+        }
+        func fieldString(_ number: UInt64, _ text: String) -> [UInt8] {
+            fieldBytes(number, Array(text.utf8))
+        }
+        func fieldVarint(_ number: UInt64, _ value: UInt64) -> [UInt8] {
+            encodeVarint((number << 3) | 0) + encodeVarint(value)
+        }
+
+        // Core ML NeuralNetwork v1 protobuf: input x (FLOAT32[1]) -> ReLU -> output y (FLOAT32[1])
+        let arrayType = fieldVarint(1, 1) + fieldVarint(2, 65_568)
+        let featureType = fieldBytes(5, arrayType)
+        let inputDesc = fieldString(1, "x") + fieldBytes(3, featureType)
+        let outputDesc = fieldString(1, "y") + fieldBytes(3, featureType)
+        let description = fieldBytes(1, inputDesc) + fieldBytes(10, outputDesc)
+        let activationParams = fieldBytes(10, [])
+        let layer = fieldString(1, "relu") + fieldString(2, "x") + fieldString(3, "y") + fieldBytes(175, activationParams)
+        let neuralNetwork = fieldBytes(1, layer)
+        return Data(fieldVarint(1, 1) + fieldBytes(2, description) + fieldBytes(500, neuralNetwork))
     }
 }

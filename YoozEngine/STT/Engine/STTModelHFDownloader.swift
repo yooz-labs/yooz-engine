@@ -39,19 +39,29 @@ enum STTModelHFDownloader {
     /// Files we actually need to load a Parakeet/FastConformer model.
     /// Restricting the glob list saves bandwidth on repos that ship
     /// extra ONNX exports, training logs, or PyTorch shadows alongside
-    /// the MLX weights. `mlx-community/parakeet-tdt-0.6b-v3` is ~2.5GB
-    /// for `model.safetensors` alone, so trimming auxiliary files
-    /// matters on metered connections.
+    /// the MLX weights. `YoozLabs/parakeet-tdt-0.6b-v3` is ~2.5GB
+    /// for `model.safetensors` plus ~1.2GB for `ParakeetEncoder.mlmodelc`,
+    /// so trimming auxiliary files matters on metered connections.
     ///
-    /// `isCached(for:)` uses the same set as a coupling point — adding
-    /// a new required file means updating both this constant and the
-    /// `requiredCachedFileExtensions` set below.
+    /// Note on `ParakeetEncoder.mlmodelc/*.*`: pinned `swift-huggingface`
+    /// passes every `Git.TreeEntry.path` (including `.directory` entries
+    /// like `ParakeetEncoder.mlmodelc/weights`) to `fnmatch(glob, path, 0)`
+    /// with flags `0` (where `*` matches `/`). Patterns like
+    /// `ParakeetEncoder.mlmodelc/*` or `ParakeetEncoder.mlmodelc/**` would
+    /// match directory entries and fail with HTTP 404 when fetching them,
+    /// whereas `ParakeetEncoder.mlmodelc/*.*` matches all nested bundle
+    /// files at any depth while skipping extensionless directory entries.
+    ///
+    /// `isCached(for:)` uses `config.json` + `*.safetensors` so
+    /// non-Parakeet FastConformer languages remain valid without
+    /// `ParakeetEncoder.mlmodelc`.
     static let modelGlobs: [String] = [
         "config.json",
         "*.safetensors",
         "tokenizer.*",
         "vocab.txt",
-        "preprocessor_config.json"
+        "preprocessor_config.json",
+        "ParakeetEncoder.mlmodelc/*.*"
     ]
 
     /// Download the HF snapshot for `language` if not already cached;

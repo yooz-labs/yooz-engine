@@ -180,12 +180,14 @@ public enum STTLanguage: String, Codable, Sendable, CaseIterable {
     /// of a generic 404 deeper in the load path.
     ///
     /// All Parakeet TDT languages share the multilingual
-    /// `mlx-community/parakeet-tdt-0.6b-v3` checkpoint. FastConformer
-    /// (Arabic/Persian/Hebrew) and CJK have no MLX mirror yet.
+    /// `YoozLabs/parakeet-tdt-0.6b-v3` checkpoint (including our
+    /// compiled FP16 Core ML ANE `ParakeetEncoder.mlmodelc`).
+    /// FastConformer (Arabic/Persian/Hebrew) and CJK have no MLX
+    /// mirror yet.
     public var huggingFaceID: String? {
         switch modelFamily {
         case .parakeetTDT:
-            return "mlx-community/parakeet-tdt-0.6b-v3"
+            return "YoozLabs/parakeet-tdt-0.6b-v3"
         case .fastConformer, .cjk, .apple:
             return nil
         }

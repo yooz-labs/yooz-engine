@@ -8,6 +8,7 @@
 // tests; these tests pin the offline branches and the API shape that
 // the route handler relies on for wire-code mapping.
 
+import Darwin
 import XCTest
 @testable import YoozEngine
 import HuggingFace
@@ -76,7 +77,7 @@ final class STTModelHFDownloaderTests: XCTestCase {
     /// happy path so a future inlining doesn't regress.
     func testRepoIDForParakeetParsesNamespaceAndName() throws {
         let repo = try XCTUnwrap(STTModelHFDownloader.repoID(for: .english))
-        XCTAssertEqual(repo.namespace, "mlx-community")
+        XCTAssertEqual(repo.namespace, "YoozLabs")
         XCTAssertEqual(repo.name, "parakeet-tdt-0.6b-v3")
     }
 
@@ -85,5 +86,44 @@ final class STTModelHFDownloaderTests: XCTestCase {
     func testRepoIDForUnmirroredFamilyIsNil() {
         XCTAssertNil(STTModelHFDownloader.repoID(for: .persian))
         XCTAssertNil(STTModelHFDownloader.repoID(for: .chinese))
+    }
+
+    /// Pin `HubClient.downloadSnapshot` glob matching (`fnmatch(..., 0)`)
+    /// for every file in `YoozLabs/parakeet-tdt-0.6b-v3`, including all 5
+    /// nested `ParakeetEncoder.mlmodelc` entries, while excluding directory
+    /// tree entries that would 404 if fetched directly.
+    func testModelGlobsMatchAllParakeetFilesAndSkipDirectoryEntries() {
+        func matches(_ path: String) -> Bool {
+            STTModelHFDownloader.modelGlobs.contains { glob in
+                fnmatch(glob, path, 0) == 0
+            }
+        }
+
+        let requiredFiles = [
+            "config.json",
+            "model.safetensors",
+            "tokenizer.model",
+            "tokenizer.vocab",
+            "vocab.txt",
+            "ParakeetEncoder.mlmodelc/coremldata.bin",
+            "ParakeetEncoder.mlmodelc/metadata.json",
+            "ParakeetEncoder.mlmodelc/model.mil",
+            "ParakeetEncoder.mlmodelc/weights/weight.bin",
+            "ParakeetEncoder.mlmodelc/analytics/coremldata.bin",
+        ]
+        for path in requiredFiles {
+            XCTAssertTrue(matches(path), "Expected modelGlobs to match \(path)")
+        }
+
+        let excludedEntries = [
+            "ParakeetEncoder.mlmodelc",
+            "ParakeetEncoder.mlmodelc/analytics",
+            "ParakeetEncoder.mlmodelc/weights",
+            ".gitattributes",
+            "README.md",
+        ]
+        for path in excludedEntries {
+            XCTAssertFalse(matches(path), "Expected modelGlobs to skip \(path)")
+        }
     }
 }

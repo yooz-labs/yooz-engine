@@ -25,7 +25,7 @@ final class STTLanguageHuggingFaceIDTests: XCTestCase {
         for language in parakeetLanguages {
             XCTAssertEqual(
                 language.huggingFaceID,
-                "mlx-community/parakeet-tdt-0.6b-v3",
+                "YoozLabs/parakeet-tdt-0.6b-v3",
                 "\(language.rawValue) should resolve to the multilingual Parakeet v3 mirror"
             )
         }
