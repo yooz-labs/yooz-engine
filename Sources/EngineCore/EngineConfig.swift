@@ -3,6 +3,7 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import CryptoKit
 import Foundation
 
 /// Process-wide engine configuration.
@@ -619,5 +620,44 @@ public enum EngineConfig {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
         defaultQwenContextPromptingEnabled && !isQwenContextPromptingVetoed(environment: environment)
+    }
+
+    // MARK: - TouchUp Hot-KV & 16 GB Air Residency Governor (ENG-602)
+
+    public static let touchUpPrewarmEnabledEnvVar = "YOOZ_TOUCHUP_PREWARM_ENABLED"
+    public static let touchUpClearPrefixOnResetEnvVar = "YOOZ_TOUCHUP_CLEAR_PREFIX_ON_RESET"
+    public static let mlxAir4BCacheMBEnvVar = "YOOZ_MLX_AIR_4B_CACHE_MB"
+    public static let touchUp4BIdleTTLSecEnvVar = "YOOZ_TOUCHUP_4B_IDLE_TTL_SEC"
+
+    /// Macs with <= 18 GiB physical RAM use the constrained 16 GB Air residency tier.
+    public static let constrainedMemoryThresholdBytes: UInt64 = 18 * 1024 * 1024 * 1024
+    public static let defaultAir4BCacheLimitMB: Int = 384
+    public static let defaultAir4BIdleTTLSeconds: TimeInterval = 180
+
+    /// True unless `YOOZ_TOUCHUP_PREWARM_ENABLED` explicitly disables prewarm (`0`/`false`/`no`/`off`).
+    public static func isTouchUpPrewarmEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        !isExplicitlyOff(environment[touchUpPrewarmEnabledEnvVar])
+    }
+
+    /// True when `YOOZ_TOUCHUP_CLEAR_PREFIX_ON_RESET` explicitly opts into dropping the
+    /// verified pre-user prefix KV snapshot on `resetForNewSession()`.
+    public static func shouldClearPrefixOnSessionReset(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment[touchUpClearPrefixOnResetEnvVar]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// Lowercase hex SHA-256 digest of a UTF-8 string (shared across engine prompt-hash parity checks).
+    public static func sha256Hex(_ string: String) -> String {
+        let digest = SHA256.hash(data: Data(string.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }

@@ -207,3 +207,64 @@ public struct TouchUpDownloadRequest: Codable, Sendable, Equatable {
         self.id = id
     }
 }
+
+// MARK: - Prefix KV Prewarm (ENG-602)
+
+/// Outcome of `POST /v1/touchup/prewarm`.
+public enum TouchUpPrewarmStatus: String, Codable, Sendable, Equatable {
+    /// Verified prefix KV snapshot already matched `(model, promptSHA256)` — zero GPU prefill.
+    case hit
+    /// Prefix-only prefill ran and stored a verified hybrid-safe KV snapshot.
+    case warmed
+    /// Target weights are not cached/loaded on disk; returned without triggering an HF download.
+    case notLoaded = "not_loaded"
+    /// Target weights are cached on disk and a non-blocking background reload started (e.g. after 16 GB Air idle-unload).
+    case reloading
+    /// Prewarm skipped (e.g. mode == .off, FoundationModels, or YOOZ_TOUCHUP_PREWARM_ENABLED=0).
+    case skipped
+}
+
+/// Request body for `POST /v1/touchup/prewarm`. Carries the same mode and
+/// context hints as `TouchUpRequest` so the composed system prompt hash
+/// matches `/v1/touchup` byte-for-byte.
+public struct TouchUpPrewarmRequest: Codable, Sendable, Equatable {
+    public let mode: TouchUpMode
+    public let workloadClass: GPUWorkloadClass?
+    public let contextVocabulary: [String]?
+    public let contextAppName: String?
+    public let contextScenario: String?
+
+    public init(
+        mode: TouchUpMode,
+        workloadClass: GPUWorkloadClass? = nil,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil
+    ) {
+        self.mode = mode
+        self.workloadClass = workloadClass
+        self.contextVocabulary = contextVocabulary
+        self.contextAppName = contextAppName
+        self.contextScenario = contextScenario
+    }
+}
+
+/// Response body for `POST /v1/touchup/prewarm`.
+public struct TouchUpPrewarmResponse: Codable, Sendable, Equatable {
+    public let status: TouchUpPrewarmStatus
+    public let tokenCount: Int
+    public let promptSHA256: String
+    public let elapsedMs: Double
+
+    public init(
+        status: TouchUpPrewarmStatus,
+        tokenCount: Int,
+        promptSHA256: String,
+        elapsedMs: Double
+    ) {
+        self.status = status
+        self.tokenCount = tokenCount
+        self.promptSHA256 = promptSHA256
+        self.elapsedMs = elapsedMs
+    }
+}

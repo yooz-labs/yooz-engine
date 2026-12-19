@@ -32,6 +32,8 @@ public enum EndpointSpecs {
     // without switching models; Cancel aborts an in-flight download.
     public static let touchUpDownload = EndpointSpec(.post, "/v1/touchup/download")
     public static let touchUpCancelDownload = EndpointSpec(.post, "/v1/touchup/download/cancel")
+    // TouchUp prefix KV prewarm (ENG-602).
+    public static let touchUpPrewarm = EndpointSpec(.post, "/v1/touchup/prewarm")
     // STT explicit download / cancel (engine#291), the speech-side twin of
     // the touch-up pair above. Table-registered so BOTH transports carry
     // them — a hand-registered APIServer route would be loopback-only and
@@ -59,6 +61,7 @@ public enum EndpointSpecs {
         sessionBegin, sessionEnd,
         touchUpModels, touchUpSetModel,
         touchUpDownload, touchUpCancelDownload,
+        touchUpPrewarm,
         sttDownload, sttCancelDownload,
         modelsInventory, modelsDelete, modelsCleanup,
         engineState,

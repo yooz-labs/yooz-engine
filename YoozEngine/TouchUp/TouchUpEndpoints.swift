@@ -122,6 +122,25 @@ public enum TouchUpEndpoints {
                 }
                 return try WireResponse.json(row)
             },
+            // `POST /v1/touchup/prewarm` — pre-warm prefix KV cache for the
+            // active TouchUp model without triggering an HF download (ENG-602).
+            Endpoint(EndpointSpecs.touchUpPrewarm) { request in
+                let body: TouchUpPrewarmRequest
+                do {
+                    body = try JSONDecoder().decode(TouchUpPrewarmRequest.self, from: request.body)
+                } catch {
+                    throw WireError.invalidRequest(error)
+                }
+                let workloadClass: MLXWorkloadClass = body.workloadClass ?? .background
+                let response = await TouchUpEngine.shared.prewarmPrefix(
+                    mode: body.mode,
+                    workloadClass: workloadClass,
+                    contextVocabulary: body.contextVocabulary,
+                    contextAppName: body.contextAppName,
+                    contextScenario: body.contextScenario
+                )
+                return try WireResponse.json(response)
+            },
         ]
     }
 
