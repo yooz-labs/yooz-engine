@@ -541,6 +541,7 @@ public final class CoreMLParakeetEncoder: ParakeetCoreMLEncoding, @unchecked Sen
                     }
                 }
             }
+        #if arch(arm64)
         case .float16:
             let srcBase = encArray.dataPointer.assumingMemoryBound(to: Float16.self)
             result.withUnsafeMutableBufferPointer { dstBuf in
@@ -553,6 +554,7 @@ public final class CoreMLParakeetEncoder: ParakeetCoreMLEncoding, @unchecked Sen
                     }
                 }
             }
+        #endif
         default:
             for t in 0..<validFrames {
                 for d in 0..<dModel {
