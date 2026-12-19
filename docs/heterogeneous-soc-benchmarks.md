@@ -1,9 +1,9 @@
 # Heterogeneous SoC Benchmarks — Apple M4 Pro 64 GB (`ENG-603`)
 
-**Hardware & OS:** `Mac16,11` — Apple M4 Pro, 64 GB unified memory (`68,719,476,736` bytes), `arm64`, macOS `27.3`.  
+**Hardware & OS:** `Mac16,11` — Apple M4 Pro, 64 GB unified memory (`68,719,476,736` bytes), `arm64`, macOS `27.3`.
 **Host Honesty Note:** This machine is an **Apple M4 Pro with 64 GB unified memory**. It has **no M5/M6 per-GPU-core Neural Accelerators** and is **not a physical 16 GB MacBook Air**. All measurements below are empirical M4 Pro 64 GB observations from `gb3-m4pro-ane08b.json` (never extrapolated to M5 or physical 16 GB Air hardware).
 
-**Primary Receipt:** `/Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-603/gb3-m4pro-ane08b.json`  
+**Primary Receipt:** `/Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-603/gb3-m4pro-ane08b.json`
 **Supporting Receipts:**
 - `/Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-603/llm-m4pro-profile.json`
 - `/Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-603/qwen3asr-m4pro-profile.json`
@@ -40,7 +40,7 @@ Replaced the per-token `for i in 0..<seqLen` `MLX.stacked(rows, axis: 0)` loop i
 
 ## 2. TouchUp LLM MLX Metal Profiling (`Yooz-Light-v3-Qwen3.5-0.8B` & `Yooz-Quality-v3-Qwen3.5-4B`)
 
-Measured via `LLMModuleTests` (`xcodebuild build-for-testing` + `xcrun xctest`, `Device(gpu, 0)`) across `GenerateParameters.prefillStepSize` ∈ `{256, 512, 1024}` on three scenarios:
+Measured on `Device(gpu, 0)` across `GenerateParameters.prefillStepSize` ∈ `{256, 512, 1024}` (the full 18-row sweep is captured in `llm-m4pro-profile.json` and embedded into `gb3-m4pro-ane08b.json`; the checked-in [M4ProMetalProfileTests.swift](../Tests/LLMModuleTests/M4ProMetalProfileTests.swift) is a simplified smoke profile that runs at the default `prefillStepSize = 512` and writes `llm-m4pro-live-summary.json`) on three scenarios:
 - `short_cold`: 10 TouchUp utterances, cold full prompt (`340` tokens Light / `269` tokens Quality).
 - `short_hot_kv`: 10 TouchUp utterances, prewarmed prefix KV snapshot (`ENG-602`, `20` user tokens).
 - `long_cold_multichunk`: 5 multi-chunk long dictation runs (`777` tokens Light / `706` tokens Quality) exercising prefill chunk boundaries.
@@ -76,13 +76,13 @@ Measured via `LLMModuleTests` (`xcodebuild build-for-testing` + `xcrun xctest`, 
 ### 2.3 `GenerateParameters.prefillStepSize` Decision
 
 - **Decision:** Keep `GenerateParameters.prefillStepSize` at the existing default **`512`** (`MLXLLMBackend.swift` left untouched).
-- **Rationale:** On the primary production `short_hot_kv` path (`20` user tokens), prompts are smaller than `256` tokens so all three step sizes prefill in a single chunk, and `512` outperformed `256` on `yooz-quality-v3 short_hot_kv` (`506.58 ms` vs `537.00 ms` total P50) and `yooz-light-v3 long_cold_multichunk` (`15536.14 ms` vs `17004.38 ms` total P50). While `256` reduces cold multi-chunk peak Metal memory by `~287–304 MB` (`Light 0.8B`) and `~154–294 MB` (`Quality 4B`), changing the global default trades decode/hot-turn throughput for cold-prefill peak memory and is unnecessary on M4 Pro 64 GB.
+- **Rationale:** On the primary production `short_hot_kv` path (`20` user tokens), prompts are smaller than `256` tokens so all three step sizes prefill in a single chunk, and latency differences across `{256, 512, 1024}` reflect a balanced noise/trade-off (`256` was slightly faster on `yooz-light-v3 short_hot_kv` `339.64 vs 348.39 ms` and `yooz-quality-v3 long_cold_multichunk` `1986.15 vs 2105.33 ms`, whereas `512` was faster on `yooz-quality-v3 short_hot_kv` `506.58 vs 537.00 ms` and `yooz-light-v3 long_cold_multichunk` `15536.14 vs 17004.38 ms`). While `256` reduces cold multi-chunk peak Metal memory by `~287–304 MB` (`Light 0.8B`) and `~154–294 MB` (`Quality 4B`), keeping `512` avoids churning a global default for marginal run-to-run noise and trades nothing meaningful on M4 Pro 64 GB.
 
 ---
 
 ## 3. `<= 1h` Qwen3.5-0.8B Core ML `MLState` Desk & Minimal Op-Lowering Check
 
-**Script:** [scripts/spike_ane_light_08b.py](../scripts/spike_ane_light_08b.py) (`coremltools==9.0`, `torch==2.7.0`, `safetensors==0.8.0`, Python `3.12.16`, runtime `2.603 s`, strictly within the `3600 s` cap with zero custom MIL surgery loops).
+**Script:** [scripts/spike_ane_light_08b.py](../scripts/spike_ane_light_08b.py) (`coremltools==9.0`, `torch==2.7.0`, `safetensors==0.8.0`, Python `3.12.16`, runtime `2.463 s`, strictly within the `3600 s` cap with zero custom MIL surgery loops).
 
 ### 3.1 `Yooz-Light-v3-Qwen3.5-0.8B` Architecture & Weight Inspection
 
@@ -96,12 +96,12 @@ Measured via `LLMModuleTests` (`xcodebuild build-for-testing` + `xcrun xctest`, 
 
 | Probe | Convert / Compile / Predict | Total Ops (Compute / Const) | NE Ops | CPU Ops | GPU Ops | NE % | Key Empirical Diagnostics |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `gated_deltanet_1block_s1_mlstate` | `false / false / false` | — | — | — | — | — | Failed PyTorch-to-MIL `int` conversion (`TypeError: only 0-dimensional arrays can be converted to Python scalars`) |
-| `gated_deltanet_1block_s16_mlstate` | `false / false / false` | — | — | — | — | — | Failed PyTorch-to-MIL `int` conversion on unrolled `S=16` loop (`TypeError: only 0-dimensional arrays can be converted to Python scalars`) |
-| `full_attention_1block_s1_mlstate` | `true / true / true` (`0.080 ms` warm) | `181` (`89` / `92`) | `0` | `89` | `0` | **`0.0%`** | `100%` CPU fallback (`ios18.read_state` ×4, `ios18.write_state` ×2, `ios18.slice_update` ×2, `ios18.linear` ×4, `ios18.matmul` ×2, `ios16.reduce_*` ×6) |
-| `hybrid_2block_gdn_plus_attn_s1_mlstate` | `true / true / true` (`0.095 ms` warm) | `349` (`167` / `182`) | `0` | `167` | `0` | **`0.0%`** | `100%` CPU fallback (`ios18.conv` ×1, `ios18.linear` ×9, `ios18.matmul` ×2, `ios18.read_state` ×6, `ios18.write_state` ×4, `ios18.slice_update` ×4, `ios16.reduce_l2_norm` ×2, `ios18.softplus` ×1, `ios18.exp` ×1, `ios18.sigmoid` ×1, `ios18.silu` ×2) |
+| `gated_deltanet_1block_s1_mlstate` | `false / false / false` | — | — | — | — | — | Conversion failed (`TypeError: only 0-dimensional arrays can be converted to Python scalars`) |
+| `gated_deltanet_1block_s16_mlstate` | `false / false / false` | — | — | — | — | — | Conversion failed (`TypeError: only 0-dimensional arrays can be converted to Python scalars`) |
+| `full_attention_1block_s1_mlstate` | `true / true / true` (`0.075 ms` warm) | `181` (`89` / `92`) | `0` | `89` | `0` | **`0.0%`** | `100%` CPU fallback (`ios18.read_state` ×4, `ios18.write_state` ×2, `ios18.slice_update` ×2, `ios18.linear` ×4, `ios18.matmul` ×2, `ios16.reduce_*` ×6) |
+| `hybrid_2block_gdn_plus_attn_s1_mlstate` | `true / true / true` (`0.085 ms` warm) | `349` (`167` / `182`) | `0` | `167` | `0` | **`0.0%`** | `100%` CPU fallback; `MinimalGatedDeltaNetBlock` succeeded inside `MinimalHybridTwoBlock` with **0 / 167 (`0.0%`)** NE op placement (`ios18.conv` ×1, `ios18.linear` ×9, `ios18.matmul` ×2, `ios18.read_state` ×6, `ios18.write_state` ×4, `ios18.slice_update` ×4, `ios16.reduce_l2_norm` ×2, `ios18.softplus` ×1, `ios18.exp` ×1, `ios18.sigmoid` ×1, `ios18.silu` ×2) |
 
 ### 3.3 Verdict: **`NO-GO`** (classic Core ML `MLState`) -> **`DEFER-TO-CORE-AI`** (macOS 27 `Core AI`)
 
-- **Stop-Rule Triggered cleanly in `2.603 s`:** Standalone `GatedDeltaNet` probes failed stock `coremltools` PyTorch-to-MIL lowering, and even when the 2-block hybrid (`GatedDeltaNet + FullAttention` with 4 `MLState` buffers) lowered and executed, `MLComputePlan` placed **0 / 167 (`0.0%`)** compute ops on the Apple Neural Engine (`100%` CPU fallback).
+- **Stop-Rule Triggered cleanly in `2.463 s`:** Standalone `GatedDeltaNet` probes failed conversion with `TypeError: only 0-dimensional arrays can be converted to Python scalars`. More importantly, the same `MinimalGatedDeltaNetBlock` succeeded inside `MinimalHybridTwoBlock` (`hybrid_2block_gdn_plus_attn_s1_mlstate`) with **0 / 167 (`0.0%`) Neural Engine op placement** (`100%` CPU fallback), which is the primary empirical evidence for the `NO-GO / DEFER-TO-CORE-AI` verdict.
 - **Recommendation:** Do **not** invest in custom MIL surgery or W4A16 re-palettization for `Yooz-Light-v3-Qwen3.5-0.8B` on classic Core ML. Keep TouchUp Light 0.8B on **MLX Metal** (`52.40 ms` TTFT P50 / `348.39 ms` total P50 with Hot KV on M4 Pro 64 GB) and revisit only under **macOS 27 `Core AI` (`coreai-torch`)** if hybrid linear-attention stateful lowering becomes native.

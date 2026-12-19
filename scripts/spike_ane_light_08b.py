@@ -18,8 +18,7 @@ index) and traces minimal synthetic 1-block `GatedDeltaNet`, 1-block
 Strictly enforces a <= 1h hard cap and performs zero custom MIL surgery loops.
 
 Usage:
-  uv run --with coremltools --with torch --with safetensors python \
-    scripts/spike_ane_light_08b.py \
+  uv run scripts/spike_ane_light_08b.py \
     --out /Volumes/S1/yooz/benchmarks/v07-product-ane/ENG-603/gb3-m4pro-ane08b.json
 """
 
@@ -648,9 +647,12 @@ def run_desk_check() -> dict[str, Any]:
 
     gdn_s1_plan = probes[0].get("compute_plan", {})
     gdn_s16_plan = probes[1].get("compute_plan", {})
-    all_converted = all(p.get("convert_succeeded") and p.get("predict_succeeded") for p in probes)
+    failed_probes = [
+        p["probe"] for p in probes if not (p.get("convert_succeeded") and p.get("predict_succeeded"))
+    ]
+    all_converted = not failed_probes
 
-    # Verdict: NO-GO if conversion/execution fails outright on minimal synthetic GatedDeltaNet;
+    # Verdict: NO-GO if conversion/execution fails outright on minimal synthetic MLState probes;
     # DEFER-TO-CORE-AI if minimal FP16 synthetic ops lower cleanly on macOS 15 MLState, but
     # architectural blockers (6-bit MLX affine weights, fp32 SSM requirement, unrolled prefill,
     # M-RoPE partial rotary) make custom MIL engineering negative-ROI ahead of macOS 27 Core AI.
@@ -663,7 +665,8 @@ def run_desk_check() -> dict[str, Any]:
         "custom MIL chunked-scan lowering for fp32 GatedDeltaNet prefill, and custom M-RoPE/partial-rotary wiring. "
         "Given M4 Pro MLX Metal performance with zero dual-weight RAM cost, defer ANE 0.8B offload to macOS 27 Core AI (coreai-torch)."
         if all_converted
-        else "Minimal GatedDeltaNet MLState conversion/execution failed under CPU_AND_NE; do not pursue Core ML ANE offload for Qwen3.5-0.8B."
+        else f"Minimal MLState probe(s) failed under CPU_AND_NE ({', '.join(failed_probes)}); "
+        "do not pursue Core ML ANE offload for Qwen3.5-0.8B."
     )
 
     return {
@@ -705,7 +708,8 @@ def main() -> int:
             existing = json.loads(args.out.read_text())
             if isinstance(existing, dict):
                 receipt = existing
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            print(f"Warning: ignoring invalid JSON in {args.out}: {exc}", file=sys.stderr)
             receipt = {}
 
     receipt["card"] = "ENG-603"
@@ -720,8 +724,8 @@ def main() -> int:
         if sibling.exists():
             try:
                 receipt[key] = json.loads(sibling.read_text())
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                print(f"Warning: ignoring invalid JSON in {sibling}: {exc}", file=sys.stderr)
 
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(
