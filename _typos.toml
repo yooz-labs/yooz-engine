@@ -31,3 +31,4 @@ arange = "arange"
 ITMS = "ITMS"
 # Apple Neural Engine abbreviation (Core ML ANE Parakeet encoder, ENG-601a/b).
 ane = "ane"
+ANE = "ANE"
