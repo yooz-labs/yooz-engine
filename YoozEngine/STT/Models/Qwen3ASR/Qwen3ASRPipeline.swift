@@ -608,41 +608,82 @@ public final class Qwen3ASRPipeline {
         audioFeatures: MLXArray
     ) -> MLXArray {
         let baseEmbeds = decoder.model.embedTokens(promptTensor)
-        let audioCast = audioFeatures.asType(baseEmbeds.dtype)
+        return Self.spliceAudioEmbeddings(
+            baseEmbeds: baseEmbeds,
+            promptIDs: promptIDs,
+            audioTokenId: config.audioTokenId,
+            audioFeatures: audioFeatures
+        )
+    }
 
+    /// Contiguous segment concatenation that splices `audioFeatures` into
+    /// `baseEmbeds` at `<|audio_pad|>` positions (`audioTokenId`).
+    ///
+    /// For the standard single `<|audio_pad|>` span this builds the 3-slice
+    /// `MLX.concatenated([prefixEmbeds, audioCast, suffixEmbeds], axis: 0)`,
+    /// and for leading, trailing, multi-span, or partial-pad inputs it emits
+    /// one slice per contiguous run — avoiding per-token row stacking while
+    /// preserving exact bit-identity with the reference loop.
+    static func spliceAudioEmbeddings(
+        baseEmbeds: MLXArray,
+        promptIDs: [Int],
+        audioTokenId: Int,
+        audioFeatures: MLXArray
+    ) -> MLXArray {
         // Find all audio_pad positions (Swift loop on host ints — the
         // prompt is short and this avoids a `.flatten().asType().asArray`
         // round-trip through MLX).
         let padIndices = promptIDs.enumerated().compactMap { idx, tok in
-            tok == config.audioTokenId ? idx : nil
+            tok == audioTokenId ? idx : nil
         }
-        if padIndices.isEmpty {
+        let maxAudio = audioFeatures.dim(0)
+        if padIndices.isEmpty || maxAudio == 0 {
             return baseEmbeds
         }
 
-        // Replace each pad embedding by building a fresh tensor from
-        // stacked rows. MLX slice-assign on `baseEmbeds` would mutate
-        // the same buffer the embedding lookup returned; rebuilding
-        // a fresh tensor keeps `baseEmbeds` immutable so tests that
-        // snapshot intermediates see the unspliced source as-is.
+        let audioCast = audioFeatures.asType(baseEmbeds.dtype)
         let seqLen = promptIDs.count
         let hiddenDim = baseEmbeds.dim(2)
         let flatBase = baseEmbeds.reshaped(seqLen, hiddenDim)
 
-        var rows: [MLXArray] = []
-        rows.reserveCapacity(seqLen)
+        var segments: [MLXArray] = []
+        var textCursor = 0
         var audioCursor = 0
-        for i in 0..<seqLen {
-            if audioCursor < padIndices.count, padIndices[audioCursor] == i,
-                audioCursor < audioCast.dim(0) {
-                rows.append(audioCast[audioCursor])
-                audioCursor += 1
-            } else {
-                rows.append(flatBase[i])
+        var padPos = 0
+
+        while padPos < padIndices.count && audioCursor < maxAudio {
+            let spanStart = padIndices[padPos]
+            if spanStart > textCursor {
+                segments.append(flatBase[textCursor..<spanStart])
             }
+
+            var spanLen = 1
+            while padPos + spanLen < padIndices.count,
+                  audioCursor + spanLen < maxAudio,
+                  padIndices[padPos + spanLen] == spanStart + spanLen {
+                spanLen += 1
+            }
+
+            let audioEnd = audioCursor + spanLen
+            if audioCursor == 0 && audioEnd == maxAudio {
+                segments.append(audioCast)
+            } else {
+                segments.append(audioCast[audioCursor..<audioEnd])
+            }
+
+            audioCursor = audioEnd
+            textCursor = spanStart + spanLen
+            padPos += spanLen
         }
-        let stacked = MLX.stacked(rows, axis: 0)
-        return stacked.reshaped(1, seqLen, hiddenDim)
+
+        if textCursor < seqLen {
+            segments.append(flatBase[textCursor..<seqLen])
+        }
+
+        let concatenated = segments.count == 1
+            ? segments[0]
+            : MLX.concatenated(segments, axis: 0)
+        return concatenated.reshaped(1, seqLen, hiddenDim)
     }
 
     /// Pure host-side argmax over the last position of a logits
