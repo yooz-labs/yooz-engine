@@ -507,9 +507,12 @@ public final class MLXTDTStepEvaluator: TDTStepEvaluator {
             let durStart = base + 3
             let autoStart = durStart + durCount
             let durSlice = Array(packedVals[durStart..<autoStart])
-            let queriedSlice = autoCount > 0
+            var queriedSlice = autoCount > 0
                 ? Array(packedVals[autoStart..<(autoStart + autoCount)])
                 : []
+            for (qIdx, tokID) in queriedTokenIDs.enumerated() where tokID < 0 || tokID >= blankToken {
+                queriedSlice[qIdx] = -.infinity
+            }
             out.append(
                 TDTSparseJointOutput(
                     blankLogProb: packedVals[base],

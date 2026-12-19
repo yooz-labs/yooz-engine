@@ -3,6 +3,7 @@ extend-exclude = [
     "Vendor/",
     "*.xcframework",
     "*.mlpackage",
+    "*.mlmodelc",
     "text-cleanup/",
     # Issue #10 research artifacts: raw transcripts in CSV / JSON contain
     # voice-recognition fragments (truncated words, sentence-boundary
@@ -28,3 +29,5 @@ arange = "arange"
 # ITMS-90296 is Apple's App Store Connect validation error code for an
 # unsandboxed bundle executable, not a misspelling of "ITEMS".
 ITMS = "ITMS"
+# Apple Neural Engine abbreviation (Core ML ANE Parakeet encoder, ENG-601a/b).
+ane = "ane"

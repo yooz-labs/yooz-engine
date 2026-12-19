@@ -6,6 +6,24 @@
 import CryptoKit
 import Foundation
 
+/// Execution backend policy for the Parakeet FastConformer encoder (ENG-601b).
+///
+/// - `auto`: Probe `YOOZ_PARAKEET_COREML_PATH` and `<parakeetModelDir>/ParakeetEncoder.mlmodelc`
+///   (compiling `ParakeetEncoder.mlpackage` once if present). Use Core ML on CPU + ANE
+///   (`"coreml_ane"`) for `<= 1512`-frame (`<= ~15s`) batch utterances when available,
+///   and fall back cleanly (info log, zero error) to MLX `Conformer` (`"mlx_gpu"`) when
+///   absent, still warming up, streaming, or exceeding `1512` mel frames.
+/// - `coreml`: Require `CoreMLParakeetEncoder` for `.parakeet`; loads and warms up
+///   synchronously inside `start()` (cold `.mlmodelc` load + ANE specialization can
+///   take ~35s on first launch, within `EngineConfig.modelLoadDeadlineSeconds`) and
+///   fails model load if absent or incompatible.
+/// - `mlx`: Always use the MLX `Conformer` encoder (`"mlx_gpu"`), never probing Core ML.
+public enum ParakeetEncoderBackend: String, Codable, Sendable, CaseIterable {
+    case auto
+    case coreml
+    case mlx
+}
+
 /// Process-wide engine configuration.
 ///
 /// Lives in `EngineCore` so every module target (STT, LLM, VAD, Grammar)
@@ -659,5 +677,63 @@ public enum EngineConfig {
     public static func sha256Hex(_ string: String) -> String {
         let digest = SHA256.hash(data: Data(string.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Parakeet Core ML ANE encoder (ENG-601b / B10)
+
+    /// Environment variable selecting the Parakeet encoder backend (`auto|coreml|mlx`).
+    public static let parakeetEncoderBackendEnvVar = "YOOZ_PARAKEET_ENCODER_BACKEND"
+
+    /// Environment variable pointing directly to a compiled `ParakeetEncoder.mlmodelc`
+    /// (or `.mlpackage` / parent directory containing one) for dev/bench overrides.
+    public static let parakeetCoreMLPathEnvVar = "YOOZ_PARAKEET_COREML_PATH"
+
+    /// Compiled default Parakeet encoder backend policy.
+    ///
+    /// Under `.auto`, `"coreml_ane"` activates automatically wherever
+    /// `ParakeetEncoder.mlmodelc` is present while safely running `"mlx_gpu"`
+    /// on Macs where the Core ML bundle has not yet been distributed.
+    public static let defaultParakeetEncoderBackend: ParakeetEncoderBackend = .auto
+
+    /// Resolved Parakeet encoder backend for the current process environment.
+    /// Computed (not cached) so tests and harnesses can flip it via `setenv`/`unsetenv`.
+    public static var parakeetEncoderBackend: ParakeetEncoderBackend {
+        parakeetEncoderBackend(environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// Pure parser for `YOOZ_PARAKEET_ENCODER_BACKEND` (`auto|coreml|mlx`).
+    /// Trims whitespace, matches case-insensitively, and falls back to
+    /// `defaultParakeetEncoderBackend` on unset, empty, or unknown values.
+    public static func parakeetEncoderBackend(
+        environment: [String: String]
+    ) -> ParakeetEncoderBackend {
+        guard let raw = environment[parakeetEncoderBackendEnvVar]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !raw.isEmpty,
+            let parsed = ParakeetEncoderBackend(rawValue: raw)
+        else {
+            return defaultParakeetEncoderBackend
+        }
+        return parsed
+    }
+
+    /// Optional explicit Core ML Parakeet encoder path override from
+    /// `YOOZ_PARAKEET_COREML_PATH` (tilde-expanded). Returns `nil` when unset or blank.
+    public static var parakeetCoreMLPath: URL? {
+        parakeetCoreMLPath(environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// Pure parser for `YOOZ_PARAKEET_COREML_PATH`.
+    public static func parakeetCoreMLPath(
+        environment: [String: String]
+    ) -> URL? {
+        guard let raw = environment[parakeetCoreMLPathEnvVar]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !raw.isEmpty
+        else {
+            return nil
+        }
+        return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
     }
 }

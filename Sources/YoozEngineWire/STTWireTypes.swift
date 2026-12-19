@@ -121,6 +121,12 @@ public struct STTStatus: Codable, Sendable, Equatable {
     /// Human-readable error message when `state == .failed`. `nil`
     /// in every other state.
     public let lastError: String?
+    /// Active encoder backend for Parakeet/Conformer STT (ENG-601b):
+    /// `"coreml_ane"` when `CoreMLParakeetEncoder` is active for `.parakeet`,
+    /// `"mlx_gpu"` when MLX `Conformer` is active, or `nil` when unloaded /
+    /// not applicable. Omitted on encode when `nil` so legacy wire payloads
+    /// stay byte-identical.
+    public let encoderBackend: String?
 
     public init(
         loaded: Bool,
@@ -128,7 +134,8 @@ public struct STTStatus: Codable, Sendable, Equatable {
         streaming: Bool,
         progress: Double? = nil,
         state: LoadState? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        encoderBackend: String? = nil
     ) {
         self.loaded = loaded
         self.language = language
@@ -136,6 +143,22 @@ public struct STTStatus: Codable, Sendable, Equatable {
         self.progress = progress
         self.state = state
         self.lastError = lastError
+        self.encoderBackend = encoderBackend
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case loaded, language, streaming, progress, state, lastError, encoderBackend
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(loaded, forKey: .loaded)
+        try container.encodeIfPresent(language, forKey: .language)
+        try container.encode(streaming, forKey: .streaming)
+        try container.encodeIfPresent(progress, forKey: .progress)
+        try container.encodeIfPresent(state, forKey: .state)
+        try container.encodeIfPresent(lastError, forKey: .lastError)
+        try container.encodeIfPresent(encoderBackend, forKey: .encoderBackend)
     }
 }
 

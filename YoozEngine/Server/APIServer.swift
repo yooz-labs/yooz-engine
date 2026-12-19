@@ -2475,7 +2475,8 @@ final class APIServer: ObservableObject {
                     streaming: engine.isStreaming,
                     progress: progress,
                     state: stateValue,
-                    lastError: errorValue
+                    lastError: errorValue,
+                    encoderBackend: running ? engine.activeEncoderBackendLabel : nil
                 )
                 return try jsonResponse(payload)
                 #else
@@ -2571,7 +2572,8 @@ final class APIServer: ObservableObject {
                     streaming: false,
                     progress: nil,
                     state: .ready,
-                    lastError: nil
+                    lastError: nil,
+                    encoderBackend: sttEngine.activeEncoderBackendLabel
                 ))
             }
 

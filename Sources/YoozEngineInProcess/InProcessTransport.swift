@@ -1175,7 +1175,8 @@ public final class InProcessTransport: EngineTransport {
                 streaming: engine.isStreaming,
                 progress: loaded ? nil : (rawProgress > 0 && rawProgress < 1 ? rawProgress : nil),
                 state: LoadState(rawValue: resolvedState.rawValue),
-                lastError: loaded ? nil : engineError
+                lastError: loaded ? nil : engineError,
+                encoderBackend: loaded ? engine.activeEncoderBackendLabel : nil
             )
         }
         return try JSONEncoder().encode(status)
