@@ -145,4 +145,45 @@ final class TouchUpContextWireTests: XCTestCase {
         )
         XCTAssertFalse(data.isEmpty)
     }
+
+    func testTouchUpStructureFieldsForwardThroughInProcessTransportAndResponseMetadataDecodes() async throws {
+        let transport = InProcessTransport()
+        try await transport.connect()
+        let data = try await transport.post(
+            "/v1/touchup",
+            body: touchUpBody(
+                mode: "off",
+                vocabulary: nil,
+                appName: nil,
+                scenario: "email",
+                structureMode: "smart",
+                bulletStyle: "auto",
+                isPushToTalk: true,
+                enableLegacySpokenPunctuation: false
+            )
+        )
+        let offResponse = try JSONDecoder().decode(TouchUpResponse.self, from: data)
+        XCTAssertEqual(offResponse.mode, .off)
+        XCTAssertNil(offResponse.structureKind)
+        XCTAssertNil(offResponse.structureItemCount)
+        XCTAssertNil(offResponse.stage1Used)
+
+        let populated = TouchUpResponse(
+            result: "- Item one\n- Item two",
+            mode: .full,
+            processingTimeMs: 250,
+            modelUsed: "yooz-quality-v3",
+            warnings: nil,
+            structureKind: "bullet",
+            structureItemCount: 2,
+            stage1Used: true
+        )
+        let roundTripped = try JSONDecoder().decode(
+            TouchUpResponse.self,
+            from: JSONEncoder().encode(populated)
+        )
+        XCTAssertEqual(roundTripped.structureKind, "bullet")
+        XCTAssertEqual(roundTripped.structureItemCount, 2)
+        XCTAssertEqual(roundTripped.stage1Used, true)
+    }
 }

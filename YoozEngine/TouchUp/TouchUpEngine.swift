@@ -2084,11 +2084,6 @@ public actor TouchUpEngine {
             let touchUpAdapterId: String? = (targetType == .yoozQuality && adapters.contains("nava-touchup"))
                 ? "nava-touchup"
                 : nil
-            let outcome = try await targetBackend.prewarm(
-                systemPrompt: prompt,
-                workloadClass: workloadClass,
-                adapterId: touchUpAdapterId
-            )
             if targetType == .yoozQuality, adapters.contains("nava-structure") {
                 _ = try? await targetBackend.prewarm(
                     systemPrompt: YoozPrompts.navaStructure,
@@ -2096,6 +2091,11 @@ public actor TouchUpEngine {
                     adapterId: "nava-structure"
                 )
             }
+            let outcome = try await targetBackend.prewarm(
+                systemPrompt: prompt,
+                workloadClass: workloadClass,
+                adapterId: touchUpAdapterId
+            )
             return TouchUpPrewarmResponse(
                 status: outcome.wasHit ? .hit : .warmed,
                 tokenCount: outcome.tokenCount,
@@ -2151,11 +2151,6 @@ public actor TouchUpEngine {
         let touchUpAdapterId: String? = (modelType == .yoozQuality && adapters.contains("nava-touchup"))
             ? "nava-touchup"
             : nil
-        _ = try? await targetBackend.prewarm(
-            systemPrompt: pending.prompt,
-            workloadClass: pending.workloadClass,
-            adapterId: touchUpAdapterId
-        )
         if modelType == .yoozQuality, adapters.contains("nava-structure") {
             _ = try? await targetBackend.prewarm(
                 systemPrompt: YoozPrompts.navaStructure,
@@ -2163,6 +2158,11 @@ public actor TouchUpEngine {
                 adapterId: "nava-structure"
             )
         }
+        _ = try? await targetBackend.prewarm(
+            systemPrompt: pending.prompt,
+            workloadClass: pending.workloadClass,
+            adapterId: touchUpAdapterId
+        )
     }
 
     /// Process text through the currently active model. Used by the
@@ -2410,64 +2410,81 @@ public actor TouchUpEngine {
         let resolvedBulletStyle = BulletStyle(rawWireValue: bulletStyle)
         let resolvedPushToTalk = isPushToTalk ?? false
 
-        let stage0InputText = applyLegacyCommands ? TouchUpProcessor.applyCommands(text) : text
-        let decision = Stage0StructureGate.decide(
-            text: stage0InputText,
-            scenario: resolvedScenario,
-            mode: activeStructureMode,
-            isPushToTalk: resolvedPushToTalk
-        )
-
         var verifiedPlan: StructuredUtterancePlan?
         var stage1Used = false
 
-        switch decision {
-        case .skip:
-            verifiedPlan = nil
-        case .explicitSplit(let splitPlan):
-            if StructureLosslessGuard.verify(raw: stage0InputText, plan: splitPlan) {
-                verifiedPlan = splitPlan
-            } else {
+        // Gate Stage-0 / Stage-1 strictly on replacement-free requests and when
+        // legacy regex spoken punctuation is disabled (applyLegacyCommands == false).
+        if replacements.isEmpty && !applyLegacyCommands {
+            let decision = Stage0StructureGate.decide(
+                text: text,
+                scenario: resolvedScenario,
+                mode: activeStructureMode,
+                isPushToTalk: resolvedPushToTalk
+            )
+
+            switch decision {
+            case .skip:
                 verifiedPlan = nil
-            }
-        case .runStage1Model:
-            if hasNavaStructure {
-                let stage1UserPrompt = YoozPrompts.navaStructureUserMessage(
-                    scenario: resolvedScenario,
-                    transcript: stage0InputText
-                )
-                do {
-                    let rawStage1 = try await generateStage1WithTimeout(
-                        backend: targetModel,
-                        prompt: stage1UserPrompt,
-                        workloadClass: workloadClass,
-                        timeoutSeconds: EngineConfig.stage1StructureTimeoutSeconds()
+            case .explicitSplit(let splitPlan):
+                if StructureLosslessGuard.verify(raw: text, plan: splitPlan) {
+                    verifiedPlan = splitPlan
+                } else {
+                    verifiedPlan = nil
+                }
+            case .runStage1Model:
+                if hasNavaStructure {
+                    let stage1UserPrompt = YoozPrompts.navaStructureUserMessage(
+                        scenario: resolvedScenario,
+                        transcript: text
                     )
-                    if let parsedPlan = StructurePipeline.parseStructuredPlan(rawStage1) {
-                        stage1Used = true
-                        if parsedPlan.kind != .prose,
-                           StructureLosslessGuard.verify(raw: stage0InputText, plan: parsedPlan) {
-                            verifiedPlan = parsedPlan
+                    do {
+                        let rawStage1 = try await generateStage1WithTimeout(
+                            backend: targetModel,
+                            prompt: stage1UserPrompt,
+                            workloadClass: workloadClass,
+                            timeoutSeconds: EngineConfig.stage1StructureTimeoutSeconds()
+                        )
+                        if let parsedPlan = StructurePipeline.parseStructuredPlan(rawStage1) {
+                            stage1Used = true
+                            if parsedPlan.kind != .prose,
+                               StructureLosslessGuard.verify(raw: text, plan: parsedPlan) {
+                                verifiedPlan = parsedPlan
+                            } else {
+                                verifiedPlan = nil
+                            }
                         } else {
+                            logger.debug("Stage-1 returned unparsable output; failing open to prose")
                             verifiedPlan = nil
+                            stage1Used = false
                         }
-                    } else {
-                        logger.debug("Stage-1 returned unparsable output; failing open to prose")
+                    } catch is CancellationError {
+                        logger.debug("Stage-1 structure generation cancelled; failing open to skip")
+                        verifiedPlan = nil
+                        stage1Used = false
+                    } catch {
+                        logger.debug("Stage-1 structure generation fell back to skip: \(error.localizedDescription)")
                         verifiedPlan = nil
                         stage1Used = false
                     }
-                } catch is CancellationError {
-                    logger.debug("Stage-1 structure generation cancelled; failing open to skip")
+                } else {
                     verifiedPlan = nil
-                    stage1Used = false
-                } catch {
-                    logger.debug("Stage-1 structure generation fell back to skip: \(error.localizedDescription)")
-                    verifiedPlan = nil
-                    stage1Used = false
                 }
-            } else {
-                verifiedPlan = nil
             }
+        }
+
+        if Task.isCancelled {
+            let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+            return TouchUpProcessor.ProcessResult(
+                text: text,
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: latencyMs,
+                fallbackReason: "Generation cancelled",
+                structureKind: StructureKind.prose.rawValue,
+                structureItemCount: nil,
+                stage1Used: stage1Used
+            )
         }
 
         if let plan = verifiedPlan, plan.kind != .prose, replacements.isEmpty {
@@ -2519,6 +2536,10 @@ public actor TouchUpEngine {
                     scenario: resolvedScenario,
                     bulletStyle: resolvedBulletStyle
                 )
+                let renderedItemCount = polishedItems
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .count
                 let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
                 return TouchUpProcessor.ProcessResult(
                     text: rendered,
@@ -2527,13 +2548,13 @@ public actor TouchUpEngine {
                     latencyMs: latencyMs,
                     fallbackReason: fallbackReasonOverride,
                     structureKind: plan.kind.rawValue,
-                    structureItemCount: plan.items.count,
+                    structureItemCount: renderedItemCount > 0 ? renderedItemCount : nil,
                     stage1Used: stage1Used
                 )
             } catch is CancellationError {
                 let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
                 return TouchUpProcessor.ProcessResult(
-                    text: stage0InputText,
+                    text: text,
                     keepDecisions: [],
                     modelUsed: .fallbackRegex,
                     latencyMs: latencyMs,
@@ -2587,7 +2608,9 @@ public actor TouchUpEngine {
             postProcess: true,
             adapterId: adapterId
         )
-        return parseProofreadResponse(rawResponse, fallback: segment).text
+        let parsed = parseProofreadResponse(rawResponse, fallback: segment).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return parsed.isEmpty ? segment : parsed
     }
 
     private func generateStage1WithTimeout(

@@ -160,9 +160,9 @@ public enum LLMModelCatalog {
         adapters.filter { $0.baseModelID == baseModelID }
     }
 
-    /// One `ModelCacheDescriptor` per known LLM model.
+    /// One `ModelCacheDescriptor` per known LLM model and curated shared-base adapter.
     public static func cacheDescriptors() -> [ModelCacheDescriptor] {
-        LLMModelType.allCases.map { type in
+        let modelDescriptors = LLMModelType.allCases.map { type in
             ModelCacheDescriptor(
                 id: type.rawValue,
                 module: "llm",
@@ -178,5 +178,18 @@ public enum LLMModelCatalog {
                 huggingFaceID: type.huggingFaceID
             )
         }
+        let adapterDescriptors = adapters.map { adapter in
+            ModelCacheDescriptor(
+                id: adapter.id,
+                module: "llm",
+                hfRepoDirName: ModelCacheDescriptor.hubRepoDirName(
+                    forHuggingFaceID: adapter.huggingFaceID
+                ),
+                modelsDirSubdir: "adapters/\(adapter.id)",
+                isBundled: MLXLLMBackend.isAdapterBundled(adapter),
+                huggingFaceID: adapter.huggingFaceID
+            )
+        }
+        return modelDescriptors + adapterDescriptors
     }
 }

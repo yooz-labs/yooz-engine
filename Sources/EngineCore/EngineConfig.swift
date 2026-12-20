@@ -690,11 +690,12 @@ public enum EngineConfig {
         guard let raw = environment[stage1StructureTimeoutSecEnvVar]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             let parsed = Double(raw),
+            parsed.isFinite,
             parsed > 0
         else {
             return defaultStage1StructureTimeoutSeconds
         }
-        return parsed
+        return min(parsed, 60.0)
     }
 
     /// Macs with <= 18 GiB physical RAM use the constrained 16 GB Air residency tier.

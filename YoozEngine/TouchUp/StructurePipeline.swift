@@ -140,17 +140,17 @@ public enum StructurePipeline {
     private static func stripOptionalCodeFence(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("```"),
+              trimmed.hasSuffix("```"),
               let firstNewline = trimmed.firstIndex(of: "\n")
         else {
             return text
         }
         let afterOpen = trimmed.index(after: firstNewline)
-        guard let closeRange = trimmed.range(of: "```", options: .backwards),
-              closeRange.lowerBound > afterOpen
-        else {
+        let beforeClose = trimmed.index(trimmed.endIndex, offsetBy: -3)
+        guard beforeClose > afterOpen else {
             return text
         }
-        return String(trimmed[afterOpen..<closeRange.lowerBound])
+        return String(trimmed[afterOpen..<beforeClose])
     }
 }
 
@@ -442,6 +442,14 @@ public enum Stage0StructureGate {
         "half", "time", "quarter", "round", "floor", "hand",
     ]
 
+    private static let nonTriggerPrevForThirdFourthFifth: Set<String> = [
+        "a", "the", "one", "my", "our", "his", "her", "its", "their", "your", "every",
+    ]
+
+    private static let nonTriggerNextForHigherOrdinals: Set<String> = [
+        "party", "time", "quarter", "floor", "hand", "half", "base", "world", "gear", "avenue", "round",
+    ]
+
     private static let nonTriggerPrevForPeriod: Set<String> = [
         "grace", "time", "pay", "trial", "waiting", "test", "cooldown", "cooling",
     ]
@@ -517,6 +525,10 @@ public enum Stage0StructureGate {
                     if let prev, nonTriggerPrevForSecond.contains(prev) { continue }
                     if let next, nonTriggerNextForSecond.contains(next) { continue }
                 }
+                if word == "third" || word == "fourth" || word == "fifth" {
+                    if let prev, nonTriggerPrevForThirdFourthFifth.contains(prev) { continue }
+                    if let next, nonTriggerNextForHigherOrdinals.contains(next) { continue }
+                }
                 if word == "period", let prev, nonTriggerPrevForPeriod.contains(prev) {
                     continue
                 }
@@ -548,13 +560,14 @@ public enum Stage0StructureGate {
 public enum StructureLosslessGuard {
     private static let recognizedCueWords: Set<String> = {
         let rawWords = [
-            // English cues
+            // English cues (note: `"no"` is intentionally omitted from global cues and
+            // handled only in anchored `"no wait"` or `"no <1..20>"` list-prefix frames)
             "first", "second", "third", "fourth", "fifth",
             "bullet", "point", "points", "next", "item", "items",
             "new", "line", "paragraph", "period", "comma", "colon",
             "number", "make", "this", "these", "that", "a", "an", "the",
             "into", "as", "format", "turn", "list", "numbered", "bulleted",
-            "bullets", "actually", "no", "wait", "and", "then", "uh", "um",
+            "bullets", "actually", "wait", "and", "then", "uh", "um",
             "so", "okay",
             // Persian cues
             "اول", "دوم", "سوم", "چهارم", "خط", "پاراگراف", "جدید",
@@ -570,6 +583,19 @@ public enum StructureLosslessGuard {
         "number", "bullet", "item", "step", "point", "no",
         "شماره", "بولت", "نکته", "رقم", "نقطة",
     ].map(StructureTextTokenizer.normalizeToken))
+
+    private static let blockedPrecederAncestors: Set<String> = Set([
+        "order", "pr", "issue", "ticket", "room", "version", "page",
+        "port", "tracking", "serial", "account", "invoice", "case",
+        "phone", "model", "reference", "ref", "id",
+    ])
+
+    private static let blockedListDelimiterPredecessors: Set<String> = Set([
+        "or", "of", "at", "to", "in", "on", "for", "by", "from", "with",
+        "as", "is", "was", "are", "were", "equals", "take", "part",
+        "chapter", "phase", "version", "page", "figure", "table",
+        "section", "level", "tier",
+    ])
 
     private static let spokenCueNumbers: Set<String> = [
         "one", "two", "three", "four", "five",
@@ -625,11 +651,20 @@ public enum StructureLosslessGuard {
             }
         }
 
+        // Precompute cue-digit indices once so multi-item list continuations
+        // (e.g. "1. ... 2. ...") are tracked cleanly across tokens.
+        var cueDigitIndices = Set<Int>()
+        for idx in rawTokens.indices where isExplicitListCueDigit(
+            at: idx,
+            in: rawTokens,
+            priorCueDigits: cueDigitIndices
+        ) {
+            cueDigitIndices.insert(idx)
+        }
+
         // 2. 100% digit-sequence preservation (excluding stripped explicit list cue digits).
         var requiredDigitSequences: [String] = []
-        for (idx, token) in rawTokens.enumerated() {
-            let isCueDigit = isExplicitListCueDigit(at: idx, in: rawTokens)
-            guard !isCueDigit else { continue }
+        for (idx, token) in rawTokens.enumerated() where !cueDigitIndices.contains(idx) {
             requiredDigitSequences.append(contentsOf: token.digitSequences)
         }
 
@@ -658,8 +693,9 @@ public enum StructureLosslessGuard {
         var nonCueDropped = 0
         for (idx, token) in rawTokens.enumerated() {
             let isCue = recognizedCueWords.contains(token.normalized)
-                || isExplicitListCueDigit(at: idx, in: rawTokens)
+                || cueDigitIndices.contains(idx)
                 || isExplicitCueSpokenNumber(at: idx, in: rawTokens)
+                || isAnchoredNoCue(at: idx, in: rawTokens, cueDigitIndices: cueDigitIndices)
             guard !isCue else { continue }
             nonCueTotal += 1
             if !matchedRawIndices.contains(idx) {
@@ -680,16 +716,50 @@ public enum StructureLosslessGuard {
 
     private static func isExplicitListCueDigit(
         at index: Int,
-        in tokens: [StructureTextTokenizer.Token]
+        in tokens: [StructureTextTokenizer.Token],
+        priorCueDigits: Set<Int>
     ) -> Bool {
         let token = tokens[index]
-        guard token.isPureDigits else { return false }
+        guard token.isPureDigits,
+              token.normalized.count <= 2,
+              let value = Int(token.normalized),
+              (1...20).contains(value)
+        else {
+            return false
+        }
+
+        // Preceded by an explicit cue prefix ("number 1", "bullet 2", "item 3", ...)
         if index > 0 && cueDigitPreceders.contains(tokens[index - 1].normalized) {
-            return true
+            let preceder = tokens[index - 1]
+            if index >= 2 && blockedPrecederAncestors.contains(tokens[index - 2].normalized) {
+                return false
+            }
+            let hasPrecedingCueContext = preceder.startsAtClauseBoundary
+                || (index >= 2 && (recognizedCueWords.contains(tokens[index - 2].normalized)
+                    || priorCueDigits.contains(index - 2)
+                    || !priorCueDigits.isEmpty))
+            if hasPrecedingCueContext && !preceder.hasPrecedingOpeningParen {
+                return true
+            }
         }
-        if token.hasTrailingListDelimiter {
-            return true
+
+        // Trailing list delimiter ("1.", "2)", "1:") at utterance/clause boundary
+        // (never at end of input, never inside parens like "(or 2).", never after payload prepositions)
+        if token.hasTrailingListDelimiter,
+           index < tokens.count - 1,
+           !token.hasPrecedingOpeningParen {
+            if token.startsAtClauseBoundary {
+                return true
+            }
+            if index > 0 {
+                let prevNormalized = tokens[index - 1].normalized
+                let hasListContext = !priorCueDigits.isEmpty || recognizedCueWords.contains(prevNormalized)
+                if !blockedListDelimiterPredecessors.contains(prevNormalized) && hasListContext {
+                    return true
+                }
+            }
         }
+
         return false
     }
 
@@ -702,6 +772,20 @@ public enum StructureLosslessGuard {
             return false
         }
         return cueDigitPreceders.contains(tokens[index - 1].normalized)
+    }
+
+    private static func isAnchoredNoCue(
+        at index: Int,
+        in tokens: [StructureTextTokenizer.Token],
+        cueDigitIndices: Set<Int>
+    ) -> Bool {
+        guard tokens[index].normalized == "no", index + 1 < tokens.count else {
+            return false
+        }
+        if tokens[index + 1].normalized == "wait" {
+            return true
+        }
+        return cueDigitIndices.contains(index + 1)
     }
 }
 
@@ -829,16 +913,17 @@ enum StructureTextTokenizer {
         let digitSequences: [String]
         let isPureDigits: Bool
         let hasTrailingListDelimiter: Bool
+        let startsAtClauseBoundary: Bool
+        let hasPrecedingOpeningParen: Bool
     }
 
     private static let tokenRegex = try? NSRegularExpression(
-        pattern: #"[\p{L}\p{M}\p{N}]+(?:['’.\-][\p{L}\p{M}\p{N}]+)*"#,
+        pattern: #"[\p{L}\p{M}\p{N}\u200C\u200D]+(?:['’.\-][\p{L}\p{M}\p{N}\u200C\u200D]+)*"#,
         options: []
     )
-    private static let digitRunRegex = try? NSRegularExpression(
-        pattern: #"\d+"#,
-        options: []
-    )
+    private static let clauseBoundaryChars: Set<Character> = [
+        "\n", "\r", ".", "!", "?", ",", ";", ":", "،", "؛",
+    ]
 
     static func tokenizeWithContext(_ text: String) -> [Token] {
         guard let tokenRegex else { return [] }
@@ -865,29 +950,66 @@ enum StructureTextTokenizer {
                 }
             }
 
+            let (startsBoundary, hasOpenParen) = inspectBoundaryBefore(range.lowerBound, in: text)
+
             return Token(
                 lowercasedRaw: lower,
                 normalized: normalized,
                 digitSequences: digits,
                 isPureDigits: isPureDigits,
-                hasTrailingListDelimiter: hasDelimiter
+                hasTrailingListDelimiter: hasDelimiter,
+                startsAtClauseBoundary: startsBoundary,
+                hasPrecedingOpeningParen: hasOpenParen
             )
         }
+    }
+
+    private static func inspectBoundaryBefore(
+        _ index: String.Index,
+        in text: String
+    ) -> (startsBoundary: Bool, hasOpenParen: Bool) {
+        var cursor = index
+        var sawOpenParen = false
+        while cursor > text.startIndex {
+            let prev = text.index(before: cursor)
+            let ch = text[prev]
+            if ch == "(" {
+                sawOpenParen = true
+                cursor = prev
+                continue
+            }
+            if ch == " " || ch == "\t" {
+                cursor = prev
+                continue
+            }
+            if clauseBoundaryChars.contains(ch) {
+                return (true, sawOpenParen)
+            }
+            return (false, sawOpenParen)
+        }
+        return (true, sawOpenParen)
     }
 
     static func normalizeToken(_ token: String) -> String {
         var result = String.UnicodeScalarView()
         for scalar in token.lowercased().unicodeScalars {
-            // Strip combining marks (Arabic tashkeel / tanwin such as U+064B..U+065F).
-            if scalar.properties.generalCategory == .nonspacingMark {
+            // Strip combining marks (Arabic tashkeel / tanwin such as U+064B..U+065F)
+            // and zero-width non-joiner / joiner (U+200C / U+200D) so Persian words
+            // like "می‌خواهم" match consistently across ZWNJ normalization.
+            if scalar.properties.generalCategory == .nonspacingMark
+                || scalar.value == 0x200C
+                || scalar.value == 0x200D {
                 continue
             }
-            // Unify Arabic/Persian Kaf and Yeh variants for cross-locale normalization.
             switch scalar.value {
             case 0x064A: // ي -> ی
                 result.append(UnicodeScalar(0x06CC)!)
             case 0x0643: // ك -> ک
                 result.append(UnicodeScalar(0x06A9)!)
+            case 0x0660...0x0669: // Arabic-Indic digits ٠-٩ -> ASCII 0-9
+                result.append(UnicodeScalar(0x0030 + (scalar.value - 0x0660))!)
+            case 0x06F0...0x06F9: // Extended Arabic-Indic / Persian digits ۰-۹ -> ASCII 0-9
+                result.append(UnicodeScalar(0x0030 + (scalar.value - 0x06F0))!)
             default:
                 result.append(scalar)
             }
@@ -895,12 +1017,20 @@ enum StructureTextTokenizer {
         return String(result)
     }
 
-    private static func extractDigitSequences(from token: String) -> [String] {
-        guard let digitRunRegex else { return [] }
-        let range = NSRange(token.startIndex..., in: token)
-        return digitRunRegex.matches(in: token, range: range).compactMap { match in
-            guard let r = Range(match.range, in: token) else { return nil }
-            return String(token[r])
+    private static func extractDigitSequences(from normalizedToken: String) -> [String] {
+        var sequences: [String] = []
+        var current = ""
+        for scalar in normalizedToken.unicodeScalars {
+            if CharacterSet.decimalDigits.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                sequences.append(current)
+                current = ""
+            }
         }
+        if !current.isEmpty {
+            sequences.append(current)
+        }
+        return sequences
     }
 }

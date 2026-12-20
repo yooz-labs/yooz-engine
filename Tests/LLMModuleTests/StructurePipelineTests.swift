@@ -106,7 +106,7 @@ final class StructurePipelineTests: XCTestCase {
             ))
         )
 
-        // Clause-boundary "new line" splits cleanly
+        // Clause-boundary "new line" (EN/FA/AR) splits cleanly
         let clauseNewLine = Stage0StructureGate.decide(
             text: "Hey Alice, new line Please send the updated invoice.",
             scenario: "email",
@@ -121,6 +121,49 @@ final class StructurePipelineTests: XCTestCase {
                 items: ["Hey Alice", "Please send the updated invoice."],
                 tail: nil
             ))
+        )
+
+        let persianClauseLine = Stage0StructureGate.decide(
+            text: "بخش اول تمام شد خط جدید بخش دوم را شروع کن",
+            scenario: "email",
+            mode: .explicit,
+            isPushToTalk: true
+        )
+        XCTAssertEqual(
+            persianClauseLine,
+            .explicitSplit(StructuredUtterancePlan(
+                kind: .paragraphs,
+                lead: nil,
+                items: ["بخش اول تمام شد", "بخش دوم را شروع کن"],
+                tail: nil
+            ))
+        )
+
+        let arabicClauseLine = Stage0StructureGate.decide(
+            text: "انتهى الجزء الأول سطر جديد ابدأ الجزء الثاني",
+            scenario: "email",
+            mode: .explicit,
+            isPushToTalk: true
+        )
+        XCTAssertEqual(
+            arabicClauseLine,
+            .explicitSplit(StructuredUtterancePlan(
+                kind: .paragraphs,
+                lead: nil,
+                items: ["انتهى الجزء الأول", "ابدأ الجزء الثاني"],
+                tail: nil
+            ))
+        )
+
+        // Terminal skips even explicit paragraph cues
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "echo hello new paragraph echo world",
+                scenario: "terminal",
+                mode: .explicit,
+                isPushToTalk: true
+            ),
+            .skip
         )
 
         // Literal NP frames MUST NOT split
@@ -201,6 +244,7 @@ final class StructurePipelineTests: XCTestCase {
             "There is a grace period of thirty days before billing starts.",
             "The bullet train from Tokyo to Kyoto runs every ten minutes.",
             "At first I thought it was broken but it worked fine.",
+            "We need a third party audit before the fourth quarter ends.",
             "Short first second", // < 6 words
         ]
         for sample in proseCases {
@@ -245,8 +289,9 @@ final class StructurePipelineTests: XCTestCase {
         XCTAssertNil(StructurePipeline.parseStructuredPlan(#"{"kind":"numbered","items":["one","   "]}"#))
         XCTAssertNil(StructurePipeline.parseStructuredPlan(#"{"kind":"paragraphs","items":[]}"#))
 
-        // Reject non-JSON / trailing chatter
+        // Reject non-JSON / trailing chatter (including after closing code fence)
         XCTAssertNil(StructurePipeline.parseStructuredPlan(#"Here is JSON: {"kind":"prose"}"#))
+        XCTAssertNil(StructurePipeline.parseStructuredPlan("```json\n{\"kind\":\"prose\"}\n``` trailing chatter"))
         XCTAssertNil(StructurePipeline.parseStructuredPlan(#"["a","b"]"#))
     }
 
@@ -346,6 +391,96 @@ final class StructurePipelineTests: XCTestCase {
             items: ["alpha beta gamma delta epsilon", "zeta eta theta iota"]
         )
         XCTAssertFalse(StructureLosslessGuard.verify(raw: tenRaw, plan: ninePlan))
+
+        // Negation safety: "no" must never drop outside anchored "no wait" / "no <1..20>"
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "first there is no backup plan second ship it now",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["there is backup plan", "ship it now"]
+                )
+            ),
+            "Dropping negation 'no' must be rejected"
+        )
+        XCTAssertTrue(
+            StructureLosslessGuard.verify(
+                raw: "first ship no wait sixty units second notify team",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["ship sixty units", "notify team"]
+                )
+            )
+        )
+
+        // Small non-cue digits ("1 mg", "2 servers"), "(or 2).", "8080:", "500.", "order number 4521" must survive
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "first take 1 mg daily second restart 2 servers",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["take mg daily", "restart servers"]
+                )
+            )
+        )
+        XCTAssertTrue(
+            StructureLosslessGuard.verify(
+                raw: "bullet 1 take 1 mg daily bullet 2 restart 2 servers",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["take 1 mg daily", "restart 2 servers"]
+                )
+            )
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "First transfer 500. Second email Bob.",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["transfer", "email Bob."]
+                )
+            )
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "first check order number 4521 second check port 8080: third pick 1 (or 2).",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["check order number", "check port", "pick 1."]
+                )
+            )
+        )
+
+        // Persian/Arabic ZWNJ, ي/ك normalization, and Unicode digits ۵۰۰ / ٥٠٠
+        XCTAssertTrue(
+            StructureLosslessGuard.verify(
+                raw: "اول می\u{200C}خواهم كتاب را بخوانم دوم با يك دوست صحبت كنم",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["میخواهم کتاب را بخوانم", "با یک دوست صحبت کنم"]
+                )
+            )
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "اول ۵۰۰ تومان بفرست دوم به علی زنگ بزن",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["تومان بفرست", "به علی زنگ بزن"]
+                )
+            ),
+            "Dropped Persian digits ۵۰۰ must be rejected"
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "أولاً أرسل ٥٠٠ دولار ثانياً راسل علي",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["أرسل دولار", "راسل علي"]
+                )
+            ),
+            "Dropped Arabic digits ٥٠٠ must be rejected"
+        )
     }
 
     // MARK: - StructuredFormatRenderer
@@ -354,7 +489,7 @@ final class StructurePipelineTests: XCTestCase {
         let bulletPlan = StructuredUtterancePlan(
             kind: .bullet,
             lead: "Action items:",
-            items: ["- Buy milk.", "• Call Bob.", "1. Send report."],
+            items: ["- Buy milk.", "• Call Bob.", "- 1. Send report."],
             tail: "Thanks!"
         )
 
@@ -379,6 +514,17 @@ final class StructurePipelineTests: XCTestCase {
                 polishedItems: ["Buy milk.", "Call Bob."],
                 polishedTail: nil,
                 scenario: "email",
+                bulletStyle: .auto
+            ),
+            "• Buy milk.\n• Call Bob."
+        )
+        XCTAssertEqual(
+            StructuredFormatRenderer.render(
+                plan: bulletPlan,
+                polishedLead: nil,
+                polishedItems: ["Buy milk.", "Call Bob."],
+                polishedTail: nil,
+                scenario: "prose",
                 bulletStyle: .auto
             ),
             "• Buy milk.\n• Call Bob."
@@ -431,16 +577,17 @@ final class StructurePipelineTests: XCTestCase {
             "First paragraph.\n\nSecond paragraph."
         )
 
-        // Terminal ALWAYS flattens to single-line prose (never emits \n)
+        // Terminal ALWAYS flattens to single-line prose (never emits \n or \r)
         let terminalOut = StructuredFormatRenderer.render(
             plan: bulletPlan,
-            polishedLead: "Run these:\n",
-            polishedItems: ["git status", "swift test"],
+            polishedLead: "Run these:\r\n",
+            polishedItems: ["git status\r", "swift test"],
             polishedTail: "Done.",
             scenario: "terminal",
             bulletStyle: .markdown
         )
         XCTAssertFalse(terminalOut.contains("\n"))
+        XCTAssertFalse(terminalOut.contains("\r"))
         XCTAssertEqual(terminalOut, "Run these: git status swift test Done.")
     }
 
@@ -514,7 +661,7 @@ final class StructurePipelineTests: XCTestCase {
 
     // MARK: - Shared-Base 4-Bit Adapter Catalog & Resolution
 
-    func testAdapterCatalogAndQualityLoadPlanResolution() throws {
+    func testAdapterCatalogAndQualityLoadPlanResolution() async throws {
         let touchup = try XCTUnwrap(LLMModelCatalog.adapter(id: "nava-touchup"))
         XCTAssertEqual(touchup.baseModelID, "yooz-instruct-4b")
         XCTAssertEqual(touchup.huggingFaceID, "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B")
@@ -567,19 +714,82 @@ final class StructurePipelineTests: XCTestCase {
             .legacyFused(source: .localDirectory(legacySnapshot))
         )
 
-        // 4. Shared 4B base + nava-touchup (+ nava-structure) cached locally -> prefers sharedBase local
+        // 4. Shared 4B base cached locally while adapters missing + flag on -> reuses localBase
         let baseSnapshot = tempHub
             .appendingPathComponent("models--YoozLabs--Qwen3.5-4B-qat-lean-4bit-mlx/snapshots/main")
         try FileManager.default.createDirectory(at: baseSnapshot, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: baseSnapshot.appendingPathComponent("config.json"))
         try Data([1]).write(to: baseSnapshot.appendingPathComponent("model.safetensors"))
 
+        let cleanHubForBaseReuse = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quality-plan-base-reuse-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: cleanHubForBaseReuse, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cleanHubForBaseReuse) }
+        let reusedBaseSnap = cleanHubForBaseReuse
+            .appendingPathComponent("models--YoozLabs--Qwen3.5-4B-qat-lean-4bit-mlx/snapshots/main")
+        try FileManager.default.createDirectory(at: reusedBaseSnap, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: reusedBaseSnap.appendingPathComponent("config.json"))
+        try Data([1]).write(to: reusedBaseSnap.appendingPathComponent("model.safetensors"))
+
+        XCTAssertEqual(
+            MLXLLMBackend.resolveQualityLoadPlan(
+                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "1"],
+                hubCacheDirectory: cleanHubForBaseReuse
+            ),
+            .sharedBase(
+                base: .localDirectory(reusedBaseSnap),
+                touchUpAdapter: .huggingFace(id: "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B"),
+                structureAdapter: .huggingFace(id: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B")
+            )
+        )
+
+        // 5. Shared 4B base + nava-touchup cached locally (missing nava-structure):
+        //    - with flag ON -> isModelCached must be false (would still download structureAdapter)
+        //    - with flag OFF -> isModelCached must be true (runs touchup without structureAdapter)
         let touchUpSnapshot = tempHub
             .appendingPathComponent("models--YoozLabs--Yooz-Quality-v4-Adapter-Qwen3.5-4B/snapshots/main")
         try FileManager.default.createDirectory(at: touchUpSnapshot, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: touchUpSnapshot.appendingPathComponent("adapter_config.json"))
         try Data([1]).write(to: touchUpSnapshot.appendingPathComponent("adapters.safetensors"))
 
+        let touchUpOnlyHub = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quality-plan-touchup-only-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: touchUpOnlyHub, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: touchUpOnlyHub) }
+        let touchUpOnlyBase = touchUpOnlyHub
+            .appendingPathComponent("models--YoozLabs--Qwen3.5-4B-qat-lean-4bit-mlx/snapshots/main")
+        let touchUpOnlyAdapter = touchUpOnlyHub
+            .appendingPathComponent("models--YoozLabs--Yooz-Quality-v4-Adapter-Qwen3.5-4B/snapshots/main")
+        try FileManager.default.createDirectory(at: touchUpOnlyBase, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: touchUpOnlyBase.appendingPathComponent("config.json"))
+        try Data([1]).write(to: touchUpOnlyBase.appendingPathComponent("model.safetensors"))
+        try FileManager.default.createDirectory(at: touchUpOnlyAdapter, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: touchUpOnlyAdapter.appendingPathComponent("adapter_config.json"))
+        try Data([1]).write(to: touchUpOnlyAdapter.appendingPathComponent("adapters.safetensors"))
+
+        let savedHome = ProcessInfo.processInfo.environment["HF_HOME"]
+        let savedHub = ProcessInfo.processInfo.environment["HF_HUB_CACHE"]
+        let savedSharedFlag = ProcessInfo.processInfo.environment[EngineConfig.sharedQualityAdaptersEnabledEnvVar]
+        setenv("HF_HUB_CACHE", touchUpOnlyHub.path, 1)
+        unsetenv("HF_HOME")
+        defer {
+            if let savedHome { setenv("HF_HOME", savedHome, 1) } else { unsetenv("HF_HOME") }
+            if let savedHub { setenv("HF_HUB_CACHE", savedHub, 1) } else { unsetenv("HF_HUB_CACHE") }
+            if let savedSharedFlag {
+                setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, savedSharedFlag, 1)
+            } else {
+                unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
+            }
+        }
+        let qualityBackend = MLXLLMBackend.create(for: .yoozQuality)
+        setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, "1", 1)
+        let cachedWithFlagOn = await qualityBackend.isModelCached
+        XCTAssertFalse(cachedWithFlagOn)
+        unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
+        let cachedWithFlagOff = await qualityBackend.isModelCached
+        XCTAssertTrue(cachedWithFlagOff)
+
+        // 6. Shared 4B base + nava-touchup + nava-structure all cached locally -> prefers sharedBase local
         let structureSnapshot = tempHub
             .appendingPathComponent("models--YoozLabs--Nava-Structure-v1-Adapter-Qwen3.5-4B/snapshots/main")
         try FileManager.default.createDirectory(at: structureSnapshot, withIntermediateDirectories: true)
@@ -596,6 +806,37 @@ final class StructurePipelineTests: XCTestCase {
                 touchUpAdapter: .localDirectory(touchUpSnapshot),
                 structureAdapter: .localDirectory(structureSnapshot)
             )
+        )
+    }
+
+    func testStage1TimeoutSecondsClampingAndValidation() {
+        XCTAssertEqual(
+            EngineConfig.stage1StructureTimeoutSeconds(environment: [:]),
+            EngineConfig.defaultStage1StructureTimeoutSeconds
+        )
+        XCTAssertEqual(
+            EngineConfig.stage1StructureTimeoutSeconds(
+                environment: [EngineConfig.stage1StructureTimeoutSecEnvVar: "inf"]
+            ),
+            EngineConfig.defaultStage1StructureTimeoutSeconds
+        )
+        XCTAssertEqual(
+            EngineConfig.stage1StructureTimeoutSeconds(
+                environment: [EngineConfig.stage1StructureTimeoutSecEnvVar: "nan"]
+            ),
+            EngineConfig.defaultStage1StructureTimeoutSeconds
+        )
+        XCTAssertEqual(
+            EngineConfig.stage1StructureTimeoutSeconds(
+                environment: [EngineConfig.stage1StructureTimeoutSecEnvVar: "0"]
+            ),
+            EngineConfig.defaultStage1StructureTimeoutSeconds
+        )
+        XCTAssertEqual(
+            EngineConfig.stage1StructureTimeoutSeconds(
+                environment: [EngineConfig.stage1StructureTimeoutSecEnvVar: "999"]
+            ),
+            60.0
         )
     }
 
@@ -627,6 +868,7 @@ final class StructurePipelineTests: XCTestCase {
         var stage1Response: String = #"{"kind":"prose"}"#
         var stage1DelayNanoseconds: UInt64 = 0
         var stage1ShouldThrow = false
+        var touchUpOverrideResponse: String?
 
         init(modelType: LLMModelType, registeredAdapterIDs: [String]) {
             self.identifier = modelType.rawValue
@@ -638,6 +880,10 @@ final class StructurePipelineTests: XCTestCase {
             self.stage1Response = response
             self.stage1DelayNanoseconds = delayNanoseconds
             self.stage1ShouldThrow = shouldThrow
+        }
+
+        func setTouchUpOverride(_ response: String?) {
+            self.touchUpOverrideResponse = response
         }
 
         func load() async throws {}
@@ -704,6 +950,9 @@ final class StructurePipelineTests: XCTestCase {
                 }
                 return stage1Response
             }
+            if let override = touchUpOverrideResponse {
+                return override
+            }
             let escaped = prompt
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
@@ -729,14 +978,14 @@ final class StructurePipelineTests: XCTestCase {
         )
         _ = try await engine.setActiveModel(.yoozQuality, preload: true)
 
-        // 1. Dual prewarm warms BOTH nava-touchup and nava-structure
+        // 1. Dual prewarm warms nava-structure FIRST and nava-touchup LAST (so nava-touchup is MRU)
         let prewarmResp = await engine.prewarmPrefix(mode: .full, contextScenario: "email")
         XCTAssertEqual(prewarmResp.status, .warmed)
         let prewarms = await qualityStub.prewarmCalls
         XCTAssertEqual(prewarms.count, 2)
-        XCTAssertEqual(prewarms[0].adapterId, "nava-touchup")
-        XCTAssertEqual(prewarms[1].adapterId, "nava-structure")
-        XCTAssertEqual(prewarms[1].systemPrompt, YoozPrompts.navaStructure)
+        XCTAssertEqual(prewarms[0].adapterId, "nava-structure")
+        XCTAssertEqual(prewarms[0].systemPrompt, YoozPrompts.navaStructure)
+        XCTAssertEqual(prewarms[1].adapterId, "nava-touchup")
 
         // 2. Smart trigger on shared-base Quality runs Stage-1 + Stage-2A loop + Stage-3 render
         let rawTranscript = "Here is the update: first buy milk, second call Bob, thanks."
@@ -885,5 +1134,42 @@ final class StructurePipelineTests: XCTestCase {
         XCTAssertEqual(timeoutFallback.structureKind, "prose")
         XCTAssertEqual(timeoutFallback.stage1Used, false)
         XCTAssertEqual(timeoutFallback.text, "first check status second deploy build")
+
+        // 9. Stage-2A empty {"result": ""} falls back to raw segment rather than dropping item
+        await qualityStub.setStage1(
+            response: #"{"kind":"bullet","items":["check status","deploy build"]}"#,
+            delayNanoseconds: 0
+        )
+        await qualityStub.setTouchUpOverride(#"{"result":"   "}"#)
+        let emptySegmentFallback = await engine.processWithActiveModel(
+            text: "first check status second deploy build",
+            mode: .full,
+            contextScenario: "email",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertEqual(emptySegmentFallback.structureKind, "bullet")
+        XCTAssertEqual(emptySegmentFallback.structureItemCount, 2)
+        XCTAssertEqual(emptySegmentFallback.text, "- check status\n- deploy build")
+        await qualityStub.setTouchUpOverride(nil)
+
+        // 10. Non-empty replacements bypass Stage-0 / Stage-1 cleanly
+        let stage1CountBeforeReplacements = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        let withReplacements = await engine.processWithActiveModel(
+            text: "first check status new paragraph second deploy build",
+            mode: .full,
+            replacements: [(original: "state", replacement: "status")],
+            contextScenario: "email",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        let stage1CountAfterReplacements = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        XCTAssertEqual(stage1CountAfterReplacements, stage1CountBeforeReplacements)
+        XCTAssertEqual(withReplacements.structureKind, "prose")
+        XCTAssertEqual(withReplacements.stage1Used, false)
     }
 }
