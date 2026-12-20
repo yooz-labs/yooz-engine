@@ -67,15 +67,6 @@ struct CachedPromptKVSnapshot: HotKVSnapshotEntry {
         self.estimatedBytes = estimatedBytes ?? estimateLayerStatesBytes(layerStates)
         self.isVerifiedPreUser = isVerifiedPreUser
     }
-
-    func matches(modelId: String, promptSHA256: String, systemPrompt: String) -> Bool {
-        matches(
-            modelId: modelId,
-            adapterId: LoRAAdapterRegistry.vanillaAdapterID,
-            promptSHA256: promptSHA256,
-            systemPrompt: systemPrompt
-        )
-    }
 }
 
 /// Telemetry from the most recent `generate()` call (internal `@testable` seam for evals).
@@ -95,7 +86,7 @@ struct MLXGenerateMetrics: Sendable {
     let nonTrimmableLayerCount: Int
     let attentionOffsetsAfterPrefix: [Int]
     let firstLayerOffsetAfterGeneration: Int
-    let hasValidSnapshotAfterGenerate: Bool
+    var hasValidSnapshotAfterGenerate: Bool
 }
 
 /// Prepared prefix tokenization boundary computed from `[.system, .user("_")]` vs `.user("A")`.
@@ -654,9 +645,13 @@ actor MLXLLMBackend: LLMBackend {
         )
     }
 
+    private func isCurrentContainer(_ container: ModelContainer) -> Bool {
+        isLoaded && modelContainer === container
+    }
+
     /// Register and preload a BF16 LoRA adapter from `directory` (`adapter_config.json`
     /// + `adapters.safetensors`). If the model is already loaded, binds immediately
-    /// inside `container.perform`.
+    /// inside `container.perform` (transactionally rolled back on bind failure).
     func registerLoRAAdapter(
         id: String,
         directory: URL,
@@ -665,9 +660,32 @@ actor MLXLLMBackend: LLMBackend {
         try loraRegistry.registerAdapter(id: id, directory: directory, foldScale: foldScale)
         if isLoaded, let container = modelContainer {
             try await container.perform { context in
+                guard await self.isCurrentContainer(container) else { return }
                 try self.loraRegistry.bindAll(to: context.model)
             }
         }
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        promptKVCache.removeAll(forAdapterId: trimmed)
+    }
+
+    /// Unregister a previously registered LoRA adapter, disabling active layer handles
+    /// if it was active and purging its Hot-KV slots.
+    @discardableResult
+    func unregisterLoRAAdapter(id: String) async throws -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existed: Bool
+        if isLoaded, let container = modelContainer {
+            existed = try await container.perform { _ in
+                if await self.isCurrentContainer(container) {
+                    return try self.loraRegistry.unregisterAdapter(id: trimmed)
+                }
+                return try self.loraRegistry.unregisterAdapter(id: trimmed)
+            }
+        } else {
+            existed = try loraRegistry.unregisterAdapter(id: trimmed)
+        }
+        promptKVCache.removeAll(forAdapterId: trimmed)
+        return existed
     }
 
     /// Explicitly switch the active LoRA adapter (`"vanilla"` or a registered `adapterId`)
@@ -677,6 +695,9 @@ actor MLXLLMBackend: LLMBackend {
             throw LLMError.notLoaded
         }
         try await container.perform { context in
+            guard await self.isCurrentContainer(container) else {
+                throw LLMError.notLoaded
+            }
             try self.loraRegistry.activate(adapterId: adapterId, on: context.model, force: force)
         }
     }
@@ -936,7 +957,8 @@ actor MLXLLMBackend: LLMBackend {
         let snapshot: CachedPromptKVSnapshot?
         if let systemPrompt {
             let hash = EngineConfig.sha256Hex(systemPrompt)
-            snapshot = promptKVCache.lookup(
+            var copy = promptKVCache
+            snapshot = copy.lookup(
                 modelId: modelType.rawValue,
                 adapterId: adapterId,
                 promptSHA256: hash,
@@ -979,20 +1001,20 @@ actor MLXLLMBackend: LLMBackend {
     }
 
     /// Apply a snapshot update or invalidation from a completed `container.perform`.
+    /// Returns `true` when a non-nil snapshot was retained in `promptKVCache`.
+    @discardableResult
     func applySnapshotOutcome(
         snapshot: CachedPromptKVSnapshot?,
         shouldInvalidate: Bool,
         invalidatedKey: PromptKVSlotKey? = nil
-    ) {
+    ) -> Bool {
         if let snapshot {
             let wasEmpty = promptKVCache.isEmpty
-            let evicted = promptKVCache.insert(snapshot)
-            if wasEmpty {
+            let retained = promptKVCache.insert(snapshot)
+            if retained && wasEmpty {
                 logger.info("Cached system prompt KV (\(snapshot.tokenCount) tokens, adapter=\(snapshot.adapterId))")
             }
-            if !evicted.isEmpty {
-                logger.debug("Evicted \(evicted.count) Hot-KV LRU slot(s)")
-            }
+            return retained
         } else if shouldInvalidate {
             if let invalidatedKey {
                 _ = promptKVCache.invalidate(key: invalidatedKey)
@@ -1000,6 +1022,7 @@ actor MLXLLMBackend: LLMBackend {
                 promptKVCache.removeAll()
             }
         }
+        return false
     }
 
     func seedSnapshotForTesting(_ snapshot: CachedPromptKVSnapshot?) {
@@ -1108,12 +1131,17 @@ actor MLXLLMBackend: LLMBackend {
     func prewarmPrefix(
         systemPrompt: String,
         workloadClass: MLXWorkloadClass = .background,
-        adapterId: String = "vanilla"
+        adapterId: String? = nil
     ) async throws -> MLXPrewarmOutcome {
-        try await prewarm(
+        #if canImport(MLXLMCommon)
+        let resolvedAdapter = adapterId ?? loraRegistry.currentActiveAdapterID
+        #else
+        let resolvedAdapter = adapterId ?? "vanilla"
+        #endif
+        return try await prewarm(
             systemPrompt: systemPrompt,
             workloadClass: workloadClass,
-            adapterId: adapterId
+            adapterId: resolvedAdapter
         )
     }
 
@@ -1178,19 +1206,31 @@ actor MLXLLMBackend: LLMBackend {
             parameters: params
         )
         let snapshot: CachedPromptKVSnapshot? = try await container.perform { (context: ModelContext) in
+            guard await self.isCurrentContainer(container) else {
+                throw LLMError.notLoaded
+            }
+            let previousAdapter = self.loraRegistry.currentActiveAdapterID
             try self.loraRegistry.activate(adapterId: adapterId, on: context.model)
+            defer {
+                if previousAdapter != adapterId {
+                    try? self.loraRegistry.activate(adapterId: previousAdapter, on: context.model)
+                }
+            }
             let (_, snap) = Self.prefillPrefixAndSnapshot(spec: snapshotSpec, context: context)
             return snap
         }
 
+        var retainedTokenCount = 0
         if let snapshot, isLoaded, modelContainer === container {
-            _ = promptKVCache.insert(snapshot)
-            logger.info("Prewarmed system prompt KV (\(snapshot.tokenCount) tokens, adapter=\(adapterId))")
+            if promptKVCache.insert(snapshot) {
+                retainedTokenCount = snapshot.tokenCount
+                logger.info("Prewarmed system prompt KV (\(snapshot.tokenCount) tokens, adapter=\(adapterId))")
+            }
         }
 
         return MLXPrewarmOutcome(
             wasHit: false,
-            tokenCount: snapshot?.tokenCount ?? 0,
+            tokenCount: retainedTokenCount,
             promptSHA256: promptSHA256,
             elapsedMs: start.duration(to: .now).millisecondsDouble
         )
@@ -1323,6 +1363,9 @@ actor MLXLLMBackend: LLMBackend {
             phase = "generation"
 
             let result: GenerateResult = try await container.perform { (context: ModelContext) in
+                guard await self.isCurrentContainer(container) else {
+                    throw LLMError.notLoaded
+                }
                 let gpuStart = ContinuousClock.now
                 try self.loraRegistry.activate(adapterId: adapterId, on: context.model)
 
@@ -1353,50 +1396,69 @@ actor MLXLLMBackend: LLMBackend {
                 let nonTrimmableCount = cache.count - trimmableCount
                 let effectiveInput = resolution.usesFullPrompt ? fullInput : inputForModel
 
-                let stream = try MLXLMCommon.generate(
+                let iterator = try TokenIterator(
                     input: effectiveInput,
+                    model: context.model,
                     cache: cache,
-                    parameters: params,
-                    context: context
+                    parameters: params
+                )
+                let (stream, genTask) = MLXLMCommon.generateTask(
+                    promptTokenCount: effectiveInput.text.tokens.size,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: iterator
                 )
 
                 var text = ""
                 var stopReason: GenerateStopReason?
                 var completion: GenerateCompletionInfo?
                 var firstChunkInstant: ContinuousClock.Instant?
-                for await generation in stream {
-                    // Chunk-level yielding (engine#228): re-check the gate
-                    // between token batches so an in-flight background
-                    // generation pauses if an interactive workload becomes
-                    // active mid-generation, rather than only queuing at
-                    // submission time. Fast no-op path when no interactive
-                    // workload is active (the common case). `workStartedAt`
-                    // shares one aging budget across all this generation's
-                    // checkpoints — see `MLXAdmissionGate.checkpoint`.
-                    if workloadClass == .background {
-                        try await MLXAdmissionGate.shared.checkpoint(
-                            workStartedAt: admissionWorkStart
-                        )
-                    }
-                    // ml-explore `Generation.chunk` carries the decoded String.
-                    if case let .chunk(chunk) = generation {
-                        if firstChunkInstant == nil {
-                            firstChunkInstant = .now
+                try await withTaskCancellationHandler {
+                    do {
+                        for await generation in stream {
+                            // Chunk-level yielding (engine#228): re-check the gate
+                            // between token batches so an in-flight background
+                            // generation pauses if an interactive workload becomes
+                            // active mid-generation, rather than only queuing at
+                            // submission time. Fast no-op path when no interactive
+                            // workload is active (the common case). `workStartedAt`
+                            // shares one aging budget across all this generation's
+                            // checkpoints — see `MLXAdmissionGate.checkpoint`.
+                            if workloadClass == .background {
+                                try await MLXAdmissionGate.shared.checkpoint(
+                                    workStartedAt: admissionWorkStart
+                                )
+                            }
+                            // ml-explore `Generation.chunk` carries the decoded String.
+                            if case let .chunk(chunk) = generation {
+                                if firstChunkInstant == nil {
+                                    firstChunkInstant = .now
+                                }
+                                text += chunk
+                            } else if case let .info(completionInfo) = generation {
+                                // `.length` means the maxTokens cap was hit — a silent
+                                // truncation (possibly mid-JSON) if this went
+                                // unlogged (engine#279 review). `.stop`/`.cancelled`
+                                // are the expected, unremarkable paths.
+                                completion = completionInfo
+                                stopReason = completionInfo.stopReason
+                                if completionInfo.stopReason == .length {
+                                    let generated = completionInfo.generationTokenCount
+                                    let promptTokens = completionInfo.promptTokenCount
+                                    logger.warning("Generation hit maxTokens cap: \(generated)/\(promptTokens) tokens (cap=\(maxTokens))")
+                                }
+                            }
                         }
-                        text += chunk
-                    } else if case let .info(completionInfo) = generation {
-                        // `.length` means the maxTokens cap was hit — a silent
-                        // truncation (possibly mid-JSON) if this went
-                        // unlogged (engine#279 review). `.stop`/`.cancelled`
-                        // are the expected, unremarkable paths.
-                        completion = completionInfo
-                        stopReason = completionInfo.stopReason
-                        if completionInfo.stopReason == .length {
-                            let generated = completionInfo.generationTokenCount
-                            let promptTokens = completionInfo.promptTokenCount
-                            logger.warning("Generation hit maxTokens cap: \(generated)/\(promptTokens) tokens (cap=\(maxTokens))")
-                        }
+                        // Ensure the GPU generation task is quiescent before releasing `container.perform`.
+                        _ = await genTask.value
+                        try Task.checkCancellation()
+                    } catch {
+                        genTask.cancel()
+                        _ = await genTask.value
+                        throw error
                     }
+                } onCancel: {
+                    genTask.cancel()
                 }
 
                 let ttftMs = gpuStart.duration(to: firstChunkInstant ?? .now).millisecondsDouble
@@ -1422,7 +1484,7 @@ actor MLXLLMBackend: LLMBackend {
                     nonTrimmableLayerCount: nonTrimmableCount,
                     attentionOffsetsAfterPrefix: attentionOffsetsAfterPrefix,
                     firstLayerOffsetAfterGeneration: firstOffsetAfterGen,
-                    hasValidSnapshotAfterGenerate: capturedSnapshot != nil
+                    hasValidSnapshotAfterGenerate: false
                 )
 
                 // Never drop a valid pre-user snapshot just because MambaCache cannot be trimmed post-hoc.
@@ -1437,15 +1499,16 @@ actor MLXLLMBackend: LLMBackend {
             }
 
             lastStopReason = result.stopReason
-            lastGenerateMetrics = result.metrics
-
+            var finalMetrics = result.metrics
             if isLoaded, modelContainer === container {
-                applySnapshotOutcome(
+                let retained = applySnapshotOutcome(
                     snapshot: result.kvSnapshot,
                     shouldInvalidate: result.shouldInvalidateSnapshot,
                     invalidatedKey: result.invalidatedKey
                 )
+                finalMetrics.hasValidSnapshotAfterGenerate = retained
             }
+            lastGenerateMetrics = finalMetrics
 
             logger.debug("Generation complete, got \(result.text.count) chars in \(Int(totalStart.duration(to: .now).millisecondsDouble))ms")
             // `postProcess` is PROOFREADING salvage, and it is wrong for any
@@ -1474,6 +1537,9 @@ actor MLXLLMBackend: LLMBackend {
             // the snapshot never observed user tokens from this cancelled request.
             logger.debug("Generation cancelled during \(phase)")
             throw CancellationError()
+        } catch let error as LoRAAdapterRegistryError {
+            logger.warning("LoRA adapter error during \(phase): \(error.localizedDescription)")
+            throw error
         } catch {
             promptKVCache.removeAll()
             logger.error("Generation failed during \(phase): \(error.localizedDescription)")

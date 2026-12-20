@@ -799,6 +799,8 @@ targets:
       # clean build won't satisfy these via transitive framework re-export).
       - package: mlx-swift
         product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
 
@@ -850,6 +852,8 @@ targets:
       # already applies below for its own direct MLX/KVCache use.
       - package: mlx-swift
         product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
       - package: swift-huggingface
@@ -873,6 +877,8 @@ targets:
       # incremental relinks), so link the products explicitly.
       - package: mlx-swift
         product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
 

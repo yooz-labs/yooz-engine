@@ -4,7 +4,9 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import EngineCore
+import MLX
 import MLXLMCommon
+import MLXNN
 import XCTest
 @testable import LLMModule
 
@@ -139,9 +141,9 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
             tokenCount: 150,
             estimatedBytes: 55 * mib
         )
-        let evicted = cache.insert(extra)
-        XCTAssertEqual(evicted, [full.slotKey])
+        XCTAssertTrue(cache.insert(extra))
         XCTAssertEqual(cache.count, 3)
+        XCTAssertEqual(cache.orderedKeys, [standard.slotKey, stage1.slotKey, extra.slotKey])
         XCTAssertLessThanOrEqual(cache.totalBytes, 192 * mib)
 
         XCTAssertNotNil(cache.lookup(
@@ -174,17 +176,81 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
         XCTAssertEqual(cache.totalBytes, 180 * mib)
 
         // 180 + 80 = 260 > 192 -> must evict slotA (leaving 90 + 80 = 170 <= 192).
-        let evicted = cache.insert(slotC)
-        XCTAssertEqual(evicted, [slotA.slotKey])
+        XCTAssertTrue(cache.insert(slotC))
         XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.orderedKeys, [slotB.slotKey, slotC.slotKey])
         XCTAssertEqual(cache.totalBytes, 170 * mib)
 
         // Oversized entry > 192 MiB must be skipped without disturbing existing slots.
         let huge = makeEntry(adapterId: "vanilla", systemPrompt: "HUGE", estimatedBytes: 200 * mib)
-        let evictedByHuge = cache.insert(huge)
-        XCTAssertTrue(evictedByHuge.isEmpty)
+        XCTAssertFalse(cache.insert(huge))
         XCTAssertEqual(cache.count, 2)
         XCTAssertEqual(cache.totalBytes, 170 * mib)
+    }
+
+    func testKeyReplacementMultiSlotEvictionZeroLimitsAndRemoveUnverifiedAndByAdapterId() {
+        let mib = 1024 * 1024
+        var cache = HotKVSnapshotCache<MockSnapshotEntry>(
+            maxBytes: 100 * mib,
+            maxSlots: 5
+        )
+
+        let slotA = makeEntry(adapterId: "vanilla", systemPrompt: "A", estimatedBytes: 30 * mib)
+        let slotB = makeEntry(adapterId: "nava-touchup", systemPrompt: "B", estimatedBytes: 30 * mib)
+        let slotC = makeEntry(adapterId: "nava-touchup", systemPrompt: "C", estimatedBytes: 30 * mib)
+        XCTAssertTrue(cache.insert(slotA))
+        XCTAssertTrue(cache.insert(slotB))
+        XCTAssertTrue(cache.insert(slotC))
+        XCTAssertEqual(cache.totalBytes, 90 * mib)
+
+        // Key-replacement byte accounting: replace slotB (30 MiB) with 35 MiB same key.
+        let slotBUpdated = makeEntry(adapterId: "nava-touchup", systemPrompt: "B", estimatedBytes: 35 * mib)
+        XCTAssertTrue(cache.insert(slotBUpdated))
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertEqual(cache.totalBytes, 95 * mib)
+        XCTAssertEqual(cache.orderedKeys, [slotA.slotKey, slotC.slotKey, slotBUpdated.slotKey])
+
+        // Multi-entry eviction: inserting a 60 MiB entry requires evicting BOTH slotA (30) and slotC (30).
+        let big = makeEntry(adapterId: "vanilla", systemPrompt: "BIG", estimatedBytes: 60 * mib)
+        XCTAssertTrue(cache.insert(big))
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.totalBytes, 95 * mib)
+        XCTAssertEqual(cache.orderedKeys, [slotBUpdated.slotKey, big.slotKey])
+
+        // Replacing an existing key with an oversized entry returns false and keeps existing state.
+        let oversizedReplace = makeEntry(adapterId: "nava-touchup", systemPrompt: "B", estimatedBytes: 120 * mib)
+        XCTAssertFalse(cache.insert(oversizedReplace))
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.totalBytes, 95 * mib)
+
+        // removeAll(forAdapterId:) drops only that adapter's slots.
+        cache.removeAll(forAdapterId: "nava-touchup")
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.totalBytes, 60 * mib)
+        XCTAssertEqual(cache.orderedKeys, [big.slotKey])
+
+        // removeUnverified() purges only unverified entries.
+        let unverified = makeEntry(
+            adapterId: "nava-touchup",
+            systemPrompt: "UNVERIFIED",
+            estimatedBytes: 10 * mib,
+            isVerifiedPreUser: false
+        )
+        XCTAssertTrue(cache.insert(unverified))
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.totalBytes, 70 * mib)
+        cache.removeUnverified()
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.totalBytes, 60 * mib)
+        XCTAssertEqual(cache.orderedKeys, [big.slotKey])
+
+        // Zero limits reject inserts cleanly.
+        var zeroSlotCache = HotKVSnapshotCache<MockSnapshotEntry>(maxBytes: 100 * mib, maxSlots: 0)
+        XCTAssertFalse(zeroSlotCache.insert(slotA))
+        XCTAssertTrue(zeroSlotCache.isEmpty)
+        var zeroByteCache = HotKVSnapshotCache<MockSnapshotEntry>(maxBytes: 0, maxSlots: 3)
+        XCTAssertFalse(zeroByteCache.insert(slotA))
+        XCTAssertTrue(zeroByteCache.isEmpty)
     }
 
     func testPrefixTokenIDVerificationRejectsMismatchedPrefixTokens() {
@@ -273,6 +339,59 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
         let after = await backend.promptKVCacheStats()
         XCTAssertEqual(after.slotCount, 0)
         XCTAssertEqual(after.totalBytes, 0)
+    }
+
+    func testBackendUnregisterAdapterPurgesOnlyTargetAdapterHotKVSlotsAndOversizedOutcomeReturnsFalse() async throws {
+        let backend = MLXLLMBackend.create(for: .yoozInstruct4B)
+        let snapVanilla = CachedPromptKVSnapshot(
+            modelId: LLMModelType.yoozInstruct4B.rawValue,
+            adapterId: "vanilla",
+            systemPromptSHA256: EngineConfig.sha256Hex("stage1"),
+            systemPrompt: "stage1",
+            tokenCount: 16,
+            prefixTokenIDs: Array(0..<16),
+            layerStates: [],
+            estimatedBytes: 1024,
+            isVerifiedPreUser: true
+        )
+        let snapTouchup = CachedPromptKVSnapshot(
+            modelId: LLMModelType.yoozInstruct4B.rawValue,
+            adapterId: "nava-touchup",
+            systemPromptSHA256: EngineConfig.sha256Hex("full"),
+            systemPrompt: "full",
+            tokenCount: 24,
+            prefixTokenIDs: Array(0..<24),
+            layerStates: [],
+            estimatedBytes: 2048,
+            isVerifiedPreUser: true
+        )
+        let oversized = CachedPromptKVSnapshot(
+            modelId: LLMModelType.yoozInstruct4B.rawValue,
+            adapterId: "vanilla",
+            systemPromptSHA256: EngineConfig.sha256Hex("huge"),
+            systemPrompt: "huge",
+            tokenCount: 32,
+            prefixTokenIDs: Array(0..<32),
+            layerStates: [],
+            estimatedBytes: 300 * 1024 * 1024,
+            isVerifiedPreUser: true
+        )
+
+        let retainedVanilla = await backend.applySnapshotOutcome(snapshot: snapVanilla, shouldInvalidate: false)
+        let retainedTouchup = await backend.applySnapshotOutcome(snapshot: snapTouchup, shouldInvalidate: false)
+        let retainedHuge = await backend.applySnapshotOutcome(snapshot: oversized, shouldInvalidate: false)
+        XCTAssertTrue(retainedVanilla)
+        XCTAssertTrue(retainedTouchup)
+        XCTAssertFalse(retainedHuge)
+
+        _ = try await backend.unregisterLoRAAdapter(id: "nava-touchup")
+        let stats = await backend.promptKVCacheStats()
+        XCTAssertEqual(stats.slotCount, 1)
+        XCTAssertEqual(stats.totalBytes, 1024)
+        let hasVanilla = await backend.hasVerifiedPrefixSnapshot(for: "stage1", adapterId: "vanilla")
+        let hasTouchup = await backend.hasVerifiedPrefixSnapshot(for: "full", adapterId: "nava-touchup")
+        XCTAssertTrue(hasVanilla)
+        XCTAssertFalse(hasTouchup)
     }
 
     // MARK: - LoRAAdapterValidator & Registry CPU Tests
@@ -445,6 +564,297 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
             XCTAssertEqual(error as? LoRAAdapterRegistryError, .reservedAdapterID("vanilla"))
         }
         XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
+    }
+
+    func testValidatorRejectsNonFiniteScaleBadCountsUnsupportedDTypeAndOverflowingHeaders() throws {
+        // 1. Non-finite scale (JSON 1e39 fits in Double, overflows Float to .infinity or fails decode)
+        let infScaleDir = try writeSyntheticAdapterDir(
+            configJSON: [
+                "fine_tune_type": "lora",
+                "num_layers": 2,
+                "lora_parameters": ["rank": 2, "scale": 1e39],
+            ],
+            tensors: [
+                "layers.0.proj_a.lora_a": ("F32", [4, 2]),
+                "layers.0.proj_a.lora_b": ("F32", [2, 4]),
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: infScaleDir) }
+        XCTAssertThrowsError(try LoRAAdapterValidator.validateDirectory(at: infScaleDir)) { error in
+            if case LoRAAdapterRegistryError.invalidConfiguration = error {
+                return
+            }
+            if case DecodingError.dataCorrupted = error {
+                return
+            }
+            XCTFail("Expected invalidConfiguration or DecodingError.dataCorrupted, got \(error)")
+        }
+
+        // 2. num_layers <= 0
+        let zeroLayersDir = try writeSyntheticAdapterDir(
+            configJSON: [
+                "fine_tune_type": "lora",
+                "num_layers": 0,
+                "lora_parameters": ["rank": 2, "scale": 1.0],
+            ],
+            tensors: [
+                "layers.0.proj_a.lora_a": ("F32", [4, 2]),
+                "layers.0.proj_a.lora_b": ("F32", [2, 4]),
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: zeroLayersDir) }
+        XCTAssertThrowsError(try LoRAAdapterValidator.validateDirectory(at: zeroLayersDir)) { error in
+            guard case LoRAAdapterRegistryError.invalidConfiguration = error else {
+                return XCTFail("Expected invalidConfiguration, got \(error)")
+            }
+        }
+
+        // 3. Unsupported non-float safetensors dtype ("I32")
+        let badDTypeDir = try writeSyntheticAdapterDir(
+            configJSON: [
+                "fine_tune_type": "lora",
+                "num_layers": 1,
+                "lora_parameters": ["rank": 2, "scale": 1.0],
+            ],
+            tensors: [
+                "layers.0.proj_a.lora_a": ("I32", [4, 2]),
+                "layers.0.proj_a.lora_b": ("I32", [2, 4]),
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: badDTypeDir) }
+        XCTAssertThrowsError(try LoRAAdapterValidator.validateDirectory(at: badDTypeDir)) { error in
+            guard case LoRAAdapterRegistryError.invalidConfiguration = error else {
+                return XCTFail("Expected invalidConfiguration, got \(error)")
+            }
+        }
+
+        // 4. Overflowing / truncated safetensors headers (UInt64.max, Int.max - 2, 0, < 8 bytes)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("safetensors-edge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for (name, headerLen): (String, UInt64?) in [
+            ("u64max.safetensors", UInt64.max),
+            ("intmax_minus_2.safetensors", UInt64(Int.max) - 2),
+            ("zero.safetensors", 0),
+            ("short.safetensors", nil),
+        ] {
+            let fileURL = tempDir.appendingPathComponent(name)
+            var bytes = Data()
+            if let headerLen {
+                var le = headerLen.littleEndian
+                withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+                bytes.append(Data(repeating: 0x20, count: 16))
+            } else {
+                bytes.append(Data([1, 2, 3, 4]))
+            }
+            try bytes.write(to: fileURL)
+            XCTAssertThrowsError(
+                try LoRAAdapterValidator.inspectSafetensorsHeader(at: fileURL),
+                "Expected error for \(name)"
+            ) { error in
+                guard case LoRAAdapterRegistryError.invalidConfiguration = error else {
+                    return XCTFail("Expected invalidConfiguration for \(name), got \(error)")
+                }
+            }
+        }
+    }
+
+    // MARK: - CPU LoRAModel Tests (Wider->Narrower, Vanilla, Rollback, Active Re-Registration)
+
+    private final class TinyBlock: Module {
+        @ModuleInfo(key: "proj_a") var projA: Linear
+        @ModuleInfo(key: "proj_b") var projB: Linear
+
+        override init() {
+            self._projA.wrappedValue = Linear(
+                weight: MLXArray.eye(4, dtype: .float32),
+                bias: nil
+            )
+            self._projB.wrappedValue = Linear(
+                weight: MLXArray.eye(4, dtype: .float32),
+                bias: nil
+            )
+        }
+    }
+
+    private final class TinyLoRAModel: Module, LanguageModel, LoRAModel {
+        @ModuleInfo(key: "layers") var layers: [TinyBlock]
+
+        override init() {
+            self._layers.wrappedValue = [TinyBlock(), TinyBlock()]
+        }
+
+        var loraLayers: [Module] { layers }
+        var loraDefaultKeys: [String] { ["proj_a", "proj_b"] }
+
+        func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
+            .tokens(input.text)
+        }
+
+        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+            inputs
+        }
+
+        func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
+    }
+
+    private func writeRealCPUSafetensorsAdapterDir(
+        numLayers: Int = 2,
+        rank: Int = 2,
+        scale: Float = 1.0,
+        weights: [String: (a: MLXArray, b: MLXArray)]
+    ) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lora-cpu-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let configJSON: [String: Any] = [
+            "fine_tune_type": "lora",
+            "num_layers": numLayers,
+            "lora_parameters": ["rank": rank, "scale": scale],
+        ]
+        let configData = try JSONSerialization.data(withJSONObject: configJSON, options: [.prettyPrinted])
+        try configData.write(to: dir.appendingPathComponent("adapter_config.json"))
+
+        var flat: [String: MLXArray] = [:]
+        for (path, pair) in weights {
+            flat["\(path).lora_a"] = pair.a
+            flat["\(path).lora_b"] = pair.b
+        }
+        try MLX.save(arrays: flat, url: dir.appendingPathComponent("adapters.safetensors"))
+        return dir
+    }
+
+    func testWiderToNarrowerAndVanillaDeactivateUntouchedHandlesOnCPU() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = TinyLoRAModel()
+            let registry = LoRAAdapterRegistry()
+
+            let onesA = MLXArray.ones([4, 2], dtype: .bfloat16)
+            let onesB = MLXArray.ones([2, 4], dtype: .bfloat16)
+            let twosB = MLXArray.ones([2, 4], dtype: .bfloat16) * 2.0
+
+            let widerDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.0.proj_a": (onesA, onesB),
+                "layers.0.proj_b": (onesA, onesB),
+                "layers.1.proj_a": (onesA, onesB),
+                "layers.1.proj_b": (onesA, onesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: widerDir) }
+
+            let narrowerDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.1.proj_b": (onesA, twosB),
+            ])
+            defer { try? FileManager.default.removeItem(at: narrowerDir) }
+
+            try registry.registerAdapter(id: "wider", directory: widerDir)
+            try registry.registerAdapter(id: "narrower", directory: narrowerDir)
+            try registry.bindAll(to: model)
+            XCTAssertEqual(registry.cachedLoRALayerCount, 4)
+
+            let handlesByPath = Dictionary(uniqueKeysWithValues: model.loraLayerHandles())
+            let x = MLXArray.ones([1, 4], dtype: .float32)
+
+            // 1. Activate wider: all 4 handles enabled and produce base + LoRA output.
+            try registry.activate(adapterId: "wider", on: model)
+            XCTAssertEqual(registry.currentActiveAdapterID, "wider")
+            XCTAssertTrue(handlesByPath.values.allSatisfy(\.loraEnabled))
+            let widerProjAOut = model.layers[0].projA(x)
+            eval(widerProjAOut)
+            XCTAssertGreaterThan(widerProjAOut[0, 0].item(Float.self), 1.5)
+
+            // 2. Switch wider -> narrower: untouched handles MUST be disabled (`loraEnabled == false`).
+            try registry.activate(adapterId: "narrower", on: model)
+            XCTAssertEqual(registry.currentActiveAdapterID, "narrower")
+            XCTAssertFalse(handlesByPath["layers.0.proj_a"]!.loraEnabled)
+            XCTAssertFalse(handlesByPath["layers.0.proj_b"]!.loraEnabled)
+            XCTAssertFalse(handlesByPath["layers.1.proj_a"]!.loraEnabled)
+            XCTAssertTrue(handlesByPath["layers.1.proj_b"]!.loraEnabled)
+
+            let disabledProjAOut = model.layers[0].projA(x)
+            let enabledProjBOut = model.layers[1].projB(x)
+            eval(disabledProjAOut, enabledProjBOut)
+            XCTAssertEqual(disabledProjAOut[0, 0].item(Float.self), 1.0, accuracy: 1e-5)
+            XCTAssertGreaterThan(enabledProjBOut[0, 0].item(Float.self), 10.0)
+
+            // 3. Switch to vanilla: ALL handles disabled.
+            try registry.activate(adapterId: "vanilla", on: model)
+            XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
+            XCTAssertTrue(handlesByPath.values.allSatisfy { !$0.loraEnabled })
+            let vanillaProjBOut = model.layers[1].projB(x)
+            eval(vanillaProjBOut)
+            XCTAssertEqual(vanillaProjBOut[0, 0].item(Float.self), 1.0, accuracy: 1e-5)
+        }
+    }
+
+    func testTransactionalBindRollbackActiveReregistrationAndUnregisterOnCPU() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = TinyLoRAModel()
+            let registry = LoRAAdapterRegistry()
+
+            let onesA = MLXArray.ones([4, 2], dtype: .bfloat16)
+            let onesB = MLXArray.ones([2, 4], dtype: .bfloat16)
+            let threesB = MLXArray.ones([2, 4], dtype: .bfloat16) * 3.0
+
+            let goodV1Dir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.0.proj_a": (onesA, onesB),
+                "layers.1.proj_b": (onesA, onesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: goodV1Dir) }
+
+            let goodV2NarrowerDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.1.proj_b": (onesA, threesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: goodV2NarrowerDir) }
+
+            let badShapeDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.1.proj_b": (MLXArray.ones([9, 2], dtype: .bfloat16), onesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: badShapeDir) }
+
+            try registry.registerAdapter(id: "good", directory: goodV1Dir)
+            try registry.bindAll(to: model)
+            try registry.activate(adapterId: "good", on: model)
+            XCTAssertEqual(registry.currentActiveAdapterID, "good")
+
+            // 1. Registering a bad adapter and failing bindAll rolls back `"bad"` cleanly without wedging `"good"` or `"vanilla"`.
+            try registry.registerAdapter(id: "bad", directory: badShapeDir)
+            XCTAssertThrowsError(try registry.bindAll(to: model))
+            XCTAssertEqual(registry.registeredAdapterIDs, ["good"])
+            XCTAssertEqual(registry.currentActiveAdapterID, "good")
+            XCTAssertNoThrow(try registry.activate(adapterId: "vanilla", on: model))
+            XCTAssertNoThrow(try registry.activate(adapterId: "good", on: model))
+
+            // 2. Re-registering active `"good"` with a broken adapter rolls back to `"good"` v1 and keeps `"good"` active.
+            try registry.registerAdapter(id: "good", directory: badShapeDir)
+            XCTAssertThrowsError(try registry.bindAll(to: model))
+            XCTAssertEqual(registry.registeredAdapterIDs, ["good"])
+            XCTAssertEqual(registry.currentActiveAdapterID, "good")
+
+            // 3. Re-registering active `"good"` with valid narrower v2 invalidates active state, disables stale handles,
+            //    and applies v2 on next activate(force: false).
+            try registry.registerAdapter(id: "good", directory: goodV2NarrowerDir)
+            XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
+            try registry.bindAll(to: model)
+
+            let handlesByPath = Dictionary(uniqueKeysWithValues: model.loraLayerHandles())
+            XCTAssertTrue(handlesByPath.values.allSatisfy { !$0.loraEnabled })
+
+            try registry.activate(adapterId: "good", on: model, force: false)
+            XCTAssertEqual(registry.currentActiveAdapterID, "good")
+            XCTAssertFalse(handlesByPath["layers.0.proj_a"]!.loraEnabled)
+            XCTAssertTrue(handlesByPath["layers.1.proj_b"]!.loraEnabled)
+
+            // 4. Unregistering active `"good"` disables layer handles and resets activeAdapterID to `"vanilla"`.
+            let removed = try registry.unregisterAdapter(id: "good")
+            XCTAssertTrue(removed)
+            XCTAssertEqual(registry.registeredAdapterIDs, [])
+            XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
+            XCTAssertTrue(handlesByPath.values.allSatisfy { !$0.loraEnabled })
+            XCTAssertFalse(try registry.unregisterAdapter(id: "good"))
+        }
     }
 
     func testRealNavaTouchUpAdapterManifestOnDiskIfPresent() throws {

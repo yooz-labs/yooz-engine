@@ -150,12 +150,13 @@ struct HotKVSnapshotCache<Entry: HotKVSnapshotEntry> {
     }
 
     /// Insert or replace `entry`, evicting LRU entries as needed to satisfy both
-    /// `maxSlots` and `maxBytes`. If a single entry exceeds `maxBytes` or limits
-    /// are zero, it is not retained. Returns evicted keys in eviction order.
+    /// `maxSlots` and `maxBytes`. Returns `true` if `entry` was retained, or
+    /// `false` if `entry.estimatedBytes > maxBytes` or cache limits are zero (in
+    /// which case existing entries are left untouched).
     @discardableResult
-    mutating func insert(_ entry: Entry) -> [PromptKVSlotKey] {
+    mutating func insert(_ entry: Entry) -> Bool {
         guard maxSlots > 0, maxBytes > 0, entry.estimatedBytes <= maxBytes else {
-            return []
+            return false
         }
 
         let key = entry.slotKey
@@ -164,7 +165,6 @@ struct HotKVSnapshotCache<Entry: HotKVSnapshotEntry> {
             lruOrder.removeAll { $0 == key }
         }
 
-        var evicted: [PromptKVSlotKey] = []
         let incomingBytes = max(0, entry.estimatedBytes)
 
         while !lruOrder.isEmpty
@@ -172,14 +172,13 @@ struct HotKVSnapshotCache<Entry: HotKVSnapshotEntry> {
             let victimKey = lruOrder.removeFirst()
             if let victim = entries.removeValue(forKey: victimKey) {
                 totalBytes -= max(0, victim.estimatedBytes)
-                evicted.append(victimKey)
             }
         }
 
         entries[key] = entry
         lruOrder.append(key)
         totalBytes += incomingBytes
-        return evicted
+        return true
     }
 
     @discardableResult
@@ -194,6 +193,13 @@ struct HotKVSnapshotCache<Entry: HotKVSnapshotEntry> {
         entries.removeAll()
         lruOrder.removeAll()
         totalBytes = 0
+    }
+
+    mutating func removeAll(forAdapterId adapterId: String) {
+        let keysToRemove = entries.keys.filter { $0.adapterId == adapterId }
+        for key in keysToRemove {
+            _ = invalidate(key: key)
+        }
     }
 
     mutating func removeUnverified() {
