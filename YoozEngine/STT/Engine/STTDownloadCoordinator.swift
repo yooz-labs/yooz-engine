@@ -54,6 +54,12 @@ public actor STTDownloadCoordinator {
     /// download settles so a finished backend never reports "downloading".
     private var fractions: [STTBackendID: Double] = [:]
 
+    /// Last integer percentage published on `EngineEventBus` per backend.
+    /// Tracked separately from `fractions` so fine-grained byte chunks (e.g.
+    /// Qwen3-ASR's 64 KB reads) accumulate cleanly to the next 1% step instead
+    /// of being swallowed by comparing against the previous tiny chunk.
+    private var lastPublishedPercents: [STTBackendID: Int] = [:]
+
     private init() {}
 
     /// Fraction-completed per backend wire id for any download currently in
@@ -164,6 +170,7 @@ public actor STTDownloadCoordinator {
         task.cancel()
         tasks[backend] = nil
         fractions[backend] = nil
+        lastPublishedPercents[backend] = nil
     }
 
     // MARK: - Private
@@ -171,26 +178,24 @@ public actor STTDownloadCoordinator {
     private func clearTask(_ backend: STTBackendID) {
         tasks[backend] = nil
         fractions[backend] = nil
+        lastPublishedPercents[backend] = nil
     }
 
     private func setFraction(_ fraction: Double, for backend: STTBackendID) async {
-        // Publish on a 0.5% move or better; the STT fetchers report real
-        // per-file BYTE counts (unlike the LLM path's per-file-only
-        // granularity, engine#292), so this animates smoothly.
+        let clamped = min(max(fraction, 0.0), 1.0)
         let previous = fractions[backend] ?? -1
-        // Monotonic (PR #294 review): the Parakeet/FastConformer path must
-        // hand `STTModelHFDownloader.snapshot` a synchronous @MainActor
-        // closure, so each ~100ms sampling tick spawns its own unstructured
-        // Task into this actor — nothing orders them, and a stale smaller
-        // fraction landing after a larger one would publish a bar that walks
-        // backwards. Dropping a regressed sample costs nothing: the next tick
-        // carries the current value.
-        guard fraction >= previous else { return }
-        fractions[backend] = fraction
-        guard fraction > 0, fraction < 1, fraction - previous >= 0.005 else { return }
+        // Monotonic (PR #294 review): unstructured tasks spawned from sync
+        // progress callbacks can arrive out of order; drop regressed samples.
+        guard clamped >= previous else { return }
+        fractions[backend] = clamped
+        guard clamped > 0, clamped < 1 else { return }
+        let percent = Int((clamped * 100.0).rounded(.down))
+        let lastPublished = lastPublishedPercents[backend] ?? 0
+        guard percent > lastPublished else { return }
+        lastPublishedPercents[backend] = percent
         await EngineEventBus.shared.publish(EngineEvent(
             kind: .downloadProgress, module: Self.module,
-            modelId: backend.rawValue, progress: fraction
+            modelId: backend.rawValue, progress: clamped
         ))
     }
 

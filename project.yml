@@ -122,6 +122,8 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
     dependencies:
       - target: YoozEngineWire
+      - package: swift-huggingface
+        product: HuggingFace
 
   GrammarModule:
     type: framework
@@ -811,6 +813,8 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - package: swift-huggingface
+        product: HuggingFace
 
   GrammarModuleTests:
     type: bundle.unit-test
@@ -846,6 +850,8 @@ targets:
       # already applies below for its own direct MLX/KVCache use.
       - package: mlx-swift-lm
         product: MLXLMCommon
+      - package: swift-huggingface
+        product: HuggingFace
 
   InfiniteModuleTests:
     type: bundle.unit-test

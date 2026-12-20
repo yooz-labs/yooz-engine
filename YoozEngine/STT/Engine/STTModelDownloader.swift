@@ -530,7 +530,7 @@ public actor STTModelDownloader {
 
 /// Streams progress from `URLSession.download(for:)` to a Sendable
 /// handler. Kept non-actor and thread-safe via a serial lock so
-/// `URLSession`'s I/O-thread callbacks can drive the 5%-threshold
+/// `URLSession`'s I/O-thread callbacks can drive the 1%-threshold
 /// contract without an actor hop per chunk.
 private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let expectedSize: Int64
@@ -555,7 +555,7 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         let ratio = Double(totalBytesWritten) / Double(total)
         let pct = Int(ratio * 100)
         lock.lock()
-        let shouldReport = pct >= lastReportedPercent + 5
+        let shouldReport = pct >= lastReportedPercent + 1
         if shouldReport { lastReportedPercent = pct }
         lock.unlock()
         if shouldReport {

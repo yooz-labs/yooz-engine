@@ -1768,10 +1768,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         let snapshotURL = try await STTModelHFDownloader.snapshot(
             for: language,
             localFilesOnly: !allowFetch,
-            progress: { fraction in
-                Task { @MainActor in
-                    self.downloadProgress = fraction
-                }
+            progress: { @MainActor fraction in
+                self.downloadProgress = max(self.downloadProgress, min(max(fraction, 0.0), 1.0))
             }
         )
 

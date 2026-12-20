@@ -161,23 +161,15 @@ public actor GrammarEngine {
         }
 
         let resolvedCategories = resolveCategories(categories)
-        let corrected: String
-
-        if usePOS {
-            let tokens = tagger.tokenize(text)
-            corrected = correctGrammarFull(
-                tokens: tokens,
-                text: text,
-                language: .english,
-                categories: resolvedCategories
-            )
-        } else {
-            corrected = correctGrammarFullSimple(
-                text: text,
-                language: .english,
-                categories: resolvedCategories
-            )
-        }
+        let tokens = usePOS
+            ? tagger.tokenize(text)
+            : NLTaggerBridge.sanitizeTokens(tokenizeWithHeuristicPos(text: text))
+        let corrected = correctGrammarFull(
+            tokens: tokens,
+            text: text,
+            language: .english,
+            categories: resolvedCategories
+        )
 
         let corrections = text == corrected
             ? 0
@@ -220,22 +212,15 @@ public actor GrammarEngine {
         }
 
         let categories = categoriesForTier(tier)
-
-        if usePOS, tier != .free {
-            let tokens = tagger.tokenize(text)
-            return correctGrammarFull(
-                tokens: tokens,
-                text: text,
-                language: .english,
-                categories: categories
-            )
-        } else {
-            return correctGrammarFullSimple(
-                text: text,
-                language: .english,
-                categories: categories
-            )
-        }
+        let tokens = (usePOS && tier != .free)
+            ? tagger.tokenize(text)
+            : NLTaggerBridge.sanitizeTokens(tokenizeWithHeuristicPos(text: text))
+        return correctGrammarFull(
+            tokens: tokens,
+            text: text,
+            language: .english,
+            categories: categories
+        )
     }
 
     /// Map tier to rule categories.

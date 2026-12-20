@@ -132,7 +132,10 @@ let package = Package(
         // MARK: - Engine modules (in-process, epic #192)
         .target(
             name: "EngineCore",
-            dependencies: ["YoozEngineWire"],
+            dependencies: [
+                "YoozEngineWire",
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+            ],
             path: "Sources/EngineCore"
         ),
         .target(
@@ -262,7 +265,10 @@ let package = Package(
         // dependencies, only `@testable import EngineCore`.
         .testTarget(
             name: "EngineCoreTests",
-            dependencies: ["EngineCore"],
+            dependencies: [
+                "EngineCore",
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+            ],
             path: "Tests/EngineCoreTests"
         ),
         .testTarget(
@@ -282,6 +288,7 @@ let package = Package(
                 "EngineCore",
                 "YoozEngineWire",
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "HuggingFace", package: "swift-huggingface"),
             ],
             path: "Tests/LLMModuleTests"
         ),
