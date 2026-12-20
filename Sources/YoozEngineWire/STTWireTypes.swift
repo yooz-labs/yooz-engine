@@ -350,7 +350,42 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
     /// in; omitted on encode when `nil` so legacy wire payloads stay
     /// byte-identical. Absent or unknown values take the unbiased path.
     public let biasingIntent: String?
+    /// Optional atomic backend guard (e.g. `"parakeet"`, `"qwen3_asr_preview"`,
+    /// `"apple_stt"`). When non-nil, the server verifies the active backend
+    /// matches before running transcription and fails fast with HTTP 409
+    /// `backend_mismatch` on mismatch. Omitted on JSON encode when `nil` so
+    /// legacy wire payloads stay byte-identical.
+    public let expectedBackend: String?
 
+    /// 4-byte ASCII magic header (`"YPCM"`) identifying binary Float32 PCM
+    /// wire framing for `POST /v1/stt/batch`.
+    public static let binaryWireMagic: [UInt8] = [0x59, 0x50, 0x43, 0x4D]
+
+    /// Upper bound on the JSON metadata header size in binary wire frames
+    /// (guards against malformed/corrupted length prefixes).
+    private static let maxBinaryMetadataBytes = 1024 * 1024
+
+    public init(
+        samples: [Float],
+        language: String = "en",
+        mode: String = "normal",
+        aligned: Bool? = nil,
+        context: STTContext? = nil,
+        biasingIntent: String? = nil,
+        expectedBackend: String?
+    ) {
+        self.samples = samples
+        self.language = language
+        self.mode = mode
+        self.aligned = aligned
+        self.context = context
+        self.biasingIntent = biasingIntent
+        self.expectedBackend = expectedBackend
+    }
+
+    /// Source-compatible forwarding overload preserving the 6-argument
+    /// initializer signature for typed function references and callers that
+    /// omit `expectedBackend`.
     public init(
         samples: [Float],
         language: String = "en",
@@ -359,17 +394,20 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         context: STTContext? = nil,
         biasingIntent: String?
     ) {
-        self.samples = samples
-        self.language = language
-        self.mode = mode
-        self.aligned = aligned
-        self.context = context
-        self.biasingIntent = biasingIntent
+        self.init(
+            samples: samples,
+            language: language,
+            mode: mode,
+            aligned: aligned,
+            context: context,
+            biasingIntent: biasingIntent,
+            expectedBackend: nil
+        )
     }
 
     /// Source-compatible forwarding overload preserving the ENG-201
     /// 5-argument initializer signature for typed function references and
-    /// callers that omit `biasingIntent`.
+    /// callers that omit `biasingIntent` and `expectedBackend`.
     public init(
         samples: [Float],
         language: String = "en",
@@ -383,13 +421,14 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
             mode: mode,
             aligned: aligned,
             context: context,
-            biasingIntent: nil
+            biasingIntent: nil,
+            expectedBackend: nil
         )
     }
 
     /// Source-compatible forwarding overload preserving the pre-ENG-201
     /// initializer signature for typed function references and callers that
-    /// omit `context` and `biasingIntent`.
+    /// omit `context`, `biasingIntent`, and `expectedBackend`.
     public init(
         samples: [Float],
         language: String = "en",
@@ -402,12 +441,13 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
             mode: mode,
             aligned: aligned,
             context: nil,
-            biasingIntent: nil
+            biasingIntent: nil,
+            expectedBackend: nil
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case samples, language, mode, aligned, context, biasingIntent
+        case samples, language, mode, aligned, context, biasingIntent, expectedBackend
     }
 
     public init(from decoder: Decoder) throws {
@@ -418,6 +458,7 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         self.aligned = try container.decodeIfPresent(Bool.self, forKey: .aligned)
         self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
         self.biasingIntent = try container.decodeIfPresent(String.self, forKey: .biasingIntent)
+        self.expectedBackend = try container.decodeIfPresent(String.self, forKey: .expectedBackend)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -428,6 +469,227 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
         try container.encodeIfPresent(aligned, forKey: .aligned)
         try container.encodeIfPresent(context, forKey: .context)
         try container.encodeIfPresent(biasingIntent, forKey: .biasingIntent)
+        try container.encodeIfPresent(expectedBackend, forKey: .expectedBackend)
+    }
+
+    private struct BinaryWireMetadata: Codable {
+        let language: String
+        let mode: String
+        let aligned: Bool?
+        let context: STTContext?
+        let biasingIntent: String?
+        let expectedBackend: String?
+        let sampleCount: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case language, mode, aligned, context, biasingIntent, expectedBackend, sampleCount
+        }
+
+        init(
+            language: String,
+            mode: String,
+            aligned: Bool?,
+            context: STTContext?,
+            biasingIntent: String?,
+            expectedBackend: String?,
+            sampleCount: Int
+        ) {
+            self.language = language
+            self.mode = mode
+            self.aligned = aligned
+            self.context = context
+            self.biasingIntent = biasingIntent
+            self.expectedBackend = expectedBackend
+            self.sampleCount = sampleCount
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
+            self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "normal"
+            self.aligned = try container.decodeIfPresent(Bool.self, forKey: .aligned)
+            self.context = try container.decodeIfPresent(STTContext.self, forKey: .context)
+            self.biasingIntent = try container.decodeIfPresent(String.self, forKey: .biasingIntent)
+            self.expectedBackend = try container.decodeIfPresent(String.self, forKey: .expectedBackend)
+            self.sampleCount = try container.decode(Int.self, forKey: .sampleCount)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(language, forKey: .language)
+            try container.encode(mode, forKey: .mode)
+            try container.encodeIfPresent(aligned, forKey: .aligned)
+            try container.encodeIfPresent(context, forKey: .context)
+            try container.encodeIfPresent(biasingIntent, forKey: .biasingIntent)
+            try container.encodeIfPresent(expectedBackend, forKey: .expectedBackend)
+            try container.encode(sampleCount, forKey: .sampleCount)
+        }
+    }
+
+    /// Encode this request into the compact `"YPCM"` binary Float32 PCM wire
+    /// format:
+    /// `4-byte ASCII "YPCM"` + `4-byte LE UInt32 metadataLength`
+    /// + `UTF-8 JSON metadata` + `raw LE IEEE-754 Float32 PCM (sampleCount * 4 bytes)`.
+    public func encodeBinaryWire() throws -> Data {
+        let metadata = BinaryWireMetadata(
+            language: language,
+            mode: mode,
+            aligned: aligned,
+            context: context,
+            biasingIntent: biasingIntent,
+            expectedBackend: expectedBackend,
+            sampleCount: samples.count
+        )
+        let metadataBytes = try JSONEncoder().encode(metadata)
+        guard metadataBytes.count <= Self.maxBinaryMetadataBytes else {
+            throw EncodingError.invalidValue(
+                metadataBytes.count,
+                EncodingError.Context(
+                    codingPath: [],
+                    debugDescription: "YPCM metadata length \(metadataBytes.count) exceeds maximum \(Self.maxBinaryMetadataBytes)"
+                )
+            )
+        }
+
+        let (pcmByteCount, overflow) = samples.count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard !overflow else {
+            throw EncodingError.invalidValue(
+                samples.count,
+                EncodingError.Context(codingPath: [], debugDescription: "YPCM sampleCount overflow")
+            )
+        }
+
+        var output = Data()
+        output.reserveCapacity(8 + metadataBytes.count + pcmByteCount)
+        output.append(contentsOf: Self.binaryWireMagic)
+        var metaLengthLE = UInt32(metadataBytes.count).littleEndian
+        withUnsafeBytes(of: &metaLengthLE) { output.append(contentsOf: $0) }
+        output.append(metadataBytes)
+
+        if !samples.isEmpty {
+            #if _endian(little)
+            samples.withUnsafeBytes { raw in
+                output.append(contentsOf: raw)
+            }
+            #else
+            for sample in samples {
+                var bits = sample.bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { output.append(contentsOf: $0) }
+            }
+            #endif
+        }
+
+        return output
+    }
+
+    /// Decode either the `"YPCM"` binary Float32 PCM wire format or a legacy
+    /// UTF-8 JSON `BatchSTTRequest` payload.
+    public static func decodeWire(_ data: Data) throws -> BatchSTTRequest {
+        let start = data.startIndex
+        if data.count >= 4,
+           data[start] == binaryWireMagic[0],
+           data[data.index(start, offsetBy: 1)] == binaryWireMagic[1],
+           data[data.index(start, offsetBy: 2)] == binaryWireMagic[2],
+           data[data.index(start, offsetBy: 3)] == binaryWireMagic[3] {
+            guard data.count >= 8 else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: [],
+                        debugDescription: "Truncated YPCM header: expected at least 8 bytes, got \(data.count)"
+                    )
+                )
+            }
+
+            let b0 = UInt32(data[data.index(start, offsetBy: 4)])
+            let b1 = UInt32(data[data.index(start, offsetBy: 5)])
+            let b2 = UInt32(data[data.index(start, offsetBy: 6)])
+            let b3 = UInt32(data[data.index(start, offsetBy: 7)])
+            let rawMetaLength = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+            guard rawMetaLength > 0, rawMetaLength <= UInt32(maxBinaryMetadataBytes) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: [],
+                        debugDescription: "Invalid YPCM metadata length: \(rawMetaLength)"
+                    )
+                )
+            }
+            let metaLength = Int(rawMetaLength)
+            guard data.count - 8 >= metaLength else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: [],
+                        debugDescription: "Truncated YPCM metadata: expected \(metaLength) bytes, got \(data.count - 8)"
+                    )
+                )
+            }
+
+            let metaStart = data.index(start, offsetBy: 8)
+            let metaEnd = data.index(metaStart, offsetBy: metaLength)
+            let metadata = try JSONDecoder().decode(BinaryWireMetadata.self, from: data[metaStart..<metaEnd])
+
+            guard metadata.sampleCount >= 0 else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: [],
+                        debugDescription: "Negative YPCM sampleCount: \(metadata.sampleCount)"
+                    )
+                )
+            }
+
+            let (expectedPCMBytes, overflow) = metadata.sampleCount.multipliedReportingOverflow(
+                by: MemoryLayout<Float>.size
+            )
+            let remainingBytes = data.count - 8 - metaLength
+            guard !overflow, remainingBytes == expectedPCMBytes else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: [],
+                        debugDescription: "YPCM PCM byte count mismatch: expected \(expectedPCMBytes), got \(remainingBytes)"
+                    )
+                )
+            }
+
+            let samples: [Float]
+            if metadata.sampleCount == 0 {
+                samples = []
+            } else {
+                let pcmSlice = data[metaEnd..<data.endIndex]
+                #if _endian(little)
+                samples = [Float](unsafeUninitializedCapacity: metadata.sampleCount) { dest, initializedCount in
+                    pcmSlice.withUnsafeBytes { raw in
+                        UnsafeMutableRawBufferPointer(dest).copyBytes(from: raw)
+                    }
+                    initializedCount = metadata.sampleCount
+                }
+                #else
+                var decoded: [Float] = []
+                decoded.reserveCapacity(metadata.sampleCount)
+                var cursor = pcmSlice.startIndex
+                for _ in 0..<metadata.sampleCount {
+                    let f0 = UInt32(pcmSlice[cursor])
+                    let f1 = UInt32(pcmSlice[pcmSlice.index(cursor, offsetBy: 1)])
+                    let f2 = UInt32(pcmSlice[pcmSlice.index(cursor, offsetBy: 2)])
+                    let f3 = UInt32(pcmSlice[pcmSlice.index(cursor, offsetBy: 3)])
+                    decoded.append(Float(bitPattern: f0 | (f1 << 8) | (f2 << 16) | (f3 << 24)))
+                    cursor = pcmSlice.index(cursor, offsetBy: 4)
+                }
+                samples = decoded
+                #endif
+            }
+
+            return BatchSTTRequest(
+                samples: samples,
+                language: metadata.language,
+                mode: metadata.mode,
+                aligned: metadata.aligned,
+                context: metadata.context,
+                biasingIntent: metadata.biasingIntent,
+                expectedBackend: metadata.expectedBackend
+            )
+        }
+
+        return try JSONDecoder().decode(BatchSTTRequest.self, from: data)
     }
 }
 

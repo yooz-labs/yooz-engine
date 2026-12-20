@@ -588,3 +588,114 @@ public struct ParakeetBiasingAutomaton: Sendable {
         )
     }
 }
+
+/// Thread-safe bounded LRU cache of compiled `ParakeetBiasingAutomaton`
+/// instances keyed by normalized hotwords, biasing automaton config parameters,
+/// and tokenizer vocabulary fingerprint.
+///
+/// Repeated PTT dictations with the same Memory vocabulary skip rebuilding
+/// the Aho-Corasick trie and per-state continuation tables on every request.
+public final class ParakeetBiasingAutomatonCache: @unchecked Sendable {
+    public static let shared = ParakeetBiasingAutomatonCache(maxEntries: 8)
+
+    private struct CacheKey: Hashable {
+        let normalizedHotwords: [String]
+        let vocabularyFingerprint: Data
+        let maxHotwords: Int
+        let includeNaturalCaseVariants: Bool
+        let minHotwordChars: Int
+        let completionLambdaBits: UInt32
+        let potentialBetaBits: UInt32
+        let maxPotentialDepth: Int
+    }
+
+    private let maxEntries: Int
+    private let lock = NSLock()
+    private var entries: [CacheKey: ParakeetBiasingAutomaton] = [:]
+    private var lruOrder: [CacheKey] = []
+    private var _hitCount: Int = 0
+    private var _missCount: Int = 0
+
+    public init(maxEntries: Int = 8) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    public var hitCount: Int {
+        lock.withLock { _hitCount }
+    }
+
+    public var missCount: Int {
+        lock.withLock { _missCount }
+    }
+
+    public var count: Int {
+        lock.withLock { entries.count }
+    }
+
+    public func clear() {
+        lock.withLock {
+            entries.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
+            _hitCount = 0
+            _missCount = 0
+        }
+    }
+
+    public func automaton(
+        hotwords: [String],
+        tokenizer: Tokenizer,
+        config: ParakeetBiasingConfig
+    ) -> ParakeetBiasingAutomaton {
+        let normalizedHotwords = hotwords.compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.count >= config.minHotwordChars ? trimmed : nil
+        }
+        let key = CacheKey(
+            normalizedHotwords: normalizedHotwords,
+            vocabularyFingerprint: tokenizer.vocabularyFingerprint,
+            maxHotwords: config.maxHotwords,
+            includeNaturalCaseVariants: config.includeNaturalCaseVariants,
+            minHotwordChars: config.minHotwordChars,
+            completionLambdaBits: config.completionLambda.bitPattern,
+            potentialBetaBits: config.potentialBeta.bitPattern,
+            maxPotentialDepth: config.maxPotentialDepth
+        )
+
+        lock.lock()
+        if let cached = entries[key] {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+            lruOrder.append(key)
+            _hitCount += 1
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let built = ParakeetBiasingAutomaton(
+            hotwords: normalizedHotwords,
+            tokenizer: tokenizer,
+            config: config
+        )
+
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = entries[key] {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+            lruOrder.append(key)
+            _hitCount += 1
+            return existing
+        }
+        _missCount += 1
+        entries[key] = built
+        lruOrder.append(key)
+        while lruOrder.count > maxEntries {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        return built
+    }
+}

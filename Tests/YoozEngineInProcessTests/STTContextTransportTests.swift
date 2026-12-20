@@ -249,6 +249,70 @@ final class STTContextTransportTests: XCTestCase {
         }
     }
 
+    func testBatchSTTBinaryWireAndExpectedBackendMatchOr409Mismatch() async throws {
+        await YoozSTTEngine.shared.setBackend(.parakeet)
+        let observer = BatchObserver()
+        let runnerInvocations = LogCollector()
+        let transport = InProcessTransport(
+            batchContextObserver: { args in
+                await observer.record(args)
+            },
+            batchRunner: { args in
+                runnerInvocations.append("ran:\(args.samples.count)")
+                return SDKTranscriptionResult(
+                    text: "bin-\(args.samples.count)",
+                    finalized: "bin-\(args.samples.count)",
+                    draft: "",
+                    language: args.languageCode,
+                    tokens: nil
+                )
+            }
+        )
+        let client = YoozEngineClient(transport: transport)
+        let samples: [Float] = [0.1, -0.2, 0.3, -0.4]
+
+        // 1. Matching expectedBackend over YPCM binary wire succeeds.
+        let matched = try await client.stt.transcribeBinary(
+            audioSamples: samples,
+            language: .english,
+            mode: .normal,
+            context: STTContext(hotwords: ["Parakeet"], sessionGeneration: 3),
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+            expectedBackend: "parakeet"
+        )
+        XCTAssertEqual(matched.text, "bin-4")
+        XCTAssertEqual(runnerInvocations.snapshot(), ["ran:4"])
+
+        // 2. Mismatched expectedBackend fails fast with 409 backend_mismatch
+        //    and never invokes batchRunner.
+        do {
+            _ = try await client.stt.transcribeBinary(
+                audioSamples: samples,
+                language: .english,
+                mode: .normal,
+                expectedBackend: "apple_stt"
+            )
+            XCTFail("Expected 409 backend_mismatch")
+        } catch let error as YoozEngineError {
+            guard case .serverError(let status, let code, _) = error else {
+                return XCTFail("Expected serverError 409, got \(error)")
+            }
+            XCTAssertEqual(status, 409)
+            XCTAssertEqual(code, "backend_mismatch")
+        }
+        XCTAssertEqual(
+            runnerInvocations.snapshot(),
+            ["ran:4"],
+            "backend_mismatch must fail fast before running transcription"
+        )
+
+        let observed = await observer.calls
+        XCTAssertEqual(observed.count, 2)
+        XCTAssertEqual(observed[0].samples, samples)
+        XCTAssertEqual(observed[0].expectedBackend, "parakeet")
+        XCTAssertEqual(observed[1].expectedBackend, "apple_stt")
+    }
+
     // MARK: - Prewarmed-stream binding & multi-session isolation (InProcess)
 
     func testPrewarmedStreamResetBindsFreshContextFlushesStalePartialsAndZeroBleeds() async throws {

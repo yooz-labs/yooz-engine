@@ -156,6 +156,14 @@ actor MLXLLMBackend: LLMBackend {
 
     private let bundleIdentifier: String
 
+    /// Coalesces concurrent `load()` calls across actor suspension points so
+    /// two callers never race `loadModelContainer(...)` or double-register
+    /// `.touchUp` in `MLXResidency.shared`. Waiter IDs ensure caller task
+    /// cancellation forwards to `inFlightLoadTask` once no active waiters remain.
+    private var inFlightLoadTask: Task<Void, Error>?
+    private var inFlightLoadID: UInt64 = 0
+    private var inFlightLoadWaiterIDs: Set<UUID> = []
+
     #if canImport(MLXLMCommon)
     private var modelContainer: ModelContainer?
 
@@ -311,6 +319,64 @@ actor MLXLLMBackend: LLMBackend {
 
     func load() async throws {
         guard !isLoaded else { return }
+        try Task.checkCancellation()
+
+        let task: Task<Void, Error>
+        let loadID: UInt64
+        if let existing = inFlightLoadTask {
+            task = existing
+            loadID = inFlightLoadID
+        } else {
+            inFlightLoadID &+= 1
+            let newID = inFlightLoadID
+            inFlightLoadWaiterIDs.removeAll()
+            let newTask = Task { [self] in
+                do {
+                    try await self.performLoad()
+                    self.clearInFlightLoad(id: newID)
+                } catch {
+                    self.clearInFlightLoad(id: newID)
+                    throw error
+                }
+            }
+            inFlightLoadTask = newTask
+            task = newTask
+            loadID = newID
+        }
+
+        let waiterID = UUID()
+        inFlightLoadWaiterIDs.insert(waiterID)
+        defer { removeLoadWaiter(waiterID, for: loadID) }
+
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.cancelLoadWaiter(waiterID, for: loadID) }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func clearInFlightLoad(id: UInt64) {
+        guard inFlightLoadID == id else { return }
+        inFlightLoadTask = nil
+        inFlightLoadWaiterIDs.removeAll()
+    }
+
+    private func removeLoadWaiter(_ waiterID: UUID, for loadID: UInt64) {
+        guard inFlightLoadID == loadID else { return }
+        inFlightLoadWaiterIDs.remove(waiterID)
+    }
+
+    private func cancelLoadWaiter(_ waiterID: UUID, for loadID: UInt64) {
+        guard inFlightLoadID == loadID else { return }
+        inFlightLoadWaiterIDs.remove(waiterID)
+        if inFlightLoadWaiterIDs.isEmpty {
+            inFlightLoadTask?.cancel()
+        }
+    }
+
+    private func performLoad() async throws {
+        guard !isLoaded else { return }
 
         // Keep the hosting process alive for the whole download+load
         // (engine#286): in the nested-XPC packaging, launchd idle-exits the
@@ -367,7 +433,7 @@ actor MLXLLMBackend: LLMBackend {
             // For a `.directory` configuration the downloader is bypassed; for an
             // `.id` configuration first-run downloads stream into
             // `~/.cache/huggingface/hub/` and cached snapshots reuse that layout.
-            modelContainer = try await loadModelContainer(
+            let loadedContainer = try await loadModelContainer(
                 from: #hubDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: configuration,
@@ -390,6 +456,13 @@ actor MLXLLMBackend: LLMBackend {
                 }
             )
 
+            try Task.checkCancellation()
+            if modelContainer != nil || isLoaded {
+                applyResidency(MLXResidency.shared.unregister(.touchUp))
+                return
+            }
+
+            modelContainer = loadedContainer
             isLoaded = true
             // A bundled (`.directory`) load never fires the HF progress handler,
             // so pin progress to 1.0 on success — otherwise a consumer that gates
@@ -420,6 +493,9 @@ actor MLXLLMBackend: LLMBackend {
                     )
                 }
             }
+        } catch is CancellationError {
+            applyResidency(MLXResidency.shared.unregister(.touchUp))
+            throw CancellationError()
         } catch let error as LLMError {
             // Roll back the registration above: no model became resident, so
             // balance `register(.touchUp)` to keep the resident set (and the
@@ -441,6 +517,9 @@ actor MLXLLMBackend: LLMBackend {
     }
 
     func unload() {
+        inFlightLoadTask?.cancel()
+        inFlightLoadTask = nil
+        inFlightLoadWaiterIDs.removeAll()
         let wasLoaded = isLoaded
         #if canImport(MLXLMCommon)
         modelContainer = nil

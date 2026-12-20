@@ -99,7 +99,7 @@ public actor TouchUpEngine {
     private var qualityInUseCount: Int = 0
     private var qualityIdleUnloadTask: Task<Void, Never>?
     private var qualityUnloadedForGovernor: Bool = false
-    private var pendingQualityPrewarm: (prompt: String, workloadClass: MLXWorkloadClass)?
+    private var pendingPrewarm: [LLMModelType: (prompt: String, workloadClass: MLXWorkloadClass)] = [:]
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     /// The Apple Intelligence backend (Foundation Models, macOS 26+)
@@ -244,6 +244,20 @@ public actor TouchUpEngine {
             touchQualityActivity()
         }
         logger.info("\(modelType.rawValue, privacy: .public) model loaded on demand")
+    }
+
+    /// Coalesced, bounded load through `enqueueLoad(_:)` so concurrent
+    /// callers (e.g., `prewarmPrefix` background reload + incoming `process()`
+    /// or `generate()`) share one in-flight load rather than racing parallel
+    /// `backend.load()` calls.
+    private func loadCoalesced(_ modelType: LLMModelType) async throws {
+        let model = backend(for: modelType)
+        guard await !model.isLoaded else { return }
+        let task = enqueueLoad(modelType)
+        try await awaitLoadTask(
+            task,
+            deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+        )
     }
 
     private func applyQualityResidencyCap(loaded: Bool) {
@@ -396,11 +410,11 @@ public actor TouchUpEngine {
     public func preload(loadQuality: Bool = false) async throws {
         logger.info("Preloading TouchUpEngine...")
 
-        try await ensureLoaded(.yoozLight)
+        try await loadCoalesced(.yoozLight)
         logger.info("Yooz-Light model loaded")
 
         if loadQuality {
-            try await ensureLoaded(.yoozQuality)
+            try await loadCoalesced(.yoozQuality)
             logger.info("Yooz-Quality model loaded")
         }
 
@@ -724,7 +738,7 @@ public actor TouchUpEngine {
         modelType: LLMModelType = .yoozLight,
         workloadClass: MLXWorkloadClass = .background
     ) async throws -> String {
-        try await ensureLoaded(modelType)
+        try await loadCoalesced(modelType)
         let model = backend(for: modelType)
         // No proofreading salvage on the raw path: this serves
         // `/v1/llm/generate`, whose callers want the model's actual output
@@ -805,7 +819,7 @@ public actor TouchUpEngine {
         let light = backend(for: .yoozLight)
         if await !light.isLoaded {
             do {
-                try await light.load()
+                try await loadCoalesced(.yoozLight)
             } catch {
                 logger.error("Light model load failed: \(error.localizedDescription)")
             }
@@ -822,7 +836,7 @@ public actor TouchUpEngine {
            loadStates[.yoozQuality] != .loading,
            !qualityUnloadedForGovernor {
             do {
-                try await ensureLoaded(.yoozQuality)
+                try await loadCoalesced(.yoozQuality)
             } catch {
                 qualityLoadError = error.localizedDescription
                 logger.error("Failed to load quality model: \(error.localizedDescription)")
@@ -1757,6 +1771,7 @@ public actor TouchUpEngine {
                 return
             }
             await downloadModel(modelType)
+            await prewarmAfterBackgroundReloadIfNeeded(for: modelType)
         }
     }
 
@@ -1908,8 +1923,9 @@ public actor TouchUpEngine {
     /// Pre-warm the active TouchUp model's prefix KV cache (`POST /v1/touchup/prewarm`).
     ///
     /// Never triggers an HF download when weights are `.available` (not cached on disk).
-    /// When `activeModel == .yoozQuality` and 4B was unloaded (e.g. 16 GB Air 180s idle TTL)
-    /// while `.cached` on disk, kicks off a non-blocking background 4B reload + prefix prewarm
+    /// When the active MLX model (`.yoozLight` or `.yoozQuality`) is `.cached` on disk
+    /// but not yet loaded (e.g. fresh launch before first dictation, or 16 GB Air 180s
+    /// idle TTL unload), kicks off a non-blocking background load + Hot-KV prefix prewarm
     /// and immediately returns `.reloading`.
     public func prewarmPrefix(
         mode: TouchUpMode,
@@ -1958,35 +1974,22 @@ public actor TouchUpEngine {
         let targetBackend = backend(for: targetType)
 
         if await targetBackend.isLoaded {
-            if targetType == .yoozQuality {
-                qualityInUseCount += 1
-            }
-            defer {
-                if targetType == .yoozQuality {
-                    qualityInUseCount -= 1
-                    touchQualityActivity()
-                }
-            }
-            do {
-                let outcome = try await targetBackend.prewarm(
-                    systemPrompt: prompt,
-                    workloadClass: workloadClass
-                )
+            guard await activeModel == selection else {
                 return TouchUpPrewarmResponse(
-                    status: outcome.wasHit ? .hit : .warmed,
-                    tokenCount: outcome.tokenCount,
-                    promptSHA256: promptSHA256,
-                    elapsedMs: elapsed()
-                )
-            } catch {
-                logger.debug("TouchUp prewarm failed (non-fatal): \(error.localizedDescription)")
-                return TouchUpPrewarmResponse(
-                    status: .notLoaded,
+                    status: .skipped,
                     tokenCount: 0,
                     promptSHA256: promptSHA256,
                     elapsedMs: elapsed()
                 )
             }
+            return await runLoadedPrewarm(
+                targetType: targetType,
+                targetBackend: targetBackend,
+                prompt: prompt,
+                promptSHA256: promptSHA256,
+                workloadClass: workloadClass,
+                elapsed: elapsed
+            )
         }
 
         // Target is not currently loaded. Never trigger an HF download if uncached.
@@ -1999,52 +2002,123 @@ public actor TouchUpEngine {
             )
         }
 
-        // 16 GB Air product rule (or post-critical-pressure unload): Quality 4B is `.cached`
-        // on disk -> start non-blocking background reload + prefix prewarm while user speaks.
-        if targetType == .yoozQuality,
-           residencyPolicy.tier == .constrained16GB || qualityUnloadedForGovernor {
-            pendingQualityPrewarm = (prompt, workloadClass)
-            triggerBackgroundQualityReloadAndPrewarm()
+        // Re-check actor state after suspension points (`isLoaded` /
+        // `isModelCached`): active selection may have changed or the backend
+        // may have finished loading while we were suspended.
+        guard await activeModel == selection else {
             return TouchUpPrewarmResponse(
-                status: .reloading,
+                status: .skipped,
                 tokenCount: 0,
                 promptSHA256: promptSHA256,
                 elapsedMs: elapsed()
             )
         }
+        if await targetBackend.isLoaded {
+            guard await activeModel == selection else {
+                return TouchUpPrewarmResponse(
+                    status: .skipped,
+                    tokenCount: 0,
+                    promptSHA256: promptSHA256,
+                    elapsedMs: elapsed()
+                )
+            }
+            return await runLoadedPrewarm(
+                targetType: targetType,
+                targetBackend: targetBackend,
+                prompt: prompt,
+                promptSHA256: promptSHA256,
+                workloadClass: workloadClass,
+                elapsed: elapsed
+            )
+        }
 
+        // Target is `.cached` on disk and still active + unloaded: kick off a
+        // non-blocking background load + Hot-KV prefix prewarm while the user
+        // speaks so the first dictation does not pay the full cold load.
+        pendingPrewarm[targetType] = (prompt, workloadClass)
+        triggerBackgroundReloadAndPrewarm(for: targetType)
         return TouchUpPrewarmResponse(
-            status: .notLoaded,
+            status: .reloading,
             tokenCount: 0,
             promptSHA256: promptSHA256,
             elapsedMs: elapsed()
         )
     }
 
-    private func triggerBackgroundQualityReloadAndPrewarm() {
-        let modelId = LLMModelType.yoozQuality.rawValue
-        guard backgroundPreloadTasks[modelId] == nil else { return }
-        backgroundPreloadTasks[modelId] = Task {
-            await self.downloadModel(.yoozQuality)
-            await self.prewarmQualityAfterBackgroundReloadIfNeeded()
-            await self.clearBackgroundPreload(modelId)
+    private func runLoadedPrewarm(
+        targetType: LLMModelType,
+        targetBackend: any LLMBackend,
+        prompt: String,
+        promptSHA256: String,
+        workloadClass: MLXWorkloadClass,
+        elapsed: () -> Double
+    ) async -> TouchUpPrewarmResponse {
+        if targetType == .yoozQuality {
+            qualityInUseCount += 1
+        }
+        defer {
+            if targetType == .yoozQuality {
+                qualityInUseCount -= 1
+                touchQualityActivity()
+            }
+        }
+        do {
+            let outcome = try await targetBackend.prewarm(
+                systemPrompt: prompt,
+                workloadClass: workloadClass
+            )
+            return TouchUpPrewarmResponse(
+                status: outcome.wasHit ? .hit : .warmed,
+                tokenCount: outcome.tokenCount,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
+        } catch {
+            logger.debug("TouchUp prewarm failed (non-fatal): \(error.localizedDescription)")
+            return TouchUpPrewarmResponse(
+                status: .notLoaded,
+                tokenCount: 0,
+                promptSHA256: promptSHA256,
+                elapsedMs: elapsed()
+            )
         }
     }
 
-    private func prewarmQualityAfterBackgroundReloadIfNeeded() async {
-        guard await activeModel == .yoozQuality,
-              let quality = backends[.yoozQuality],
-              await quality.isLoaded,
-              let pending = pendingQualityPrewarm else {
+    private func triggerBackgroundReloadAndPrewarm(for modelType: LLMModelType) {
+        let modelId = modelType.rawValue
+        guard backgroundPreloadTasks[modelId] == nil else { return }
+        backgroundPreloadTasks[modelId] = Task {
+            await self.downloadModel(modelType)
+            await self.prewarmAfterBackgroundReloadIfNeeded(for: modelType)
+            self.clearBackgroundPreload(modelId)
+        }
+    }
+
+    private func prewarmAfterBackgroundReloadIfNeeded(for modelType: LLMModelType) async {
+        // Always consume the pending entry on every exit path (superseded
+        // model switch, failed load, or prewarm disabled) so a stale prompt
+        // can never replay on a future model switch.
+        guard let pending = pendingPrewarm.removeValue(forKey: modelType) else {
             return
         }
-        pendingQualityPrewarm = nil
-        qualityInUseCount += 1
-        defer {
-            qualityInUseCount -= 1
-            touchQualityActivity()
+        let expectedSelection: TouchUpModelSelection = (modelType == .yoozQuality) ? .yoozQuality : .yoozLight
+        guard EngineConfig.isTouchUpPrewarmEnabled(),
+              await activeModel == expectedSelection,
+              let targetBackend = backends[modelType],
+              await targetBackend.isLoaded else {
+            return
         }
-        _ = try? await quality.prewarm(
+        if modelType == .yoozQuality {
+            qualityInUseCount += 1
+        }
+        defer {
+            if modelType == .yoozQuality {
+                qualityInUseCount -= 1
+                touchQualityActivity()
+            }
+        }
+        guard EngineConfig.isTouchUpPrewarmEnabled() else { return }
+        _ = try? await targetBackend.prewarm(
             systemPrompt: pending.prompt,
             workloadClass: pending.workloadClass
         )
@@ -2102,9 +2176,9 @@ public actor TouchUpEngine {
                         contextAppName: contextAppName,
                         contextScenario: contextScenario
                     ) {
-                        pendingQualityPrewarm = (fallbackPrompt, workloadClass)
+                        pendingPrewarm[.yoozQuality] = (fallbackPrompt, workloadClass)
                     }
-                    triggerBackgroundQualityReloadAndPrewarm()
+                    triggerBackgroundReloadAndPrewarm(for: .yoozQuality)
                 }
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
@@ -2118,7 +2192,7 @@ public actor TouchUpEngine {
             // present (the legacy `process(...)` auto-routing only
             // uses quality when replacements force it).
             do {
-                try await ensureLoaded(.yoozQuality)
+                try await loadCoalesced(.yoozQuality)
             } catch {
                 // Quality load failed — fall back to the legacy MLX
                 // path. The fallback uses the light model and

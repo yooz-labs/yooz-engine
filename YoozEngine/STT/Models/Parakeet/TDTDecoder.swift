@@ -237,7 +237,7 @@ public struct TDTDecoder {
         let maxLength = Int(lengths[0].item(Int32.self))
         let blankToken = vocabulary.count
         let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
-        let automaton = ParakeetBiasingAutomaton(
+        let automaton = ParakeetBiasingAutomatonCache.shared.automaton(
             hotwords: context.hotwords,
             tokenizer: tokenizer,
             config: config

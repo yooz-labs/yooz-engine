@@ -384,7 +384,7 @@ public final class ParakeetModel: Module {
             return Self.unbiasedFallbackResult(tokens: tokens, mode: biasingConfig.mode, suppressedForSilence: true)
         }
 
-        let automaton = ParakeetBiasingAutomaton(
+        let automaton = ParakeetBiasingAutomatonCache.shared.automaton(
             hotwords: context.hotwords,
             tokenizer: tdtDecoder.tokenizer,
             config: biasingConfig

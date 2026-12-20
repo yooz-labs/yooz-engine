@@ -1140,6 +1140,13 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
     /// Pre-projected encoder outputs `[maxLength, jointHidden]` row-major.
     private let allEncProjected: [Float]
     private var nextStateID: Int = 0
+    /// Reusable mutable scratch buffers (single-threaded per decode call).
+    private var hiddenScratch: [Float] = []
+    private var logitsScratch: [Float] = []
+    private var expScratch: [Float]
+    private var topValsScratch: [Float] = []
+    private var lstmGateScratch: [Float]
+    private let initialZeroInput: [Float]
 
     private func allocateStateID() -> Int {
         let id = nextStateID
@@ -1179,6 +1186,13 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         self.maxSymbols = maxSymbols
         self.timeToSeconds = timeToSeconds
         self.weights = weights
+
+        let tokCount = blankToken + 1
+        let durCount = max(0, weights.numClasses - tokCount)
+        self.expScratch = [Float](repeating: 0, count: max(1, max(tokCount, durCount)))
+        let maxGateCount = weights.lstmLayers.map { 4 * $0.hiddenSize }.max() ?? 0
+        self.lstmGateScratch = [Float](repeating: 0, count: max(1, maxGateCount))
+        self.initialZeroInput = [Float](repeating: 0, count: max(1, weights.predHidden))
 
         let jh = weights.jointHidden
         var projected = [Float](repeating: 0, count: maxLength * jh)
@@ -1225,9 +1239,22 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         let nextC: [[Float]]
     }
 
+    @inline(__always)
+    private static func applySigmoidInPlace(_ ptr: UnsafeMutablePointer<Float>, count: Int) {
+        guard count > 0 else { return }
+        let n = vDSP_Length(count)
+        var count32 = Int32(count)
+        var one: Float = 1.0
+        vDSP_vneg(ptr, 1, ptr, 1, n)
+        vvexpf(ptr, ptr, &count32)
+        vDSP_vsadd(ptr, 1, &one, ptr, 1, n)
+        vDSP_svdiv(&one, ptr, 1, ptr, 1, n)
+    }
+
     public func initialPredictorState() -> State {
-        let zeros = [Float](repeating: 0, count: weights.predHidden)
-        let step = runPredictorStep(input: zeros, prevH: nil, prevC: nil)
+        let step = initialZeroInput.withUnsafeBufferPointer { ptr in
+            runPredictorStep(inputPtr: ptr.baseAddress!, prevH: nil, prevC: nil)
+        }
         return State(
             stateID: allocateStateID(),
             lastToken: blankToken,
@@ -1240,12 +1267,13 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
     public func advancePredictor(from state: State, emittedToken: Int) -> State {
         let ph = weights.predHidden
         let base = emittedToken * ph
-        let embedSlice = Array(weights.embedWeight[base..<(base + ph)])
-        let step = runPredictorStep(
-            input: embedSlice,
-            prevH: state.nextHidden,
-            prevC: state.nextCell
-        )
+        let step = weights.embedWeight.withUnsafeBufferPointer { embPtr in
+            runPredictorStep(
+                inputPtr: embPtr.baseAddress! + base,
+                prevH: state.nextHidden,
+                prevC: state.nextCell
+            )
+        }
         return State(
             stateID: allocateStateID(),
             lastToken: emittedToken,
@@ -1283,11 +1311,10 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
     }
 
     private func runPredictorStep(
-        input: [Float],
+        inputPtr: UnsafePointer<Float>,
         prevH: [[Float]]?,
         prevC: [[Float]]?
     ) -> PredictorStepOutput {
-        var x = input
         var nextH: [[Float]] = []
         var nextC: [[Float]] = []
         nextH.reserveCapacity(weights.lstmLayers.count)
@@ -1296,12 +1323,24 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         for (idx, layer) in weights.lstmLayers.enumerated() {
             let hSize = layer.hiddenSize
             let gateCount = 4 * hSize
-            var ifgo = layer.bias ?? [Float](repeating: 0, count: gateCount)
+            let prevCLayer = prevC?[idx]
 
-            // ifgo += Wx @ x
-            layer.wx.withUnsafeBufferPointer { wxPtr in
-                x.withUnsafeBufferPointer { xPtr in
-                    ifgo.withUnsafeMutableBufferPointer { gPtr in
+            lstmGateScratch.withUnsafeMutableBufferPointer { gBuf in
+                let gPtr = gBuf.baseAddress!
+                if let bias = layer.bias {
+                    bias.withUnsafeBufferPointer { bPtr in
+                        UnsafeMutableRawPointer(gPtr).copyMemory(
+                            from: bPtr.baseAddress!,
+                            byteCount: gateCount * MemoryLayout<Float>.stride
+                        )
+                    }
+                } else {
+                    vDSP_vclr(gPtr, 1, vDSP_Length(gateCount))
+                }
+
+                // ifgo += Wx @ x
+                layer.wx.withUnsafeBufferPointer { wxPtr in
+                    if idx == 0 {
                         cblas_sgemv(
                             CblasRowMajor,
                             CblasNoTrans,
@@ -1310,21 +1349,36 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                             1.0,
                             wxPtr.baseAddress!,
                             Int32(layer.inputSize),
-                            xPtr.baseAddress!,
+                            inputPtr,
                             1,
                             1.0,
-                            gPtr.baseAddress!,
+                            gPtr,
                             1
                         )
+                    } else {
+                        nextH[idx - 1].withUnsafeBufferPointer { xPtr in
+                            cblas_sgemv(
+                                CblasRowMajor,
+                                CblasNoTrans,
+                                Int32(gateCount),
+                                Int32(layer.inputSize),
+                                1.0,
+                                wxPtr.baseAddress!,
+                                Int32(layer.inputSize),
+                                xPtr.baseAddress!,
+                                1,
+                                1.0,
+                                gPtr,
+                                1
+                            )
+                        }
                     }
                 }
-            }
 
-            // ifgo += Wh @ prevH[idx]
-            if let prevHLayer = prevH?[idx] {
-                layer.wh.withUnsafeBufferPointer { whPtr in
-                    prevHLayer.withUnsafeBufferPointer { hPtr in
-                        ifgo.withUnsafeMutableBufferPointer { gPtr in
+                // ifgo += Wh @ prevH[idx]
+                if let prevHLayer = prevH?[idx] {
+                    layer.wh.withUnsafeBufferPointer { whPtr in
+                        prevHLayer.withUnsafeBufferPointer { hPtr in
                             cblas_sgemv(
                                 CblasRowMajor,
                                 CblasNoTrans,
@@ -1336,44 +1390,74 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                                 hPtr.baseAddress!,
                                 1,
                                 1.0,
-                                gPtr.baseAddress!,
+                                gPtr,
                                 1
                             )
                         }
                     }
                 }
-            }
 
-            var newH = [Float](repeating: 0, count: hSize)
-            var newC = [Float](repeating: 0, count: hSize)
-            let prevCLayer = prevC?[idx]
+                // Gate order matches MLXNN.LSTM: [i, f, g, o]
+                // Vectorized sigmoid on [i, f] (contiguous 2 * hSize), tanh on [g], sigmoid on [o].
+                Self.applySigmoidInPlace(gPtr, count: 2 * hSize)
+                var countH = Int32(hSize)
+                vvtanhf(gPtr + 2 * hSize, gPtr + 2 * hSize, &countH)
+                Self.applySigmoidInPlace(gPtr + 3 * hSize, count: hSize)
 
-            // Gate order matches MLXNN.LSTM: [i, f, g, o]
-            for j in 0..<hSize {
-                let iGate = 1.0 / (1.0 + exp(-ifgo[j]))
-                let fGate = 1.0 / (1.0 + exp(-ifgo[hSize + j]))
-                let gGate = tanh(ifgo[2 * hSize + j])
-                let oGate = 1.0 / (1.0 + exp(-ifgo[3 * hSize + j]))
-                let cVal: Float = if let prevCLayer {
-                    fGate * prevCLayer[j] + iGate * gGate
-                } else {
-                    iGate * gGate
+                let iPtr = gPtr
+                let fPtr = gPtr + hSize
+                let gGatePtr = gPtr + 2 * hSize
+                let oPtr = gPtr + 3 * hSize
+                let n = vDSP_Length(hSize)
+
+                let newC = [Float](unsafeUninitializedCapacity: hSize) { cBuf, initializedCount in
+                    let cPtr = cBuf.baseAddress!
+                    vDSP_vmul(iPtr, 1, gGatePtr, 1, cPtr, 1, n)
+                    if let prevCLayer {
+                        prevCLayer.withUnsafeBufferPointer { prevCPtr in
+                            vDSP_vma(fPtr, 1, prevCPtr.baseAddress!, 1, cPtr, 1, cPtr, 1, n)
+                        }
+                    }
+                    initializedCount = hSize
                 }
-                newC[j] = cVal
-                newH[j] = oGate * tanh(cVal)
-            }
 
-            nextH.append(newH)
-            nextC.append(newC)
-            x = newH
+                let newH = [Float](unsafeUninitializedCapacity: hSize) { hBuf, initializedCount in
+                    let hOutPtr = hBuf.baseAddress!
+                    newC.withUnsafeBufferPointer { cPtr in
+                        vvtanhf(hOutPtr, cPtr.baseAddress!, &countH)
+                    }
+                    vDSP_vmul(oPtr, 1, hOutPtr, 1, hOutPtr, 1, n)
+                    initializedCount = hSize
+                }
+
+                nextH.append(newH)
+                nextC.append(newC)
+            }
         }
 
         // predProjected = predProjWeight @ x + predProjBias
         let jh = weights.jointHidden
         var predProj = weights.predProjBias ?? [Float](repeating: 0, count: jh)
         weights.predProjWeight.withUnsafeBufferPointer { wPtr in
-            x.withUnsafeBufferPointer { xPtr in
-                predProj.withUnsafeMutableBufferPointer { oPtr in
+            predProj.withUnsafeMutableBufferPointer { oPtr in
+                if let lastH = nextH.last {
+                    lastH.withUnsafeBufferPointer { xPtr in
+                        cblas_sgemv(
+                            CblasRowMajor,
+                            CblasNoTrans,
+                            Int32(jh),
+                            Int32(weights.predHidden),
+                            1.0,
+                            wPtr.baseAddress!,
+                            Int32(weights.predHidden),
+                            xPtr.baseAddress!,
+                            1,
+                            1.0,
+                            oPtr.baseAddress!,
+                            1
+                        )
+                    }
+                } else {
                     cblas_sgemv(
                         CblasRowMajor,
                         CblasNoTrans,
@@ -1382,7 +1466,7 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                         1.0,
                         wPtr.baseAddress!,
                         Int32(weights.predHidden),
-                        xPtr.baseAddress!,
+                        inputPtr,
                         1,
                         1.0,
                         oPtr.baseAddress!,
@@ -1395,17 +1479,25 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         return PredictorStepOutput(predProjected: predProj, nextH: nextH, nextC: nextC)
     }
 
-    // MARK: - Joint Evaluation (Batched BLAS)
+    // MARK: - Joint Evaluation (Batched BLAS, Reused Scratch Buffers)
 
-    private func computeJointLogitsMatrix(frame: Int, states: [State]) -> [Float] {
+    private func fillJointLogitsScratch(frame: Int, states: [State]) {
         let batch = states.count
         let jh = weights.jointHidden
         let outDim = weights.numClasses
         let encOffset = frame * jh
 
-        var hidden = [Float](repeating: 0, count: batch * jh)
+        let neededHidden = batch * jh
+        if hiddenScratch.count < neededHidden {
+            hiddenScratch = [Float](repeating: 0, count: neededHidden)
+        }
+        let neededLogits = batch * outDim
+        if logitsScratch.count < neededLogits {
+            logitsScratch = [Float](repeating: 0, count: neededLogits)
+        }
+
         allEncProjected.withUnsafeBufferPointer { encPtr in
-            hidden.withUnsafeMutableBufferPointer { hPtr in
+            hiddenScratch.withUnsafeMutableBufferPointer { hPtr in
                 let encRow = encPtr.baseAddress! + encOffset
                 for b in 0..<batch {
                     let row = hPtr.baseAddress! + b * jh
@@ -1417,9 +1509,7 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                         var zero: Float = 0
                         vDSP_vthres(row, 1, &zero, row, 1, vDSP_Length(jh))
                     case .sigmoid:
-                        for j in 0..<jh {
-                            row[j] = 1.0 / (1.0 + exp(-row[j]))
-                        }
+                        Self.applySigmoidInPlace(row, count: jh)
                     case .tanh:
                         var count32 = Int32(jh)
                         vvtanhf(row, row, &count32)
@@ -1428,10 +1518,9 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
             }
         }
 
-        var logits = [Float](repeating: 0, count: batch * outDim)
-        hidden.withUnsafeBufferPointer { hPtr in
+        hiddenScratch.withUnsafeBufferPointer { hPtr in
             weights.outWeight.withUnsafeBufferPointer { wPtr in
-                logits.withUnsafeMutableBufferPointer { oPtr in
+                logitsScratch.withUnsafeMutableBufferPointer { oPtr in
                     if batch == 1 {
                         cblas_sgemv(
                             CblasRowMajor,
@@ -1476,7 +1565,6 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                 }
             }
         }
-        return logits
     }
 
     public func evaluateJoint(
@@ -1486,14 +1574,14 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         guard !states.isEmpty else { return [] }
         let outDim = weights.numClasses
         let tokCount = blankToken + 1
-        let logits = computeJointLogitsMatrix(frame: frame, states: states)
+        fillJointLogitsScratch(frame: frame, states: states)
 
         var out: [(tokenLogits: [Float], durationLogits: [Float])] = []
         out.reserveCapacity(states.count)
         for b in 0..<states.count {
             let base = b * outDim
-            let tok = Array(logits[base..<(base + tokCount)])
-            let dur = Array(logits[(base + tokCount)..<(base + outDim)])
+            let tok = Array(logitsScratch[base..<(base + tokCount)])
+            let dur = Array(logitsScratch[(base + tokCount)..<(base + outDim)])
             out.append((tokenLogits: tok, durationLogits: dur))
         }
         return out
@@ -1507,17 +1595,19 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         let outDim = weights.numClasses
         let tokCount = blankToken + 1
         let durCount = outDim - tokCount
-        var logits = computeJointLogitsMatrix(frame: frame, states: states)
+        fillJointLogitsScratch(frame: frame, states: states)
 
         var out: [(tokenLogProbs: [Float], durationLogProbs: [Float])] = []
         out.reserveCapacity(states.count)
-        logits.withUnsafeMutableBufferPointer { ptr in
-            var expScratch = [Float](repeating: 0, count: tokCount)
-            for b in 0..<states.count {
-                let row = ptr.baseAddress! + b * outDim
-                let tokLP = Self.logSoftmaxVector(row, count: tokCount, scratch: &expScratch)
-                let durLP = Self.logSoftmaxVector(row + tokCount, count: durCount, scratch: &expScratch)
-                out.append((tokenLogProbs: tokLP, durationLogProbs: durLP))
+        logitsScratch.withUnsafeBufferPointer { ptr in
+            expScratch.withUnsafeMutableBufferPointer { expBuf in
+                let expPtr = expBuf.baseAddress!
+                for b in 0..<states.count {
+                    let row = ptr.baseAddress! + b * outDim
+                    let tokLP = Self.logSoftmaxVector(row, count: tokCount, scratch: expPtr)
+                    let durLP = Self.logSoftmaxVector(row + tokCount, count: durCount, scratch: expPtr)
+                    out.append((tokenLogProbs: tokLP, durationLogProbs: durLP))
+                }
             }
         }
         return out
@@ -1534,68 +1624,79 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         let tokCount = blankToken + 1
         let durCount = outDim - tokCount
         let k = max(1, min(topK, blankToken))
-        let logits = computeJointLogitsMatrix(frame: frame, states: states)
+        fillJointLogitsScratch(frame: frame, states: states)
 
-        var expScratch = [Float](repeating: 0, count: tokCount)
+        if topValsScratch.count < k {
+            topValsScratch = [Float](repeating: -.infinity, count: k)
+        }
+
         var out: [TDTSparseJointOutput] = []
         out.reserveCapacity(states.count)
 
-        logits.withUnsafeBufferPointer { ptr in
-            for b in 0..<states.count {
-                let row = ptr.baseAddress! + b * outDim
-                let tokLSE = Self.logSumExp(row, count: tokCount, scratch: &expScratch)
-                let durLSE = Self.logSumExp(row + tokCount, count: durCount, scratch: &expScratch)
+        logitsScratch.withUnsafeBufferPointer { ptr in
+            expScratch.withUnsafeMutableBufferPointer { expBuf in
+                topValsScratch.withUnsafeMutableBufferPointer { topBuf in
+                    let expPtr = expBuf.baseAddress!
+                    let topVals = topBuf.baseAddress!
+                    for b in 0..<states.count {
+                        let row = ptr.baseAddress! + b * outDim
+                        let tokLSE = Self.logSumExp(row, count: tokCount, scratch: expPtr)
+                        let durLSE = Self.logSumExp(row + tokCount, count: durCount, scratch: expPtr)
 
-                let blankLP = row[blankToken] - tokLSE
+                        let blankLP = row[blankToken] - tokLSE
 
-                // Single pass over non-blank logits for argmax + top-K cutoff
-                var bestIdx = 0
-                var bestVal: Float = -.infinity
-                var topVals = [Float](repeating: -.infinity, count: k)
-                var minTopPos = 0
-                var minTopVal: Float = -.infinity
+                        // Single pass over non-blank logits for argmax + top-K cutoff
+                        var bestIdx = 0
+                        var bestVal: Float = -.infinity
+                        for j in 0..<k {
+                            topVals[j] = -.infinity
+                        }
+                        var minTopPos = 0
+                        var minTopVal: Float = -.infinity
 
-                for t in 0..<blankToken {
-                    let v = row[t]
-                    if v > bestVal {
-                        bestVal = v
-                        bestIdx = t
-                    }
-                    if v > minTopVal {
-                        topVals[minTopPos] = v
-                        var newMinPos = 0
-                        var newMinVal = topVals[0]
-                        if k > 1 {
-                            for j in 1..<k where topVals[j] < newMinVal {
-                                newMinVal = topVals[j]
-                                newMinPos = j
+                        for t in 0..<blankToken {
+                            let v = row[t]
+                            if v > bestVal {
+                                bestVal = v
+                                bestIdx = t
+                            }
+                            if v > minTopVal {
+                                topVals[minTopPos] = v
+                                var newMinPos = 0
+                                var newMinVal = topVals[0]
+                                if k > 1 {
+                                    for j in 1..<k where topVals[j] < newMinVal {
+                                        newMinVal = topVals[j]
+                                        newMinPos = j
+                                    }
+                                }
+                                minTopPos = newMinPos
+                                minTopVal = newMinVal
                             }
                         }
-                        minTopPos = newMinPos
-                        minTopVal = newMinVal
+
+                        var durLPs = [Float](repeating: 0, count: durCount)
+                        for d in 0..<durCount {
+                            durLPs[d] = row[tokCount + d] - durLSE
+                        }
+
+                        var queriedLPs = [Float](repeating: -.infinity, count: queriedTokenIDs.count)
+                        for (qIdx, tokID) in queriedTokenIDs.enumerated() where tokID >= 0 && tokID < blankToken {
+                            queriedLPs[qIdx] = row[tokID] - tokLSE
+                        }
+
+                        out.append(
+                            TDTSparseJointOutput(
+                                blankLogProb: blankLP,
+                                topNonBlankToken: bestIdx,
+                                topNonBlankLogProb: bestVal - tokLSE,
+                                topKThresholdLogProb: minTopVal - tokLSE,
+                                durationLogProbs: durLPs,
+                                queriedTokenLogProbs: queriedLPs
+                            )
+                        )
                     }
                 }
-
-                var durLPs = [Float](repeating: 0, count: durCount)
-                for d in 0..<durCount {
-                    durLPs[d] = row[tokCount + d] - durLSE
-                }
-
-                var queriedLPs = [Float](repeating: -.infinity, count: queriedTokenIDs.count)
-                for (qIdx, tokID) in queriedTokenIDs.enumerated() where tokID >= 0 && tokID < blankToken {
-                    queriedLPs[qIdx] = row[tokID] - tokLSE
-                }
-
-                out.append(
-                    TDTSparseJointOutput(
-                        blankLogProb: blankLP,
-                        topNonBlankToken: bestIdx,
-                        topNonBlankLogProb: bestVal - tokLSE,
-                        topKThresholdLogProb: minTopVal - tokLSE,
-                        durationLogProbs: durLPs,
-                        queriedTokenLogProbs: queriedLPs
-                    )
-                )
             }
         }
         return out
@@ -1618,8 +1719,12 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         var time = 0
         var newSymbols = 0
 
-        var hiddenScratch = [Float](repeating: 0, count: jh)
-        var logitsScratch = [Float](repeating: 0, count: outDim)
+        if hiddenScratch.count < jh {
+            hiddenScratch = [Float](repeating: 0, count: jh)
+        }
+        if logitsScratch.count < outDim {
+            logitsScratch = [Float](repeating: 0, count: outDim)
+        }
 
         while time < maxLength {
             let encOffset = time * jh
@@ -1637,9 +1742,7 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
                             var zero: Float = 0
                             vDSP_vthres(hPtr.baseAddress!, 1, &zero, hPtr.baseAddress!, 1, vDSP_Length(jh))
                         case .sigmoid:
-                            for j in 0..<jh {
-                                hPtr[j] = 1.0 / (1.0 + exp(-hPtr[j]))
-                            }
+                            Self.applySigmoidInPlace(hPtr.baseAddress!, count: jh)
                         case .tanh:
                             var count32 = Int32(jh)
                             vvtanhf(hPtr.baseAddress!, hPtr.baseAddress!, &count32)
@@ -1719,7 +1822,7 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
     private static func logSumExp(
         _ ptr: UnsafePointer<Float>,
         count: Int,
-        scratch: inout [Float]
+        scratch: UnsafeMutablePointer<Float>
     ) -> Float {
         guard count > 0 else { return -.infinity }
         var maxVal: Float = -.infinity
@@ -1727,20 +1830,18 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         var negMax = -maxVal
         var count32 = Int32(count)
         var sumExp: Float = 0
-        scratch.withUnsafeMutableBufferPointer { sPtr in
-            vDSP_vsadd(ptr, 1, &negMax, sPtr.baseAddress!, 1, vDSP_Length(count))
-            vvexpf(sPtr.baseAddress!, sPtr.baseAddress!, &count32)
-            vDSP_sve(sPtr.baseAddress!, 1, &sumExp, vDSP_Length(count))
-        }
+        vDSP_vsadd(ptr, 1, &negMax, scratch, 1, vDSP_Length(count))
+        vvexpf(scratch, scratch, &count32)
+        vDSP_sve(scratch, 1, &sumExp, vDSP_Length(count))
         return maxVal + log(sumExp)
     }
 
     private static func logSoftmaxVector(
         _ ptr: UnsafePointer<Float>,
         count: Int,
-        scratch: inout [Float]
+        scratch: UnsafeMutablePointer<Float>
     ) -> [Float] {
-        let lse = logSumExp(ptr, count: count, scratch: &scratch)
+        let lse = logSumExp(ptr, count: count, scratch: scratch)
         var out = [Float](repeating: 0, count: count)
         var negLSE = -lse
         out.withUnsafeMutableBufferPointer { oPtr in

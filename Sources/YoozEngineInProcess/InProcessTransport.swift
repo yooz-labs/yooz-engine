@@ -533,7 +533,7 @@ public final class InProcessTransport: EngineTransport {
     /// so regression tests can prove `STTContext` decoding and cap validation
     /// directly without loading model weights.
     static func resolvedBatchSTTCallArguments(from body: Data) throws -> BatchSTTCallArguments {
-        let request = try JSONDecoder().decode(BatchSTTRequest.self, from: body)
+        let request = try BatchSTTRequest.decodeWire(body)
         // A missing `language`/`mode` key decodes as `"en"`/`"normal"` — the
         // defaults live on the canonical `BatchSTTRequest` itself, so this
         // handler and the loopback route agree by construction (#225 review).
@@ -555,7 +555,8 @@ public final class InProcessTransport: EngineTransport {
             mode: mode,
             aligned: request.aligned == true,
             context: request.context?.validated(),
-            biasingIntent: request.biasingIntent
+            biasingIntent: request.biasingIntent,
+            expectedBackend: request.expectedBackend
         )
     }
 
@@ -618,6 +619,16 @@ public final class InProcessTransport: EngineTransport {
         )
         emitSTTLog(enterMessage)
         await batchContextObserver?(arguments)
+        if let expectedBackend = arguments.expectedBackend {
+            let actualBackend = YoozSTTEngine.shared.currentBackend.rawValue
+            if expectedBackend != actualBackend {
+                throw YoozEngineError.serverError(
+                    statusCode: 409,
+                    code: "backend_mismatch",
+                    message: "Expected STT backend '\(expectedBackend)' but active backend is '\(actualBackend)'"
+                )
+            }
+        }
         if let batchRunner {
             let response = try await batchRunner(arguments)
             let data = try JSONEncoder().encode(response)
@@ -1527,6 +1538,7 @@ struct BatchSTTCallArguments: Equatable, Sendable {
     let aligned: Bool
     let context: STTContext?
     let biasingIntent: String?
+    let expectedBackend: String?
 }
 
 /// Fully-resolved arguments for one `/v1/touchup` call (engine#280 review

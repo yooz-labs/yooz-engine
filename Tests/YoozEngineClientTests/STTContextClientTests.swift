@@ -189,6 +189,35 @@ final class STTContextClientTests: XCTestCase {
         XCTAssertEqual(fourth.language, "fa")
     }
 
+    func testSTTClientTranscribeBinaryEncodesYPCMWireAndExpectedBackend() async throws {
+        let spy = ContextSpyTransport()
+        let client = YoozEngineClient(transport: spy)
+        let ctx = STTContext(hotwords: ["YoozWhisper"], domainHint: "code_editor", sessionGeneration: 12)
+        let samples: [Float] = [0.0, 0.25, -0.75, 1.0]
+
+        let result = try await client.stt.transcribeBinary(
+            audioSamples: samples,
+            language: .english,
+            mode: .whispered,
+            context: ctx,
+            biasingIntent: BatchSTTRequest.enPTTFinalBiasingIntent,
+            expectedBackend: "parakeet"
+        )
+        XCTAssertEqual(result.text, "ok")
+        XCTAssertEqual(spy.posts.count, 1)
+        XCTAssertEqual(spy.posts[0].path, "/v1/stt/batch")
+        XCTAssertEqual(Array(spy.posts[0].body.prefix(4)), BatchSTTRequest.binaryWireMagic)
+
+        let decoded = try BatchSTTRequest.decodeWire(spy.posts[0].body)
+        XCTAssertEqual(decoded.samples, samples)
+        XCTAssertEqual(decoded.language, "en")
+        XCTAssertEqual(decoded.mode, "whispered")
+        XCTAssertNil(decoded.aligned)
+        XCTAssertEqual(decoded.context, ctx)
+        XCTAssertEqual(decoded.biasingIntent, BatchSTTRequest.enPTTFinalBiasingIntent)
+        XCTAssertEqual(decoded.expectedBackend, "parakeet")
+    }
+
     // MARK: - External EngineTransport source-compatibility fallback
 
     /// Proves that an external `EngineTransport` conformer implementing ONLY
