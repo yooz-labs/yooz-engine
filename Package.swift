@@ -102,7 +102,7 @@ let package = Package(
         // port (PR #364); E-series KV-sharing rides upstream #342.
         .package(
             url: "https://github.com/yooz-labs/mlx-swift-lm",
-            revision: "0f1865ad8d44824c5ad36ba1e9e4203d74838eb6"
+            revision: "4dc7817510fc4c7700cf8df7855df639603dcc1d"
         ),
         .package(
             url: "https://github.com/huggingface/swift-transformers",
@@ -287,6 +287,8 @@ let package = Package(
                 "LLMModule",
                 "EngineCore",
                 "YoozEngineWire",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
             ],

@@ -38,7 +38,7 @@ packages:
   #     main is on swift-tools 6.3 (an unreleased toolchain CI lacks), while
   #     0.31.4 needs only the stable toolchain. The Gemma4 APIs we depend on
   #     (ropeOffset / weightedExpertSum) live in mlx-swift-lm, not mlx-swift.
-  #   - mlx-swift-lm @ 0f1865a: yooz-labs/mlx-swift-lm `main` = ml-explore main
+  #   - mlx-swift-lm @ 4dc7817: yooz-labs/mlx-swift-lm `main` = ml-explore main
   #     (swift-tools 6.1; E-series KV-sharing is upstream via #342) plus two
   #     deltas, each with an upstream PR in flight: (1) drop the gemma4_unified
   #     `vision_embedder` weights in sanitize so the multimodal 12B checkpoint
@@ -52,7 +52,7 @@ packages:
     exactVersion: "0.31.4"
   mlx-swift-lm:
     url: https://github.com/yooz-labs/mlx-swift-lm
-    revision: "0f1865ad8d44824c5ad36ba1e9e4203d74838eb6"
+    revision: "4dc7817510fc4c7700cf8df7855df639603dcc1d"
   # mlx-swift-lm 3.x decoupled from HuggingFace — consuming apps now bring
   # their own concrete tokenizer + downloader. We use Apple's swift-transformers
   # (Tokenizers + Hub) and huggingface/swift-huggingface (HubClient namespace
@@ -799,6 +799,8 @@ targets:
       # clean build won't satisfy these via transitive framework re-export).
       - package: mlx-swift
         product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
 
@@ -848,6 +850,10 @@ targets:
       # LLMModule alone leaves it undefined ("nominal type descriptor
       # for MLXLMCommon.GenerateStopReason"). Same fix InfiniteModuleTests
       # already applies below for its own direct MLX/KVCache use.
+      - package: mlx-swift
+        product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
       - package: swift-huggingface
@@ -871,6 +877,8 @@ targets:
       # incremental relinks), so link the products explicitly.
       - package: mlx-swift
         product: MLX
+      - package: mlx-swift
+        product: MLXNN
       - package: mlx-swift-lm
         product: MLXLMCommon
 
