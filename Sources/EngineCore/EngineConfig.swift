@@ -199,12 +199,12 @@ public enum EngineConfig {
     /// into — `<root>/models--<namespace>--<repo>/{blobs,refs,snapshots}`.
     ///
     /// This duplicates swift-huggingface's `CacheLocationProvider.environment`
-    /// resolution **in pure Foundation** on purpose: `ModelStore` (disk hygiene)
-    /// lives in `EngineCore`, which deliberately takes no swift-huggingface
-    /// dependency, so it cannot call `HubCache.default`. The two resolvers must
-    /// agree byte-for-byte or cleanup would scan the wrong directory; the order
-    /// below mirrors `CacheLocationProvider.resolveFromEnvironment` /
-    /// `defaultCacheDirectory` exactly and is pinned by `ModelStoreTests`.
+    /// resolution **in pure Foundation** so `ModelStore` (disk hygiene) stays
+    /// independent of `HubCache` internals and tests can resolve environment
+    /// overrides deterministically. The two resolvers must agree byte-for-byte
+    /// or cleanup would scan the wrong directory; the order below mirrors
+    /// `CacheLocationProvider.resolveFromEnvironment` / `defaultCacheDirectory`
+    /// exactly and is pinned by `ModelStoreTests`.
     ///
     /// Resolution order:
     /// 1. `HF_HUB_CACHE` (tilde-expanded).

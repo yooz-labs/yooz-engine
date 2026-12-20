@@ -64,7 +64,7 @@ public struct ModelCacheDescriptor: Sendable, Equatable {
 /// On-disk hygiene for the engine's model caches: real footprint sizing, full
 /// delete, superseded-snapshot collapse, and a one-shot cleanup migration.
 ///
-/// Pure Foundation, no MLX / swift-huggingface dependency, so it runs in plain
+/// Pure Foundation implementation (no MLX dependency), so it runs in plain
 /// `swift test` and is the single owner of the cache layout knowledge. It is an
 /// `actor` purely to serialize destructive filesystem mutations against itself;
 /// it holds no model state.

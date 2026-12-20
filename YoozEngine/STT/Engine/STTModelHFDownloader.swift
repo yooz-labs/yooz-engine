@@ -3,6 +3,7 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import EngineCore
 import Foundation
 import HuggingFace
 import os.log
@@ -95,17 +96,21 @@ enum STTModelHFDownloader {
         logger.info(
             "Resolving HF snapshot for \(language.rawValue, privacy: .public) → \(repo.namespace, privacy: .public)/\(repo.name, privacy: .public) (localFilesOnly=\(localFilesOnly, privacy: .public))"
         )
-        let progressHandler: (@MainActor @Sendable (Progress) -> Void)?
+        let progressHandler: (@Sendable (ByteProgressSnapshotUpdate) -> Void)?
         if let handler = progress {
-            progressHandler = { @MainActor @Sendable (foundationProgress: Progress) -> Void in
-                handler(foundationProgress.fractionCompleted)
+            progressHandler = { update in
+                let fraction = update.fractionCompleted
+                Task { @MainActor in
+                    handler(fraction)
+                }
             }
         } else {
             progressHandler = nil
         }
-        return try await HubClient.default.downloadSnapshot(
+        return try await ByteProgressHubDownloader.shared.downloadSnapshot(
             of: repo,
             kind: .model,
+            revision: "main",
             matching: modelGlobs,
             localFilesOnly: localFilesOnly,
             progressHandler: progressHandler

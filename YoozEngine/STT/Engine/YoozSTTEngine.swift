@@ -168,6 +168,12 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     private var inFlightLoadTask: Task<Void, Error>?
     private var inFlightLoadKey: String?
 
+    /// Monotonic generation + active gate for HF download progress updates
+    /// (mutated on MainActor/main thread) so late progress tasks cannot
+    /// resurrect `downloadProgress` after a reset, cancel, stop, or error.
+    private var activeDownloadGeneration: UInt64 = 0
+    private var isDownloadActive = false
+
     /// Lock for thread safety
     private let lock = NSLock()
 
@@ -300,10 +306,14 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // catch blocks below (load failure). See `EngineCore.MLXResidency`.
         applyMLXResidency(MLXResidency.shared.register(.stt))
 
-        // Reset progress at the start of every load so a stale 1.0
-        // from a prior run does not mislead clients polling
-        // /v1/stt/status during the early phase of a switch.
-        await MainActor.run { self.downloadProgress = 0 }
+        // Claim a monotonic generation token for this load so a superseded
+        // unwinding load can never clobber a newer load's progress state.
+        let loadGen = await MainActor.run { () -> UInt64 in
+            self.activeDownloadGeneration &+= 1
+            self.isDownloadActive = false
+            self.downloadProgress = 0
+            return self.activeDownloadGeneration
+        }
 
         do {
             // Check if language is implemented before we touch the model
@@ -321,7 +331,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             // below.
             let modelDir = try await getModelDirectory(
                 for: language,
-                allowFetch: allowFetch
+                allowFetch: allowFetch,
+                generation: loadGen
             )
             NSLog("YoozSTTEngine: Got model directory: %@", modelDir.path)
 
@@ -332,7 +343,13 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             // this, `downloadProgress` holds the last HF callback value (~1.0)
             // for the entire `fromDirectory` window, which is exactly the
             // "stuck at 100%" the consumer banner showed.
-            await MainActor.run { self.downloadProgress = 0 }
+            await MainActor.run {
+                if self.activeDownloadGeneration == loadGen {
+                    self.activeDownloadGeneration &+= 1
+                    self.isDownloadActive = false
+                    self.downloadProgress = 0
+                }
+            }
 
             NSLog("YoozSTTEngine: Calling ParakeetModel.fromDirectory...")
             let model = try ParakeetModel.fromDirectory(modelDir, dtype: .bfloat16)
@@ -429,7 +446,13 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             // resident, so balance the `register(.stt)` to keep the
             // resident-category set (and the flush-when-empty signal) accurate.
             applyMLXResidency(MLXResidency.shared.unregister(.stt))
-            await MainActor.run { self.downloadProgress = 0 }
+            await MainActor.run {
+                if self.activeDownloadGeneration == loadGen {
+                    self.activeDownloadGeneration &+= 1
+                    self.isDownloadActive = false
+                    self.downloadProgress = 0
+                }
+            }
             throw CancellationError()
         } catch {
             // Reset progress so a polling client doesn't see a
@@ -441,8 +464,12 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             let message = error.localizedDescription
             NSLog("YoozSTTEngine: ERROR - %@", message)
             await MainActor.run {
-                self.lastError = message
-                self.downloadProgress = 0
+                if self.activeDownloadGeneration == loadGen {
+                    self.activeDownloadGeneration &+= 1
+                    self.isDownloadActive = false
+                    self.lastError = message
+                    self.downloadProgress = 0
+                }
             }
             onError?(message)
             throw error
@@ -641,6 +668,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // final value — the filter collapses it to nil since
         // isRunning is now true.
         if state == .idle || state == .failed {
+            activeDownloadGeneration &+= 1
+            isDownloadActive = false
             downloadProgress = 0
         }
     }
@@ -696,6 +725,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
             self.isReady = false
             self.isStreaming = false
             self.currentResult = .empty
+            self.activeDownloadGeneration &+= 1
+            self.isDownloadActive = false
             self.downloadProgress = 0
             self.loadState = .idle
             self.lastLoadError = nil
@@ -706,6 +737,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
                 self.isReady = false
                 self.isStreaming = false
                 self.currentResult = .empty
+                self.activeDownloadGeneration &+= 1
+                self.isDownloadActive = false
                 self.downloadProgress = 0
                 self.loadState = .idle
                 self.lastLoadError = nil
@@ -1728,7 +1761,8 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
     /// `model_not_cached` wire code.
     private func getModelDirectory(
         for language: STTLanguage,
-        allowFetch: Bool
+        allowFetch: Bool,
+        generation: UInt64? = nil
     ) async throws -> URL {
         NSLog(
             "YoozSTTEngine: getModelDirectory(for: %@, allowFetch: %@)",
@@ -1765,15 +1799,44 @@ public final class YoozSTTEngine: ObservableObject, @unchecked Sendable {
         // `model_not_cached` wire code instead of getting flattened
         // into a generic 500.
         try Task.checkCancellation()
-        let snapshotURL = try await STTModelHFDownloader.snapshot(
-            for: language,
-            localFilesOnly: !allowFetch,
-            progress: { fraction in
-                Task { @MainActor in
-                    self.downloadProgress = fraction
+        let downloadGen = await MainActor.run { () -> UInt64 in
+            if let generation {
+                if self.activeDownloadGeneration == generation {
+                    self.isDownloadActive = true
+                }
+                return generation
+            }
+            self.activeDownloadGeneration &+= 1
+            self.isDownloadActive = true
+            return self.activeDownloadGeneration
+        }
+        let snapshotURL: URL
+        do {
+            snapshotURL = try await STTModelHFDownloader.snapshot(
+                for: language,
+                localFilesOnly: !allowFetch,
+                progress: { @MainActor fraction in
+                    guard self.isDownloadActive, self.activeDownloadGeneration == downloadGen else {
+                        return
+                    }
+                    self.downloadProgress = max(self.downloadProgress, min(max(fraction, 0.0), 1.0))
+                }
+            )
+            await MainActor.run {
+                if self.activeDownloadGeneration == downloadGen {
+                    self.isDownloadActive = false
                 }
             }
-        )
+        } catch {
+            await MainActor.run {
+                if self.activeDownloadGeneration == downloadGen {
+                    self.activeDownloadGeneration &+= 1
+                    self.isDownloadActive = false
+                    self.downloadProgress = 0
+                }
+            }
+            throw error
+        }
 
         // Best-effort: after a (possibly fresh) HF fetch, collapse superseded
         // snapshots so repeated STT model updates don't stack on disk (the

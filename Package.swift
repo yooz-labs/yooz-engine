@@ -132,7 +132,10 @@ let package = Package(
         // MARK: - Engine modules (in-process, epic #192)
         .target(
             name: "EngineCore",
-            dependencies: ["YoozEngineWire"],
+            dependencies: [
+                "YoozEngineWire",
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+            ],
             path: "Sources/EngineCore"
         ),
         .target(
@@ -259,10 +262,13 @@ let package = Package(
         // Pure-logic EngineCore unit tests. Mirrors the xcodegen
         // `EngineCoreTests` bundle (project.yml) so this suite also runs under
         // a headless `swift test` — it has no MLX / macro / app-host
-        // dependencies, only `@testable import EngineCore`.
+        // dependencies (only `EngineCore` + `HuggingFace`).
         .testTarget(
             name: "EngineCoreTests",
-            dependencies: ["EngineCore"],
+            dependencies: [
+                "EngineCore",
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+            ],
             path: "Tests/EngineCoreTests"
         ),
         .testTarget(
@@ -282,6 +288,7 @@ let package = Package(
                 "EngineCore",
                 "YoozEngineWire",
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "HuggingFace", package: "swift-huggingface"),
             ],
             path: "Tests/LLMModuleTests"
         ),

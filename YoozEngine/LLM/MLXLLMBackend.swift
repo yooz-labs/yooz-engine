@@ -150,9 +150,11 @@ actor MLXLLMBackend: LLMBackend {
     private(set) var isLoaded = false
 
     /// Download progress (0.0 to 1.0). First-run downloads stream from
-    /// Hugging Face via `#huggingFaceLoadModelContainer`; cached snapshots
+    /// Hugging Face via `ByteProgressMLXDownloader`; cached snapshots
     /// jump straight to 1.0.
     private(set) var downloadProgress: Double = 0
+    private var activeDownloadGeneration: UInt64 = 0
+    private var isDownloadActive = false
 
     private let bundleIdentifier: String
 
@@ -419,42 +421,37 @@ actor MLXLLMBackend: LLMBackend {
             configuration = ModelConfiguration(id: hfID)
         }
 
+        let downloadGeneration: UInt64
+        activeDownloadGeneration &+= 1
+        downloadGeneration = activeDownloadGeneration
+        isDownloadActive = true
+        downloadProgress = 0
+
         do {
-            // Use the explicit `loadModelContainer(from: downloader, using:
-            // tokenizerLoader, configuration:)` form rather than the
-            // `#huggingFaceLoadModelContainer` macro because the macro's
-            // closure-arg expansion currently fails to produce a diagnostic
-            // when the progress handler captures `[weak self]` (Swift compiler
-            // bug observed at swift-5.9 / mlx-swift-lm 3.x). The explicit
-            // form composes the same default downloader (swift-transformers
-            // `Hub` via `#hubDownloader()`) and tokenizer loader macros and
-            // is what the macro itself expands to internally.
+            // Use `ByteProgressMLXDownloader()` (backed by
+            // `EngineCore.ByteProgressHubDownloader`) instead of `#hubDownloader()`
+            // so `progress.fractionCompleted` advances smoothly at 1% byte
+            // intervals even on single-file multi-GB `.safetensors` checkpoints.
             //
             // For a `.directory` configuration the downloader is bypassed; for an
             // `.id` configuration first-run downloads stream into
             // `~/.cache/huggingface/hub/` and cached snapshots reuse that layout.
             let loadedContainer = try await loadModelContainer(
-                from: #hubDownloader(),
+                from: ByteProgressMLXDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: configuration,
-                // Measured behavior of this handler (engine#292, instrumented
-                // against a real 3.44 GB fetch): swift-huggingface's sampling
-                // task calls it ~every 100ms for the whole download (681 calls
-                // observed), and `totalUnitCount` is byte-accurate — but
-                // `completedUnitCount` only advances when a whole FILE lands.
-                // It climbed to exactly 20,081,682 (the small files) and stayed
-                // bit-for-bit constant for the entire multi-GB weights
-                // transfer. So the fraction this feeds is per-file, not
-                // per-byte: honest, but coarse for a single-big-file repo.
-                // Consumers must therefore treat an unchanging fraction as
-                // "still working" (indeterminate), not as a stall.
                 progressHandler: { [weak self] progress in
                     let fraction = progress.fractionCompleted
                     Task {
-                        await self?.setDownloadProgress(fraction)
+                        await self?.setDownloadProgress(fraction, generation: downloadGeneration)
                     }
                 }
             )
+
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+            }
 
             try Task.checkCancellation()
             if modelContainer != nil || isLoaded {
@@ -494,9 +491,19 @@ actor MLXLLMBackend: LLMBackend {
                 }
             }
         } catch is CancellationError {
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw CancellationError()
         } catch let error as LLMError {
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             // Roll back the registration above: no model became resident, so
             // balance `register(.touchUp)` to keep the resident set (and the
             // flush-when-empty signal) accurate. The rollback flushes only if
@@ -505,6 +512,11 @@ actor MLXLLMBackend: LLMBackend {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw error
         } catch {
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             logger.error("Failed to load model: \(error.localizedDescription)")
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw LLMError.loadFailed(error.localizedDescription)
@@ -527,6 +539,8 @@ actor MLXLLMBackend: LLMBackend {
         lastGenerateMetrics = nil
         #endif
         isLoaded = false
+        isDownloadActive = false
+        activeDownloadGeneration &+= 1
         downloadProgress = 0
         // Release this model's residency. Trims the global cache budget to the
         // categories still resident; the freed weight/KV buffers are returned
@@ -1253,9 +1267,12 @@ actor MLXLLMBackend: LLMBackend {
 
     // MARK: - Progress
 
-    private func setDownloadProgress(_ value: Double) {
-        downloadProgress = value
-        logger.debug("Download progress: \(Int(value * 100))%")
+    private func setDownloadProgress(_ value: Double, generation: UInt64) {
+        guard isDownloadActive, generation == activeDownloadGeneration else { return }
+        let clamped = min(max(value, 0.0), 1.0)
+        guard clamped > downloadProgress else { return }
+        downloadProgress = clamped
+        logger.debug("Download progress: \(Int(clamped * 100))%")
     }
 
     // MARK: - Post-Processing

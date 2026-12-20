@@ -1860,27 +1860,12 @@ public actor TouchUpEngine {
             // `inFlightDownloadFractions()` applies below.
             guard loadStates[modelType] == .loading else { return }
             let fraction = await downloadProgress(for: modelType) ?? 0
-            // Publish on a 0.5% move OR at least every ~2s (7 ticks) while a
-            // fetch is in progress (engine#292). The old rule published only
-            // on a >=2% move, so with a per-file source the single 0.58% step
-            // never cleared it and exactly ONE frame escaped per download —
-            // the 0%-forever bar.
-            //
-            // The ~2s arm is a deliberate KEEP-ALIVE, not a progress claim:
-            // measured, `completedUnitCount` is flat for the whole multi-GB
-            // file (see `MLXLLMBackend.load`'s progressHandler comment), so
-            // repeating the same fraction is how a consumer distinguishes
-            // "still downloading" from "engine went away". A consumer must
-            // render an unchanging fraction as indeterminate rather than as
-            // a precise percentage — an identical value arriving every 2s is
-            // the signal for that, and the terminal truth stays
-            // `loadStateChanged`.
+            // Publish on every >=0.5% move (so every 1% byte-accurate step from
+            // `ByteProgressMLXDownloader` emits immediately without flooding
+            // duplicate same-percent frames) OR as a ~2s keep-alive while a
+            // fetch is in progress on slow links.
             let moved = fraction - lastPublished >= 0.005
-            // DO NOT "optimize" this into dedupe-by-value: republishing an
-            // UNCHANGED fraction is the intended keep-alive, and flat
-            // stretches are the normal case (per-file granularity), so
-            // suppressing them reintroduces the frozen-bar bug this fixes.
-            let overdue = fraction > 0 && ticksSincePublish >= 7
+            let overdue = fraction > 0 && ticksSincePublish >= 10
             if fraction > 0, fraction < 1, moved || overdue {
                 lastPublished = fraction
                 ticksSincePublish = 0
@@ -1891,7 +1876,7 @@ public actor TouchUpEngine {
             } else {
                 ticksSincePublish += 1
             }
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: .milliseconds(200))
         }
     }
 
