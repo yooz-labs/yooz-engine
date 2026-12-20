@@ -383,15 +383,95 @@ final class HotKVUnitTests: XCTestCase {
 
     func testPrewarmDoesNotDownloadUncachedWeights() async throws {
         let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: false)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: false)
         let engine = TouchUpEngine(
-            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 16 * gib, environment: [:]),
-            backendFactory: { _, _ in lightStub }
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 64 * gib, environment: [:]),
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
         )
 
-        let response = await engine.prewarmPrefix(mode: .standard)
-        XCTAssertEqual(response.status, .notLoaded)
-        let loads = await lightStub.loadCount
-        XCTAssertEqual(loads, 0, "prewarm must never trigger an HF download for uncached weights")
+        let lightResponse = await engine.prewarmPrefix(mode: .standard)
+        XCTAssertEqual(lightResponse.status, .notLoaded)
+        let lightLoads = await lightStub.loadCount
+        XCTAssertEqual(lightLoads, 0, "prewarm must never trigger an HF download for uncached light weights")
+
+        _ = try await engine.setActiveModel(.yoozQuality, preload: false)
+        let qualityResponse = await engine.prewarmPrefix(mode: .standard)
+        XCTAssertEqual(qualityResponse.status, .notLoaded)
+        let qualityLoads = await qualityStub.loadCount
+        XCTAssertEqual(qualityLoads, 0, "prewarm must never trigger an HF download for uncached quality weights")
+    }
+
+    func testPrewarmPreloadsCachedUnloadedLightAndQualityOnHighRAMMac() async throws {
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 64 * gib, environment: [:]),
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        // 1. Fresh launch with `.yoozLight` cached on disk but not yet loaded -> returns `.reloading`
+        //    and loads + prewarms in the background.
+        _ = try await engine.setActiveModel(.yoozLight, preload: false)
+        let lightPrewarm = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["YoozEngine"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(lightPrewarm.status, .reloading)
+
+        let lightDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < lightDeadline {
+            if await engine.isLightModelLoaded,
+               !(await lightStub.prewarmPrompts.isEmpty) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let lightLoaded = await engine.isLightModelLoaded
+        let lightPrewarmCount = await lightStub.prewarmPrompts.count
+        XCTAssertTrue(lightLoaded, "prewarm must background-load cached-but-unloaded yoozLight")
+        XCTAssertEqual(lightPrewarmCount, 1, "prewarm must warm Hot-KV prefix after background load")
+
+        let lightHit = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["YoozEngine"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(lightHit.status, .hit)
+
+        // 2. Switch to `.yoozQuality` (preload: false) on 64 GB Mac where it is cached on disk
+        //    but not yet loaded -> returns `.reloading` and loads + prewarms in the background.
+        _ = try await engine.setActiveModel(.yoozQuality, preload: false)
+        let qualityPrewarm = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["YoozEngine"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(qualityPrewarm.status, .reloading)
+
+        let qualityDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < qualityDeadline {
+            if await engine.isQualityModelLoaded,
+               !(await qualityStub.prewarmPrompts.isEmpty) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let qualityLoaded = await engine.isQualityModelLoaded
+        let qualityPrewarmCount = await qualityStub.prewarmPrompts.count
+        XCTAssertTrue(qualityLoaded, "prewarm must background-load cached-but-unloaded yoozQuality on 24 GB+ Macs")
+        XCTAssertEqual(qualityPrewarmCount, 1, "prewarm must warm Hot-KV prefix after quality background load")
+
+        let qualityHit = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["YoozEngine"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(qualityHit.status, .hit)
     }
 
     // MARK: - 16 GB Air Residency Governor

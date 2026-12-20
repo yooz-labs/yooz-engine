@@ -46,21 +46,6 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     private var appleBuffer: [Float] = []
     private var closeTriggered = false
 
-    /// Handle for the `beginInteractive()` signal fired from `init` (which
-    /// is synchronous and cannot `await`). The end side awaits this handle
-    /// before calling `endInteractive()`, which enforces begin-happens-
-    /// before-end: without it, a session closed immediately after
-    /// construction could have its (fire-and-forget) end task reach the
-    /// gate actor before the begin task — the end would no-op on the
-    /// underflow guard and the late begin would then leak a permanently
-    /// elevated interactive count, throttling every future background
-    /// generation in the process (engine#228 review finding).
-    private let interactiveBeginTask: Task<Void, Never>
-
-    /// Guards the `endInteractive()` release so the `close()` path and the
-    /// `deinit` backstop can never both fire it. Guarded by `lock`.
-    private var interactiveEndFired = false
-
     init(
         backend: Backend,
         initialContext: STTContext? = nil,
@@ -69,14 +54,6 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
         self.backend = backend
         self.logSink = logSink
         self.contextBinder = STTStreamContextBinder(initialContext: initialContext)
-        // GPU admission (engine#228): an in-process streaming STT session is
-        // just as latency-sensitive as the loopback WS path — signal
-        // interactive load so a concurrently running background MLX
-        // submission (TouchUp/LLM) queues or yields instead of contending
-        // for the GPU. Cleared exactly once via `releaseInteractiveSignal()`
-        // (from `finalizeAndFinish()`, or the `deinit` backstop when a
-        // consumer drops the session without ever calling `close()`).
-        interactiveBeginTask = Task { await MLXAdmissionGate.shared.beginInteractive() }
         let redacted = contextBinder.boundContext?.description ?? "none"
         emitLog("stt.stream.open context=\(redacted)")
     }
@@ -101,49 +78,57 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
         logSink?(message)
     }
 
-    deinit {
-        // Backstop for consumers that drop the session without calling
-        // `close()`: an unbalanced `beginInteractive()` would otherwise
-        // throttle every future background generation for the process
-        // lifetime. No-op when `close()` ran (the usual path).
-        releaseInteractiveSignal()
-    }
-
-    /// Clear this session's interactive signal exactly once, after the
-    /// begin signal has provably landed (awaiting `interactiveBeginTask`
-    /// establishes begin-happens-before-end). Callable from `deinit`
-    /// (synchronous) because the actual gate calls hop to an unstructured
-    /// Task that captures the handles it needs, not `self`.
-    private func releaseInteractiveSignal() {
-        lock.lock()
-        let alreadyFired = interactiveEndFired
-        interactiveEndFired = true
-        lock.unlock()
-        guard !alreadyFired else { return }
-        Task { [interactiveBeginTask] in
-            await interactiveBeginTask.value
+    /// Scope `MLXAdmissionGate.shared` interactive admission strictly around
+    /// active MLX GPU inference (`parakeet` `addAudio` / `finalize`) so an
+    /// open, idle prewarmed stream never leaks `interactiveActive >= 1` across
+    /// recordings and stalls background TouchUp / prewarm calls.
+    ///
+    /// `endInteractive()` is a non-throwing actor method, so it still executes
+    /// even when the enclosing `Task` is cancelled or `operation` throws.
+    private static func withInteractiveAdmission<T>(
+        _ operation: () throws -> T
+    ) async rethrows -> T {
+        await MLXAdmissionGate.shared.beginInteractive()
+        do {
+            let result = try operation()
             await MLXAdmissionGate.shared.endInteractive()
+            return result
+        } catch {
+            await MLXAdmissionGate.shared.endInteractive()
+            throw error
         }
     }
 
     func sendAudio(_ samples: [Float]) async throws {
-        try lock.withLock {
-            guard !closeTriggered else { throw Self.closedError("feed") }
-            let result: StreamingSTTResult
-            switch backend {
-            case .parakeet(let transcriber):
-                let partial = transcriber.addAudio(samples: samples)
-                result = StreamingSTTResult(
-                    type: "partial", text: partial.text, finalized: partial.finalized, draft: partial.draft
-                )
-            case .apple:
+        switch backend {
+        case .parakeet(let transcriber):
+            try lock.withLock {
+                guard !closeTriggered else { throw Self.closedError("feed") }
+            }
+            try await Self.withInteractiveAdmission {
+                try lock.withLock {
+                    guard !closeTriggered else { throw Self.closedError("feed") }
+                    let partial = transcriber.addAudio(samples: samples)
+                    let result = StreamingSTTResult(
+                        type: "partial", text: partial.text, finalized: partial.finalized, draft: partial.draft
+                    )
+                    results.yieldForCurrentRecording(result)
+                }
+            }
+        case .apple:
+            try lock.withLock {
+                guard !closeTriggered else { throw Self.closedError("feed") }
                 appleBuffer.append(contentsOf: samples)
                 // Apple emits an empty heartbeat until final inference.
-                result = StreamingSTTResult(type: "partial", text: "", finalized: "", draft: "")
-            case .custom(let onAudio, _, _):
-                result = onAudio(samples, contextBinder.boundContext)
+                let result = StreamingSTTResult(type: "partial", text: "", finalized: "", draft: "")
+                results.yieldForCurrentRecording(result)
             }
-            results.yieldForCurrentRecording(result)
+        case .custom(let onAudio, _, _):
+            try lock.withLock {
+                guard !closeTriggered else { throw Self.closedError("feed") }
+                let result = onAudio(samples, contextBinder.boundContext)
+                results.yieldForCurrentRecording(result)
+            }
         }
     }
 
@@ -189,26 +174,25 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     }
 
     private func finalizeAndFinish() async {
-        // Pairs the `beginInteractive()` fired from `init`; ordering and
-        // exactly-once are enforced inside `releaseInteractiveSignal()`.
         defer {
             lock.withLock {
                 contextBinder.clearBoundContext()
             }
-            releaseInteractiveSignal()
         }
         let boundContext = activeContext
         do {
             let result: StreamingSTTResult
             switch backend {
             case .parakeet(let transcriber):
-                let final = transcriber.finalize()
-                result = StreamingSTTResult(
-                    type: "final",
-                    text: final.text,
-                    finalized: final.finalized,
-                    draft: ""
-                )
+                result = await Self.withInteractiveAdmission {
+                    let final = transcriber.finalize()
+                    return StreamingSTTResult(
+                        type: "final",
+                        text: final.text,
+                        finalized: final.finalized,
+                        draft: ""
+                    )
+                }
             case .apple(let engine):
                 let buffered = lock.withLock { appleBuffer }
                 let text = try await engine.batchTranscribe(samples: buffered)

@@ -2602,13 +2602,34 @@ final class APIServer: ObservableObject {
             let active = await MainActor.run { currentSTTEngine }
             let body: BatchSTTRequest
             do {
-                body = try await request.decode(as: BatchSTTRequest.self, context: context)
+                let buffer = try await request.body.collect(upTo: context.maxUploadSize)
+                body = try BatchSTTRequest.decodeWire(Data(buffer: buffer))
             } catch {
                 return errorResponse(
                     status: .badRequest,
                     message: "Invalid request body: \(error.localizedDescription)",
                     code: "invalid_request"
                 )
+            }
+            if let expectedBackend = body.expectedBackend {
+                let actualBackend: String
+                switch active {
+                case .appleSTT:
+                    actualBackend = STTEngineCode.appleSTT.rawValue
+                case .parakeet, .fastConformer:
+                    #if canImport(STTModule)
+                    actualBackend = YoozSTTEngine.shared.currentBackend.rawValue
+                    #else
+                    actualBackend = active.rawValue
+                    #endif
+                }
+                if expectedBackend != actualBackend {
+                    return errorResponse(
+                        status: .conflict,
+                        message: "Expected STT backend '\(expectedBackend)' but active backend is '\(actualBackend)'",
+                        code: "backend_mismatch"
+                    )
+                }
             }
             let batchContext = body.context?.validated()
 
@@ -2880,19 +2901,26 @@ final class APIServer: ObservableObject {
                 self?.sttStreamCancel = { abort.flag = true }
             }
 
-            // GPU admission (engine#228): a live streaming STT session is
-            // latency-sensitive ("interactive") regardless of which backend
-            // serves it — even Apple STT, which is not an MLX consumer
-            // itself, still signals interactive load so a concurrently
-            // running MLX TouchUp/LLM ("background") submission queues or
-            // yields instead of contending for the GPU (the whisper#263
-            // evidence: Apple `.fastResults` GPU work starved the MLX
-            // touch-up). The paired `defer` guarantees the signal clears on
-            // every exit path of this closure (clean close, abort, error
-            // return) exactly once per connection, regardless of which
-            // backend branch below is taken.
-            await MLXAdmissionGate.shared.beginInteractive()
-            defer { Task { await MLXAdmissionGate.shared.endInteractive() } }
+            // GPU admission: scope `beginInteractive()` / `endInteractive()`
+            // strictly around active MLX streaming inference calls (never for
+            // the whole WebSocket lifetime), so an open, idle prewarmed
+            // connection does not hold `interactiveActive >= 1` across
+            // recordings and stall background TouchUp / prewarm calls for the
+            // full agingInterval. `endInteractive()` is a non-throwing actor
+            // method so cleanup still runs on error or Task cancellation.
+            func withInteractiveAdmission<T>(
+                _ operation: () async throws -> T
+            ) async rethrows -> T {
+                await MLXAdmissionGate.shared.beginInteractive()
+                do {
+                    let result = try await operation()
+                    await MLXAdmissionGate.shared.endInteractive()
+                    return result
+                } catch {
+                    await MLXAdmissionGate.shared.endInteractive()
+                    throw error
+                }
+            }
 
             #if canImport(AppleSTTModule)
             // Apple STT streaming — Option A (batch-on-close, engine#123):
@@ -3612,7 +3640,9 @@ final class APIServer: ObservableObject {
                         continue
                     }
 
-                    let result = transcriber.addAudio(samples: samples)
+                    let result = await withInteractiveAdmission {
+                        transcriber.addAudio(samples: samples)
+                    }
 
                     let wsResult = WSSTTResult(
                         type: "partial",
@@ -3682,7 +3712,9 @@ final class APIServer: ObservableObject {
             // session is active.
             if let session = qwen3Session {
                 do {
-                    let final = try await session.finalize()
+                    let final = try await withInteractiveAdmission {
+                        try await session.finalize()
+                    }
                     await sendResult(WSSTTResult(
                         type: "final",
                         text: final.text,
@@ -3738,7 +3770,9 @@ final class APIServer: ObservableObject {
                     await metricsSink.record(metric)
                 }
             } else if let transcriber = transcriber {
-                let finalResult = transcriber.finalize()
+                let finalResult = await withInteractiveAdmission {
+                    transcriber.finalize()
+                }
                 await sendResult(WSSTTResult(
                     type: "final",
                     text: finalResult.text,

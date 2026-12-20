@@ -1,5 +1,6 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import CryptoKit
 import Foundation
 
 /// Canonical SentencePiece BPE tokenizer for Parakeet (and FastConformer) vocabularies.
@@ -85,11 +86,45 @@ public struct Tokenizer: Sendable {
     private final class EncodingTablesBox: @unchecked Sendable {
         private let lock = NSLock()
         private var cached: EncodingTables?
+        private var cachedVocabFingerprint: Data?
 
         var isInitialized: Bool {
             lock.lock()
             defer { lock.unlock() }
             return cached != nil
+        }
+
+        func vocabularyFingerprint(vocabulary: [String]) -> Data {
+            lock.lock()
+            if let existing = cachedVocabFingerprint {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            var hasher = SHA256()
+            var countLE = UInt64(vocabulary.count).littleEndian
+            withUnsafeBytes(of: &countLE) { hasher.update(bufferPointer: $0) }
+            var sep: UInt8 = 0
+            for piece in vocabulary {
+                let hashedContiguously: Bool = piece.utf8.withContiguousStorageIfAvailable { buf in
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+                    return true
+                } ?? false
+                if !hashedContiguously {
+                    hasher.update(data: Data(piece.utf8))
+                }
+                withUnsafeBytes(of: &sep) { hasher.update(bufferPointer: $0) }
+            }
+            let digest = Data(hasher.finalize())
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = cachedVocabFingerprint {
+                return existing
+            }
+            cachedVocabFingerprint = digest
+            return digest
         }
 
         func getOrBuild(vocabulary: [String]) -> EncodingTables {
@@ -123,6 +158,12 @@ public struct Tokenizer: Sendable {
     /// Test visibility hook confirming decode-only `.off` paths never allocate encoding tables.
     internal var hasInitializedEncodingTables: Bool {
         encodingTablesBox.isInitialized
+    }
+
+    /// Stable SHA-256 fingerprint of `vocabulary`, lazily computed and cached
+    /// without initializing BPE encoding tables.
+    internal var vocabularyFingerprint: Data {
+        encodingTablesBox.vocabularyFingerprint(vocabulary: vocabulary)
     }
 
     public init(vocabulary: [String]) {

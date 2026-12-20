@@ -424,6 +424,13 @@ final class STTContextWireTests: XCTestCase {
         let batchWithIntent = intentBatchInit([0.5], "en", "normal", true, ctx, BatchSTTRequest.enPTTFinalBiasingIntent)
         XCTAssertEqual(batchWithIntent.context, ctx)
         XCTAssertEqual(batchWithIntent.biasingIntent, "en_ptt_final")
+        XCTAssertNil(batchWithIntent.expectedBackend)
+
+        let expectedBackendBatchInit: ([Float], String, String, Bool?, STTContext?, String?, String?) -> BatchSTTRequest = BatchSTTRequest.init
+        let batchWithBackend = expectedBackendBatchInit(
+            [0.5], "en", "normal", true, ctx, BatchSTTRequest.enPTTFinalBiasingIntent, "parakeet"
+        )
+        XCTAssertEqual(batchWithBackend.expectedBackend, "parakeet")
 
         let legacyTouchUpInit: (
             String,
@@ -453,5 +460,135 @@ final class STTContextWireTests: XCTestCase {
         ) -> TouchUpRequest = TouchUpRequest.init
         let touchUpWithScenario = newTouchUpInit("hello", .light, nil, nil, nil, nil, "terminal")
         XCTAssertEqual(touchUpWithScenario.contextScenario, "terminal")
+    }
+
+    // MARK: - BatchSTTRequest binary wire (YPCM) & expectedBackend
+
+    func testBatchSTTRequestExpectedBackendJSONRoundTripAndNilOmission() throws {
+        let withBackend = BatchSTTRequest(
+            samples: [0.25, -0.5],
+            language: "en",
+            mode: "normal",
+            aligned: nil,
+            context: nil,
+            biasingIntent: nil,
+            expectedBackend: "parakeet"
+        )
+        let encoded = try JSONEncoder().encode(withBackend)
+        let json = try jsonObject(from: encoded)
+        XCTAssertEqual(json["expectedBackend"] as? String, "parakeet")
+        let decoded = try BatchSTTRequest.decodeWire(encoded)
+        XCTAssertEqual(decoded, withBackend)
+
+        let withoutBackend = BatchSTTRequest(samples: [0.25], language: "en", mode: "normal")
+        let omittedJSON = try jsonObject(from: JSONEncoder().encode(withoutBackend))
+        XCTAssertNil(omittedJSON["expectedBackend"], "Nil expectedBackend must be omitted on JSON encode")
+    }
+
+    func testBatchSTTRequestBinaryWireRoundTripAcrossSizesAndFields() throws {
+        let ctx = STTContext(
+            hotwords: ["YoozEngine", "Parakeet"],
+            domainHint: "code_editor",
+            sessionGeneration: 19
+        )
+        let largeSamples = (0..<16_000).map { i in
+            Float(sin(Double(i) * 0.01))
+        }
+        let cases: [(samples: [Float], aligned: Bool?, context: STTContext?, intent: String?, backend: String?)] = [
+            ([], nil, nil, nil, nil),
+            ([0.125], true, ctx, BatchSTTRequest.enPTTFinalBiasingIntent, "parakeet"),
+            (largeSamples, false, ctx, BatchSTTRequest.qwenBatchContextBiasingIntent, "qwen3_asr_preview"),
+        ]
+
+        for testCase in cases {
+            let request = BatchSTTRequest(
+                samples: testCase.samples,
+                language: "en",
+                mode: "whispered",
+                aligned: testCase.aligned,
+                context: testCase.context,
+                biasingIntent: testCase.intent,
+                expectedBackend: testCase.backend
+            )
+            let wire = try request.encodeBinaryWire()
+            XCTAssertGreaterThanOrEqual(wire.count, 8)
+            XCTAssertEqual(Array(wire.prefix(4)), BatchSTTRequest.binaryWireMagic)
+
+            let decoded = try BatchSTTRequest.decodeWire(wire)
+            XCTAssertEqual(decoded, request)
+
+            // Also verify non-zero Data slice startIndex decodes identically.
+            var prefixed = Data([0xAA, 0xBB])
+            prefixed.append(wire)
+            let slicedDecoded = try BatchSTTRequest.decodeWire(prefixed.dropFirst(2))
+            XCTAssertEqual(slicedDecoded, request)
+        }
+    }
+
+    func testBatchSTTRequestBinaryWireRejectsMalformedPayloads() throws {
+        let valid = try BatchSTTRequest(samples: [0.1, 0.2], language: "en", mode: "normal").encodeBinaryWire()
+
+        // 1. Truncated header (< 8 bytes)
+        let truncatedHeader = Data(BatchSTTRequest.binaryWireMagic + [0x01, 0x02])
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(truncatedHeader)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 2. Zero metadata length
+        let zeroMetaLen = Data(BatchSTTRequest.binaryWireMagic + [0, 0, 0, 0])
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(zeroMetaLen)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 3. Absurd metadata length (> max limit)
+        let hugeMetaLen = Data(BatchSTTRequest.binaryWireMagic + [0xFF, 0xFF, 0xFF, 0x7F])
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(hugeMetaLen)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 4. Truncated PCM payload (missing 1 byte)
+        let truncatedPCM = valid.dropLast(1)
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(Data(truncatedPCM))) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 5. Trailing garbage PCM bytes
+        var trailingPCM = valid
+        trailingPCM.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(trailingPCM)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 6. Negative sampleCount in metadata
+        let negMeta = Data(#"{"language":"en","mode":"normal","sampleCount":-1}"#.utf8)
+        var negLenLE = UInt32(negMeta.count).littleEndian
+        var negFrame = Data(BatchSTTRequest.binaryWireMagic)
+        withUnsafeBytes(of: &negLenLE) { negFrame.append(contentsOf: $0) }
+        negFrame.append(negMeta)
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(negFrame)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+
+        // 7. Invalid JSON inside metadata slice
+        let badMeta = Data("not-json".utf8)
+        var badLenLE = UInt32(badMeta.count).littleEndian
+        var badFrame = Data(BatchSTTRequest.binaryWireMagic)
+        withUnsafeBytes(of: &badLenLE) { badFrame.append(contentsOf: $0) }
+        badFrame.append(badMeta)
+        XCTAssertThrowsError(try BatchSTTRequest.decodeWire(badFrame)) { error in
+            XCTAssertTrue(error is DecodingError, "Expected DecodingError, got \(error)")
+        }
+    }
+
+    func testBatchSTTRequestDecodeWirePreservesLegacyJSONParity() throws {
+        let legacyJSON = #"{"samples":[0.1,-0.2,0.3],"language":"fr","mode":"whispered"}"#
+        let decoded = try BatchSTTRequest.decodeWire(Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.samples, [0.1, -0.2, 0.3])
+        XCTAssertEqual(decoded.language, "fr")
+        XCTAssertEqual(decoded.mode, "whispered")
+        XCTAssertNil(decoded.aligned)
+        XCTAssertNil(decoded.context)
+        XCTAssertNil(decoded.biasingIntent)
+        XCTAssertNil(decoded.expectedBackend)
     }
 }

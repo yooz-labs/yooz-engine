@@ -47,6 +47,35 @@ public struct STTClient: Sendable {
         return try JSONDecoder().decode(TranscriptionResult.self, from: data)
     }
 
+    /// Batch transcribe an audio buffer using the compact `"YPCM"` binary
+    /// Float32 PCM wire format (`BatchSTTRequest.encodeBinaryWire()`) to
+    /// eliminate JSON float encode/decode overhead on large dictation buffers.
+    ///
+    /// When `expectedBackend` is non-nil, the engine verifies atomically that
+    /// the active STT backend matches before running transcription, failing
+    /// fast with HTTP 409 `backend_mismatch` on mismatch.
+    public func transcribeBinary(
+        audioSamples: [Float],
+        language: STTLanguage = .english,
+        mode: AudioMode = .normal,
+        context: STTContext? = nil,
+        biasingIntent: String? = nil,
+        expectedBackend: String? = nil
+    ) async throws -> TranscriptionResult {
+        let request = BatchSTTRequest(
+            samples: audioSamples,
+            language: language.rawValue,
+            mode: mode.rawValue,
+            aligned: nil,
+            context: context,
+            biasingIntent: biasingIntent,
+            expectedBackend: expectedBackend
+        )
+        let body = try request.encodeBinaryWire()
+        let data = try await engine.post("/v1/stt/batch", body: body)
+        return try JSONDecoder().decode(TranscriptionResult.self, from: data)
+    }
+
     /// Batch transcribe with word/token-level timestamps.
     ///
     /// Identical to `transcribe(...)` but sets the server-side `aligned` flag

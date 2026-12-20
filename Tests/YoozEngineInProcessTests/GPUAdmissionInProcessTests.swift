@@ -103,6 +103,50 @@ final class GPUAdmissionInProcessTests: XCTestCase {
         )
     }
 
+    func testIdlePrewarmedStreamDoesNotStallBackgroundAdmissionCheckpoint() async throws {
+        let before = await MLXAdmissionGate.shared.queueState
+
+        // Open a prewarmed stream session and keep it open and idle across
+        // recordings (mirroring Nava's StreamCoordinator lifecycle).
+        let session = InProcessSTTStreamSession(backend: .apple(AppleSTTEngine.shared))
+        defer { session.close() }
+
+        let stateWhileOpen = await MLXAdmissionGate.shared.queueState
+        XCTAssertEqual(
+            stateWhileOpen.interactiveActive,
+            before.interactiveActive,
+            "An open idle stream session must not hold interactiveActive >= 1"
+        )
+
+        // Reset between recordings without closing the stream.
+        try await session.resetSession(context: nil)
+
+        let stateAfterReset = await MLXAdmissionGate.shared.queueState
+        XCTAssertEqual(
+            stateAfterReset.interactiveActive,
+            before.interactiveActive,
+            "resetSession on a prewarmed stream must not hold interactiveActive >= 1"
+        )
+
+        // A background admission checkpoint (TouchUp / prewarm) must pass
+        // immediately (< 100 ms) without hitting the 2,000 ms aging stall.
+        let start = ContinuousClock.now
+        try await MLXAdmissionGate.shared.checkpoint()
+        let elapsed = start.duration(to: .now)
+        let after = await MLXAdmissionGate.shared.queueState
+
+        XCTAssertLessThan(
+            elapsed,
+            .milliseconds(100),
+            "Background admission checkpoint stalled for \(elapsed) while prewarmed stream was idle"
+        )
+        XCTAssertEqual(
+            after.backgroundForcedByAging,
+            before.backgroundForcedByAging,
+            "Background checkpoint must not age out while prewarmed stream is idle"
+        )
+    }
+
     // MARK: - workloadClass wire contract (in-process TouchUp)
 
     private func touchUpBody(workloadClassJSON: String?) -> Data {

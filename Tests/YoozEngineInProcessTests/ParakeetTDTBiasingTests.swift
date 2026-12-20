@@ -2926,4 +2926,68 @@ final class ParakeetTDTBiasingTests: XCTestCase {
     private static func round2(_ v: Double) -> Double {
         (v * 100.0).rounded() / 100.0
     }
+
+    // MARK: - C2.2 Biasing Automaton Cache
+
+    func testBiasingAutomatonCacheHitsNormalizesAndIsolatesByVocabAndLRU() {
+        let vocabA = [
+            "<unk>", "▁cat", "▁dog", "▁bat",
+            "▁", "▁c", "▁ca", "▁d", "▁do", "▁b", "▁ba",
+            "c", "a", "t", "d", "o", "g", "b",
+        ]
+        let vocabB = [
+            "<unk>", "▁bat", "▁cat", "▁dog",
+            "▁", "▁c", "▁ca", "▁d", "▁do", "▁b", "▁ba",
+            "c", "a", "t", "d", "o", "g", "b",
+        ]
+        let tokA1 = Tokenizer(vocabulary: vocabA)
+        let tokA2 = Tokenizer(vocabulary: vocabA)
+        let tokB = Tokenizer(vocabulary: vocabB)
+        let cfg = ParakeetBiasingConfig.frozenProductionC22
+        let cache = ParakeetBiasingAutomatonCache(maxEntries: 2)
+
+        // First build misses.
+        let first = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokA1, config: cfg)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertEqual(first.phraseCount, 2)
+        XCTAssertEqual(cache.missCount, 1)
+        XCTAssertEqual(cache.hitCount, 0)
+        XCTAssertEqual(cache.count, 1)
+
+        // Identical hotwords with surrounding whitespace / ignored too-short items hit.
+        let second = cache.automaton(
+            hotwords: ["  cat ", " ", "x", "\tdog\n"],
+            tokenizer: tokA2,
+            config: cfg
+        )
+        XCTAssertEqual(cache.missCount, 1)
+        XCTAssertEqual(cache.hitCount, 1)
+        XCTAssertEqual(second.phraseCount, first.phraseCount)
+        XCTAssertEqual(second.allTrieTokenIDs, first.allTrieTokenIDs)
+        XCTAssertEqual(second.rootTokenIDs, first.rootTokenIDs)
+
+        // Different vocabulary (different token IDs for the same strings) must NOT collide.
+        let otherVocab = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokB, config: cfg)
+        XCTAssertFalse(otherVocab.isEmpty)
+        XCTAssertEqual(cache.missCount, 2)
+        XCTAssertEqual(cache.hitCount, 1)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertNotEqual(otherVocab.allTrieTokenIDs, first.allTrieTokenIDs)
+
+        // LRU eviction: refresh entry 1 (tokA1), then insert entry 3 -> entry 2 (tokB) is evicted.
+        _ = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokA1, config: cfg)
+        XCTAssertEqual(cache.hitCount, 2)
+
+        _ = cache.automaton(hotwords: ["bat"], tokenizer: tokA1, config: cfg)
+        XCTAssertEqual(cache.missCount, 3)
+        XCTAssertEqual(cache.count, 2)
+
+        // Entry 1 (tokA1, ["cat", "dog"]) must still be cached.
+        _ = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokA1, config: cfg)
+        XCTAssertEqual(cache.hitCount, 3)
+
+        // Evicted entry 2 (tokB) must miss on re-request.
+        _ = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokB, config: cfg)
+        XCTAssertEqual(cache.missCount, 4)
+    }
 }
