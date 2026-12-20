@@ -797,12 +797,16 @@ public actor TouchUpEngine {
         workloadClass: MLXWorkloadClass = .background,
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil,
-        contextScenario: String? = nil
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         let replacementStructs = replacements.map {
             TouchUpProcessor.Replacement(original: $0.original, replacement: $0.replacement)
         }
-        let cappedVocabulary = Self.cappedContextVocabulary(contextVocabulary)
+        _ = Self.cappedContextVocabulary(contextVocabulary)
 
         // Mode off: no LLM cleanup is requested — return regex-only (voice
         // commands) without loading any model. Must precede the lazy-load below
@@ -826,7 +830,14 @@ public actor TouchUpEngine {
         }
         guard await light.isLoaded else {
             logger.warning("Light model unavailable, using regex-only processing")
-            return TouchUpProcessor.processRegexOnly(text: text, replacements: replacementStructs)
+            return TouchUpProcessor.processRegexOnly(
+                text: text,
+                replacements: replacementStructs,
+                applyLegacyCommands: Self.resolvedApplyLegacyCommands(
+                    structureMode: structureMode,
+                    enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
+                )
+            )
         }
 
         // If we have replacements, ensure quality model is loaded (unless governor
@@ -868,50 +879,59 @@ public actor TouchUpEngine {
 
         // Route to appropriate processing
         if replacements.isEmpty || !qualityAvailable {
-            var result = await TouchUpProcessor.process(
+            let degradedReason = (!replacements.isEmpty ? qualityLoadError.map { "Quality model unavailable: \($0)" } : nil)
+            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
                 text: text,
                 replacements: [],
                 lightModel: light,
-                qualityModel: light,
+                targetModel: light,
+                reportedModelUsed: .light,
                 proofreadPrompt: proofreadPrompt,
-                workloadClass: workloadClass
-            )
-            // If quality was needed but failed to load, report degraded service
-            if !replacements.isEmpty, let loadError = qualityLoadError {
-                result = TouchUpProcessor.ProcessResult(
-                    text: result.text,
-                    keepDecisions: result.keepDecisions,
-                    modelUsed: result.modelUsed,
-                    latencyMs: result.latencyMs,
-                    fallbackReason: "Quality model unavailable: \(loadError)"
-                )
-            }
-            return result
+                workloadClass: workloadClass,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
+                fallbackReasonOverride: degradedReason
+            ))
         } else if let quality = backends[.yoozQuality] {
             qualityInUseCount += 1
             defer {
                 qualityInUseCount -= 1
                 touchQualityActivity()
             }
-            return await TouchUpProcessor.process(
+            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
                 text: text,
                 replacements: replacementStructs,
                 lightModel: light,
-                qualityModel: quality,
+                targetModel: quality,
+                reportedModelUsed: .quality,
                 proofreadPrompt: proofreadPrompt,
-                workloadClass: workloadClass
-            )
+                workloadClass: workloadClass,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
+                fallbackReasonOverride: nil
+            ))
         } else {
-            // Should not reach here since qualityAvailable was true,
-            // but fall back to light model to be safe
-            return await TouchUpProcessor.process(
+            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
                 text: text,
                 replacements: [],
                 lightModel: light,
-                qualityModel: light,
+                targetModel: light,
+                reportedModelUsed: .light,
                 proofreadPrompt: proofreadPrompt,
-                workloadClass: workloadClass
-            )
+                workloadClass: workloadClass,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
+                fallbackReasonOverride: nil
+            ))
         }
     }
 
@@ -931,7 +951,11 @@ public actor TouchUpEngine {
         mode: TouchUpMode,
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil,
-        contextScenario: String? = nil
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -946,14 +970,21 @@ public actor TouchUpEngine {
             var result = await process(
                 text: text, mode: mode,
                 contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                contextScenario: contextScenario
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
             )
             result = TouchUpProcessor.ProcessResult(
                 text: result.text,
                 keepDecisions: result.keepDecisions,
                 modelUsed: result.modelUsed,
                 latencyMs: result.latencyMs,
-                fallbackReason: "Foundation Models not available, used MLX"
+                fallbackReason: "Foundation Models not available, used MLX",
+                structureKind: result.structureKind,
+                structureItemCount: result.structureItemCount,
+                stage1Used: result.stage1Used
             )
             return result
         }
@@ -2030,6 +2061,7 @@ public actor TouchUpEngine {
         )
     }
 
+    // swiftlint:disable:next function_parameter_count
     private func runLoadedPrewarm(
         targetType: LLMModelType,
         targetBackend: any LLMBackend,
@@ -2048,10 +2080,22 @@ public actor TouchUpEngine {
             }
         }
         do {
+            let adapters = await targetBackend.registeredAdapterIDs
+            let touchUpAdapterId: String? = (targetType == .yoozQuality && adapters.contains("nava-touchup"))
+                ? "nava-touchup"
+                : nil
             let outcome = try await targetBackend.prewarm(
                 systemPrompt: prompt,
-                workloadClass: workloadClass
+                workloadClass: workloadClass,
+                adapterId: touchUpAdapterId
             )
+            if targetType == .yoozQuality, adapters.contains("nava-structure") {
+                _ = try? await targetBackend.prewarm(
+                    systemPrompt: YoozPrompts.navaStructure,
+                    workloadClass: workloadClass,
+                    adapterId: "nava-structure"
+                )
+            }
             return TouchUpPrewarmResponse(
                 status: outcome.wasHit ? .hit : .warmed,
                 tokenCount: outcome.tokenCount,
@@ -2103,10 +2147,22 @@ public actor TouchUpEngine {
             }
         }
         guard EngineConfig.isTouchUpPrewarmEnabled() else { return }
+        let adapters = await targetBackend.registeredAdapterIDs
+        let touchUpAdapterId: String? = (modelType == .yoozQuality && adapters.contains("nava-touchup"))
+            ? "nava-touchup"
+            : nil
         _ = try? await targetBackend.prewarm(
             systemPrompt: pending.prompt,
-            workloadClass: pending.workloadClass
+            workloadClass: pending.workloadClass,
+            adapterId: touchUpAdapterId
         )
+        if modelType == .yoozQuality, adapters.contains("nava-structure") {
+            _ = try? await targetBackend.prewarm(
+                systemPrompt: YoozPrompts.navaStructure,
+                workloadClass: pending.workloadClass,
+                adapterId: "nava-structure"
+            )
+        }
     }
 
     /// Process text through the currently active model. Used by the
@@ -2128,21 +2184,36 @@ public actor TouchUpEngine {
         workloadClass: MLXWorkloadClass = .background,
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil,
-        contextScenario: String? = nil
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) async -> TouchUpProcessor.ProcessResult {
         await restorePersistedSelectionIfNeeded()
+        if mode == .off {
+            return processRegexOnly(text: text, replacements: replacements)
+        }
         switch await activeModel {
         case .foundationModels:
             return await processWithFoundationModels(
                 text: text, mode: mode,
                 contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                contextScenario: contextScenario
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
             )
         case .yoozLight:
             return await process(
                 text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
                 contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                contextScenario: contextScenario
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
             )
         case .yoozQuality:
             // On <= 16 GB Air after idle/pressure unload (or while Quality 4B is reloading
@@ -2168,7 +2239,11 @@ public actor TouchUpEngine {
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                    contextScenario: contextScenario
+                    contextScenario: contextScenario,
+                    structureMode: structureMode,
+                    bulletStyle: bulletStyle,
+                    isPushToTalk: isPushToTalk,
+                    enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
                 )
             }
 
@@ -2185,14 +2260,22 @@ public actor TouchUpEngine {
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                    contextScenario: contextScenario
+                    contextScenario: contextScenario,
+                    structureMode: structureMode,
+                    bulletStyle: bulletStyle,
+                    isPushToTalk: isPushToTalk,
+                    enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
                 )
             }
             guard let quality = backends[.yoozQuality], await quality.isLoaded else {
                 return await process(
                     text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
-                    contextScenario: contextScenario
+                    contextScenario: contextScenario,
+                    structureMode: structureMode,
+                    bulletStyle: bulletStyle,
+                    isPushToTalk: isPushToTalk,
+                    enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
                 )
             }
             qualityInUseCount += 1
@@ -2213,26 +2296,326 @@ public actor TouchUpEngine {
                     original: $0.original, replacement: $0.replacement
                 )
             }
-            let result = await TouchUpProcessor.process(
+            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
                 text: text,
                 replacements: replacementStructs,
                 lightModel: quality,
-                qualityModel: quality,
+                targetModel: quality,
+                reportedModelUsed: .quality,
                 proofreadPrompt: proofreadPrompt,
-                workloadClass: workloadClass
+                workloadClass: workloadClass,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
+                fallbackReasonOverride: nil
+            ))
+        }
+    }
+
+    // MARK: - Stage-0/1/2A/3 Structure Pipeline Orchestration
+
+    private struct MLXTouchUpExecutionRequest {
+        let text: String
+        let replacements: [TouchUpProcessor.Replacement]
+        let lightModel: any LLMBackend
+        let targetModel: any LLMBackend
+        let reportedModelUsed: TouchUpProcessor.ModelUsed
+        let proofreadPrompt: String
+        let workloadClass: MLXWorkloadClass
+        let contextScenario: String?
+        let structureMode: String?
+        let bulletStyle: String?
+        let isPushToTalk: Bool?
+        let enableLegacySpokenPunctuation: Bool?
+        let fallbackReasonOverride: String?
+    }
+
+    private static func resolvedApplyLegacyCommands(
+        structureMode: String?,
+        enableLegacySpokenPunctuation: Bool?
+    ) -> Bool {
+        if let explicit = enableLegacySpokenPunctuation {
+            return explicit
+        }
+        let parsed = StructureMode(rawWireValue: structureMode)
+        return parsed != .explicit && parsed != .smart
+    }
+
+    private func executeMLXTouchUp(
+        _ request: MLXTouchUpExecutionRequest
+    ) async -> TouchUpProcessor.ProcessResult {
+        let text = request.text
+        let replacements = request.replacements
+        let lightModel = request.lightModel
+        let targetModel = request.targetModel
+        let reportedModelUsed = request.reportedModelUsed
+        let proofreadPrompt = request.proofreadPrompt
+        let workloadClass = request.workloadClass
+        let contextScenario = request.contextScenario
+        let structureMode = request.structureMode
+        let bulletStyle = request.bulletStyle
+        let isPushToTalk = request.isPushToTalk
+        let enableLegacySpokenPunctuation = request.enableLegacySpokenPunctuation
+        let fallbackReasonOverride = request.fallbackReasonOverride
+
+        let parsedMode = StructureMode(rawWireValue: structureMode)
+        let isStructureOptedIn = (parsedMode == .explicit || parsedMode == .smart)
+        let applyLegacyCommands = Self.resolvedApplyLegacyCommands(
+            structureMode: structureMode,
+            enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
+        )
+
+        let targetModelType = await targetModel.modelType
+        let registeredAdapters = await targetModel.registeredAdapterIDs
+        let touchUpAdapterId: String? = (
+            targetModelType == .yoozQuality && registeredAdapters.contains("nava-touchup")
+        ) ? "nava-touchup" : nil
+        let hasNavaStructure = (
+            targetModelType == .yoozQuality && registeredAdapters.contains("nava-structure")
+        )
+
+        guard isStructureOptedIn, let activeStructureMode = parsedMode else {
+            let singlePass = await TouchUpProcessor.process(
+                text: text,
+                replacements: replacements,
+                lightModel: lightModel,
+                qualityModel: targetModel,
+                proofreadPrompt: proofreadPrompt,
+                workloadClass: workloadClass,
+                adapterId: touchUpAdapterId,
+                applyLegacyCommands: applyLegacyCommands
             )
-            // Relabel: `TouchUpProcessor.process` hard-codes the
-            // `modelUsed` field based on which routing slot it took,
-            // not which backend the slot held. The picker explicitly
-            // ran inference through the quality backend, so the
-            // user-visible report should say so.
+            let finalModelUsed: TouchUpProcessor.ModelUsed = (
+                reportedModelUsed == .quality && singlePass.modelUsed == .light
+            ) ? .quality : singlePass.modelUsed
+            let isOffWireMode = (parsedMode == .off)
             return TouchUpProcessor.ProcessResult(
-                text: result.text,
-                keepDecisions: result.keepDecisions,
-                modelUsed: result.modelUsed == .light ? .quality : result.modelUsed,
-                latencyMs: result.latencyMs,
-                fallbackReason: result.fallbackReason
+                text: singlePass.text,
+                keepDecisions: singlePass.keepDecisions,
+                modelUsed: finalModelUsed,
+                latencyMs: singlePass.latencyMs,
+                fallbackReason: fallbackReasonOverride ?? singlePass.fallbackReason,
+                structureKind: isOffWireMode ? StructureKind.prose.rawValue : nil,
+                structureItemCount: nil,
+                stage1Used: isOffWireMode ? false : nil
             )
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let resolvedScenario = contextScenario?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? "prose"
+        let resolvedBulletStyle = BulletStyle(rawWireValue: bulletStyle)
+        let resolvedPushToTalk = isPushToTalk ?? false
+
+        let stage0InputText = applyLegacyCommands ? TouchUpProcessor.applyCommands(text) : text
+        let decision = Stage0StructureGate.decide(
+            text: stage0InputText,
+            scenario: resolvedScenario,
+            mode: activeStructureMode,
+            isPushToTalk: resolvedPushToTalk
+        )
+
+        var verifiedPlan: StructuredUtterancePlan?
+        var stage1Used = false
+
+        switch decision {
+        case .skip:
+            verifiedPlan = nil
+        case .explicitSplit(let splitPlan):
+            if StructureLosslessGuard.verify(raw: stage0InputText, plan: splitPlan) {
+                verifiedPlan = splitPlan
+            } else {
+                verifiedPlan = nil
+            }
+        case .runStage1Model:
+            if hasNavaStructure {
+                let stage1UserPrompt = YoozPrompts.navaStructureUserMessage(
+                    scenario: resolvedScenario,
+                    transcript: stage0InputText
+                )
+                do {
+                    let rawStage1 = try await generateStage1WithTimeout(
+                        backend: targetModel,
+                        prompt: stage1UserPrompt,
+                        workloadClass: workloadClass,
+                        timeoutSeconds: EngineConfig.stage1StructureTimeoutSeconds()
+                    )
+                    if let parsedPlan = StructurePipeline.parseStructuredPlan(rawStage1) {
+                        stage1Used = true
+                        if parsedPlan.kind != .prose,
+                           StructureLosslessGuard.verify(raw: stage0InputText, plan: parsedPlan) {
+                            verifiedPlan = parsedPlan
+                        } else {
+                            verifiedPlan = nil
+                        }
+                    } else {
+                        logger.debug("Stage-1 returned unparsable output; failing open to prose")
+                        verifiedPlan = nil
+                        stage1Used = false
+                    }
+                } catch is CancellationError {
+                    logger.debug("Stage-1 structure generation cancelled; failing open to skip")
+                    verifiedPlan = nil
+                    stage1Used = false
+                } catch {
+                    logger.debug("Stage-1 structure generation fell back to skip: \(error.localizedDescription)")
+                    verifiedPlan = nil
+                    stage1Used = false
+                }
+            } else {
+                verifiedPlan = nil
+            }
+        }
+
+        if let plan = verifiedPlan, plan.kind != .prose, replacements.isEmpty {
+            do {
+                let polishedLead: String?
+                if let lead = plan.lead {
+                    polishedLead = try await polishStructureSegment(
+                        lead,
+                        backend: targetModel,
+                        proofreadPrompt: proofreadPrompt,
+                        workloadClass: workloadClass,
+                        adapterId: touchUpAdapterId
+                    )
+                } else {
+                    polishedLead = nil
+                }
+
+                var polishedItems: [String] = []
+                polishedItems.reserveCapacity(plan.items.count)
+                for item in plan.items {
+                    let polished = try await polishStructureSegment(
+                        item,
+                        backend: targetModel,
+                        proofreadPrompt: proofreadPrompt,
+                        workloadClass: workloadClass,
+                        adapterId: touchUpAdapterId
+                    )
+                    polishedItems.append(polished)
+                }
+
+                let polishedTail: String?
+                if let tail = plan.tail {
+                    polishedTail = try await polishStructureSegment(
+                        tail,
+                        backend: targetModel,
+                        proofreadPrompt: proofreadPrompt,
+                        workloadClass: workloadClass,
+                        adapterId: touchUpAdapterId
+                    )
+                } else {
+                    polishedTail = nil
+                }
+
+                let rendered = StructuredFormatRenderer.render(
+                    plan: plan,
+                    polishedLead: polishedLead,
+                    polishedItems: polishedItems,
+                    polishedTail: polishedTail,
+                    scenario: resolvedScenario,
+                    bulletStyle: resolvedBulletStyle
+                )
+                let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+                return TouchUpProcessor.ProcessResult(
+                    text: rendered,
+                    keepDecisions: [],
+                    modelUsed: reportedModelUsed,
+                    latencyMs: latencyMs,
+                    fallbackReason: fallbackReasonOverride,
+                    structureKind: plan.kind.rawValue,
+                    structureItemCount: plan.items.count,
+                    stage1Used: stage1Used
+                )
+            } catch is CancellationError {
+                let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+                return TouchUpProcessor.ProcessResult(
+                    text: stage0InputText,
+                    keepDecisions: [],
+                    modelUsed: .fallbackRegex,
+                    latencyMs: latencyMs,
+                    fallbackReason: "Generation cancelled",
+                    structureKind: StructureKind.prose.rawValue,
+                    structureItemCount: nil,
+                    stage1Used: stage1Used
+                )
+            } catch {
+                logger.warning("Stage-2A per-item loop failed, falling back to single-pass: \(error.localizedDescription)")
+            }
+        }
+
+        // Plain prose, `.skip`, or fail-open fallback: run exact single-pass Touch-Up path.
+        let singlePass = await TouchUpProcessor.process(
+            text: text,
+            replacements: replacements,
+            lightModel: lightModel,
+            qualityModel: targetModel,
+            proofreadPrompt: proofreadPrompt,
+            workloadClass: workloadClass,
+            adapterId: touchUpAdapterId,
+            applyLegacyCommands: applyLegacyCommands
+        )
+        let finalModelUsed: TouchUpProcessor.ModelUsed = (
+            reportedModelUsed == .quality && singlePass.modelUsed == .light
+        ) ? .quality : singlePass.modelUsed
+        return TouchUpProcessor.ProcessResult(
+            text: singlePass.text,
+            keepDecisions: singlePass.keepDecisions,
+            modelUsed: finalModelUsed,
+            latencyMs: singlePass.latencyMs,
+            fallbackReason: fallbackReasonOverride ?? singlePass.fallbackReason,
+            structureKind: StructureKind.prose.rawValue,
+            structureItemCount: nil,
+            stage1Used: stage1Used
+        )
+    }
+
+    private func polishStructureSegment(
+        _ segment: String,
+        backend: any LLMBackend,
+        proofreadPrompt: String,
+        workloadClass: MLXWorkloadClass,
+        adapterId: String?
+    ) async throws -> String {
+        let rawResponse = try await backend.generate(
+            prompt: segment,
+            systemPrompt: proofreadPrompt,
+            workloadClass: workloadClass,
+            postProcess: true,
+            adapterId: adapterId
+        )
+        return parseProofreadResponse(rawResponse, fallback: segment).text
+    }
+
+    private func generateStage1WithTimeout(
+        backend: any LLMBackend,
+        prompt: String,
+        workloadClass: MLXWorkloadClass,
+        timeoutSeconds: Double
+    ) async throws -> String {
+        try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await backend.generate(
+                    prompt: prompt,
+                    systemPrompt: YoozPrompts.navaStructure,
+                    workloadClass: workloadClass,
+                    postProcess: false,
+                    adapterId: "nava-structure"
+                )
+            }
+            group.addTask {
+                let nanos = UInt64(max(0.01, timeoutSeconds) * 1_000_000_000)
+                try await Task.sleep(nanoseconds: nanos)
+                throw LLMError.generationFailed("Stage-1 structure timeout after \(timeoutSeconds)s")
+            }
+            guard let first = try await group.next() else {
+                throw LLMError.generationFailed("Stage-1 structure returned no result")
+            }
+            group.cancelAll()
+            return first
         }
     }
 

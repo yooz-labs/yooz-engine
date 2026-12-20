@@ -18,6 +18,26 @@ struct LLMCatalogEntry: Sendable {
     let purpose: LLMModelPurpose
 }
 
+/// Curated shared-base LoRA adapter entry loaded on top of a base `LLMModelCatalog` model.
+public struct LLMAdapterCatalogEntry: Sendable, Equatable {
+    public let id: String
+    public let baseModelID: String
+    public let huggingFaceID: String
+    public let estimatedSize: Int64
+
+    public init(
+        id: String,
+        baseModelID: String,
+        huggingFaceID: String,
+        estimatedSize: Int64
+    ) {
+        self.id = id
+        self.baseModelID = baseModelID
+        self.huggingFaceID = huggingFaceID
+        self.estimatedSize = estimatedSize
+    }
+}
+
 /// The engine's curated list of servable LLM models (engine#303), and the
 /// bridge from that list into the EngineCore disk-hygiene layer.
 ///
@@ -96,6 +116,48 @@ public enum LLMModelCatalog {
     /// repo id (alias resolution) — see `LLMModelType.init(rawValue:)`.
     static func entry(rawValue: String) -> LLMCatalogEntry? {
         entries.first { $0.id == rawValue || $0.huggingFaceID == rawValue }
+    }
+
+    /// Curated shared-base LoRA adapters layered onto `yooz-instruct-4b`
+    /// (`YoozLabs/Qwen3.5-4B-qat-lean-4bit-mlx`).
+    public static let adapters: [LLMAdapterCatalogEntry] = {
+        let curated: [LLMAdapterCatalogEntry] = [
+            LLMAdapterCatalogEntry(
+                id: "nava-touchup",
+                baseModelID: "yooz-instruct-4b",
+                huggingFaceID: "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B",
+                estimatedSize: 16 * 1024 * 1024
+            ),
+            LLMAdapterCatalogEntry(
+                id: "nava-structure",
+                baseModelID: "yooz-instruct-4b",
+                huggingFaceID: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B",
+                estimatedSize: 9 * 1024 * 1024
+            ),
+        ]
+        for adapter in curated {
+            precondition(
+                adapter.huggingFaceID.hasPrefix("YoozLabs/"),
+                "LLMModelCatalog adapter '\(adapter.id)' huggingFaceID " +
+                    "'\(adapter.huggingFaceID)' must start with 'YoozLabs/'"
+            )
+            precondition(
+                entry(rawValue: adapter.baseModelID) != nil,
+                "LLMModelCatalog adapter '\(adapter.id)' baseModelID " +
+                    "'\(adapter.baseModelID)' must exist in LLMModelCatalog.entries"
+            )
+        }
+        return curated
+    }()
+
+    /// Resolve a curated adapter entry by id (e.g. `"nava-touchup"`, `"nava-structure"`).
+    public static func adapter(id: String) -> LLMAdapterCatalogEntry? {
+        adapters.first { $0.id == id }
+    }
+
+    /// Return all curated adapters targeting `baseModelID`.
+    public static func adapters(forBaseModelID baseModelID: String) -> [LLMAdapterCatalogEntry] {
+        adapters.filter { $0.baseModelID == baseModelID }
     }
 
     /// One `ModelCacheDescriptor` per known LLM model.

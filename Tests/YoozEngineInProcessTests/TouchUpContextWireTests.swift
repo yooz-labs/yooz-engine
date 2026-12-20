@@ -39,7 +39,11 @@ final class TouchUpContextWireTests: XCTestCase {
         mode: String = "off",
         vocabulary: [String]?,
         appName: String?,
-        scenario: String? = nil
+        scenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) -> Data {
         var json = #"{"text":"hello world","mode":"\#(mode)""#
         if let vocabulary {
@@ -52,6 +56,18 @@ final class TouchUpContextWireTests: XCTestCase {
         if let scenario {
             json += #","contextScenario":"\#(scenario)""#
         }
+        if let structureMode {
+            json += #","structureMode":"\#(structureMode)""#
+        }
+        if let bulletStyle {
+            json += #","bulletStyle":"\#(bulletStyle)""#
+        }
+        if let isPushToTalk {
+            json += #","isPushToTalk":\#(isPushToTalk ? "true" : "false")"#
+        }
+        if let enableLegacySpokenPunctuation {
+            json += #","enableLegacySpokenPunctuation":\#(enableLegacySpokenPunctuation ? "true" : "false")"#
+        }
         json += "}"
         return Data(json.utf8)
     }
@@ -63,7 +79,11 @@ final class TouchUpContextWireTests: XCTestCase {
             mode: "standard",
             vocabulary: ["Robinhood", "Cloudflare"],
             appName: "Slack",
-            scenario: "code_editor"
+            scenario: "code_editor",
+            structureMode: "smart",
+            bulletStyle: "auto",
+            isPushToTalk: true,
+            enableLegacySpokenPunctuation: false
         )
         let arguments = try InProcessTransport.resolvedTouchUpCallArguments(from: body)
         XCTAssertEqual(
@@ -74,7 +94,11 @@ final class TouchUpContextWireTests: XCTestCase {
                 workloadClass: .background,
                 contextVocabulary: ["Robinhood", "Cloudflare"],
                 contextAppName: "Slack",
-                contextScenario: "code_editor"
+                contextScenario: "code_editor",
+                structureMode: "smart",
+                bulletStyle: "auto",
+                isPushToTalk: true,
+                enableLegacySpokenPunctuation: false
             )
         )
     }

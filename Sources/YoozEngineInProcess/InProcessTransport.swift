@@ -1441,7 +1441,11 @@ public final class InProcessTransport: EngineTransport {
             workloadClass: try resolveWorkloadClass(request.workloadClass),
             contextVocabulary: request.contextVocabulary,
             contextAppName: request.contextAppName,
-            contextScenario: request.contextScenario
+            contextScenario: request.contextScenario,
+            structureMode: request.structureMode,
+            bulletStyle: request.bulletStyle,
+            isPushToTalk: request.isPushToTalk,
+            enableLegacySpokenPunctuation: request.enableLegacySpokenPunctuation
         )
     }
 
@@ -1459,14 +1463,21 @@ public final class InProcessTransport: EngineTransport {
             workloadClass: arguments.workloadClass,
             contextVocabulary: arguments.contextVocabulary,
             contextAppName: arguments.contextAppName,
-            contextScenario: arguments.contextScenario
+            contextScenario: arguments.contextScenario,
+            structureMode: arguments.structureMode,
+            bulletStyle: arguments.bulletStyle,
+            isPushToTalk: arguments.isPushToTalk,
+            enableLegacySpokenPunctuation: arguments.enableLegacySpokenPunctuation
         )
         let response = TouchUpResponse(
             result: result.text,
             mode: arguments.mode,
             processingTimeMs: Int(result.latencyMs),
             modelUsed: result.modelUsed.rawValue,
-            warnings: result.fallbackReason.map { [$0] }
+            warnings: result.fallbackReason.map { [$0] },
+            structureKind: result.structureKind,
+            structureItemCount: result.structureItemCount,
+            stage1Used: result.stage1Used
         )
         return try JSONEncoder().encode(response)
     }
@@ -1553,6 +1564,10 @@ struct TouchUpCallArguments: Equatable {
     let contextVocabulary: [String]?
     let contextAppName: String?
     let contextScenario: String?
+    let structureMode: String?
+    let bulletStyle: String?
+    let isPushToTalk: Bool?
+    let enableLegacySpokenPunctuation: Bool?
 
     init(
         text: String,
@@ -1560,7 +1575,11 @@ struct TouchUpCallArguments: Equatable {
         workloadClass: MLXWorkloadClass,
         contextVocabulary: [String]?,
         contextAppName: String?,
-        contextScenario: String? = nil
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) {
         self.text = text
         self.mode = mode
@@ -1568,6 +1587,10 @@ struct TouchUpCallArguments: Equatable {
         self.contextVocabulary = contextVocabulary
         self.contextAppName = contextAppName
         self.contextScenario = contextScenario
+        self.structureMode = structureMode
+        self.bulletStyle = bulletStyle
+        self.isPushToTalk = isPushToTalk
+        self.enableLegacySpokenPunctuation = enableLegacySpokenPunctuation
     }
 }
 
@@ -1597,4 +1620,8 @@ private struct TouchUpBody: Decodable {
     let contextVocabulary: [String]?
     let contextAppName: String?
     let contextScenario: String?
+    let structureMode: String?
+    let bulletStyle: String?
+    let isPushToTalk: Bool?
+    let enableLegacySpokenPunctuation: Bool?
 }

@@ -159,6 +159,7 @@ protocol LLMBackend: Actor {
     var isLoaded: Bool { get async }
     var downloadProgress: Double { get }
     var isModelCached: Bool { get }
+    var registeredAdapterIDs: [String] { get async }
 
     func load() async throws
     func unload()
@@ -169,6 +170,11 @@ protocol LLMBackend: Actor {
     func prewarm(
         systemPrompt: String,
         workloadClass: MLXWorkloadClass
+    ) async throws -> MLXPrewarmOutcome
+    func prewarm(
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass,
+        adapterId: String?
     ) async throws -> MLXPrewarmOutcome
     /// `workloadClass` (engine#228) tells the backend whether this call is
     /// latency-sensitive (`.interactive`, admitted immediately) or
@@ -188,4 +194,40 @@ protocol LLMBackend: Actor {
         workloadClass: MLXWorkloadClass,
         postProcess: Bool
     ) async throws -> String
+    func generate(
+        prompt: String,
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass,
+        postProcess: Bool,
+        adapterId: String?
+    ) async throws -> String
+}
+
+extension LLMBackend {
+    var registeredAdapterIDs: [String] {
+        get async { [] }
+    }
+
+    func prewarm(
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass,
+        adapterId: String?
+    ) async throws -> MLXPrewarmOutcome {
+        try await prewarm(systemPrompt: systemPrompt, workloadClass: workloadClass)
+    }
+
+    func generate(
+        prompt: String,
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass,
+        postProcess: Bool,
+        adapterId: String?
+    ) async throws -> String {
+        try await generate(
+            prompt: prompt,
+            systemPrompt: systemPrompt,
+            workloadClass: workloadClass,
+            postProcess: postProcess
+        )
+    }
 }

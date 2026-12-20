@@ -2086,7 +2086,11 @@ final class APIServer: ObservableObject {
                 workloadClass: body.workloadClass ?? .background,
                 contextVocabulary: body.contextVocabulary,
                 contextAppName: body.contextAppName,
-                contextScenario: body.contextScenario
+                contextScenario: body.contextScenario,
+                structureMode: body.structureMode,
+                bulletStyle: body.bulletStyle,
+                isPushToTalk: body.isPushToTalk,
+                enableLegacySpokenPunctuation: body.enableLegacySpokenPunctuation
             )
 
             var warnings: [String]?
@@ -2099,7 +2103,10 @@ final class APIServer: ObservableObject {
                 mode: body.mode,
                 processingTimeMs: Int(result.latencyMs),
                 modelUsed: result.modelUsed.rawValue,
-                warnings: warnings
+                warnings: warnings,
+                structureKind: result.structureKind,
+                structureItemCount: result.structureItemCount,
+                stage1Used: result.stage1Used
             ))
         }
 
