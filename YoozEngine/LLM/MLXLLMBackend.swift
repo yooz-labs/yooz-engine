@@ -509,13 +509,49 @@ actor MLXLLMBackend: LLMBackend {
         )
     }
 
+    static func cachedLegacyQualityDirectory(
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> URL? {
+        cachedHubSnapshotDirectory(
+            forHuggingFaceID: LLMModelType.yoozQuality.huggingFaceID,
+            hubCacheDirectory: hubCacheDirectory,
+            validator: { firstModelDirectory(containingConfigIn: $0) }
+        )
+    }
+
+    /// Resolve an offline legacy fused fallback plan when a `.sharedBase` Quality load
+    /// requires downloading at least one required artifact (`base` or `touchUpAdapter`)
+    /// from HuggingFace, fails with a non-cancellation error, and a complete local
+    /// `Yooz-Quality-v3-Qwen3.5-4B` snapshot is already cached on disk.
+    static func resolveOfflineLegacyFallbackPlan(
+        failedPlan: QualityLoadPlan,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> QualityLoadPlan? {
+        guard case .sharedBase(let base, let touchUpAdapter, _) = failedPlan else {
+            return nil
+        }
+        let requiresDownload: Bool
+        switch (base, touchUpAdapter) {
+        case (.localDirectory, .localDirectory):
+            requiresDownload = false
+        default:
+            requiresDownload = true
+        }
+        guard requiresDownload,
+              let localLegacy = cachedLegacyQualityDirectory(hubCacheDirectory: hubCacheDirectory)
+        else {
+            return nil
+        }
+        return .legacyFused(source: .localDirectory(localLegacy))
+    }
+
     /// Resolve how `yooz-quality-v3` should load:
     /// 1. Local override or bundled directory -> legacy fused local dir.
-    /// 2. Shared 4-bit base (`yooz-instruct-4b`) + `"nava-touchup"` adapter both cached locally
-    ///    -> `.sharedBase` (plus `"nava-structure"` local or HF if enabled).
-    /// 3. Legacy fused `YoozLabs/Yooz-Quality-v3-Qwen3.5-4B` cached locally -> `.legacyFused`.
-    /// 4. Fresh Quality download -> `.sharedBase` when `EngineConfig.isSharedQualityAdaptersEnabled()`
-    ///    is true, otherwise `.legacyFused`.
+    /// 2. `sharedEnabled == true` -> `.sharedBase` (reusing any locally cached
+    ///    `yooz-instruct-4b`, `"nava-touchup"`, or `"nava-structure"`, and using HF
+    ///    for any uncached piece so existing legacy-cached users upgrade cleanly).
+    /// 3. `sharedEnabled == false` -> `.sharedBase` if `yooz-instruct-4b` + `"nava-touchup"`
+    ///    are both cached locally, else legacy fused local dir if cached, else legacy fused HF.
     static func resolveQualityLoadPlan(
         localDirectoryOverride: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -544,40 +580,27 @@ actor MLXLLMBackend: LLMBackend {
             cachedAdapterDirectory(for: $0, environment: environment, hubCacheDirectory: hubCacheDirectory)
         }
 
-        if let localBase, let localTouchUp {
-            let structureSource: QualityArtifactSource?
-            if let localStructure {
-                structureSource = .localDirectory(localStructure)
-            } else if sharedEnabled, let structureEntry {
-                structureSource = .huggingFace(id: structureEntry.huggingFaceID)
-            } else {
-                structureSource = nil
-            }
-            return .sharedBase(
-                base: .localDirectory(localBase),
-                touchUpAdapter: .localDirectory(localTouchUp),
-                structureAdapter: structureSource
-            )
-        }
-
-        if let localLegacyQuality = cachedHubSnapshotDirectory(
-            forHuggingFaceID: LLMModelType.yoozQuality.huggingFaceID,
-            hubCacheDirectory: hubCacheDirectory,
-            validator: { firstModelDirectory(containingConfigIn: $0) }
-        ) {
-            return .legacyFused(source: .localDirectory(localLegacyQuality))
-        }
-
         if sharedEnabled, let touchUpEntry {
-            let structureSource = structureEntry.map { QualityArtifactSource.huggingFace(id: $0.huggingFaceID) }
             return .sharedBase(
                 base: localBase.map(QualityArtifactSource.localDirectory)
                     ?? .huggingFace(id: sharedBaseEntry.huggingFaceID),
                 touchUpAdapter: localTouchUp.map(QualityArtifactSource.localDirectory)
                     ?? .huggingFace(id: touchUpEntry.huggingFaceID),
                 structureAdapter: localStructure.map(QualityArtifactSource.localDirectory)
-                    ?? structureSource
+                    ?? structureEntry.map { QualityArtifactSource.huggingFace(id: $0.huggingFaceID) }
             )
+        }
+
+        if let localBase, let localTouchUp {
+            return .sharedBase(
+                base: .localDirectory(localBase),
+                touchUpAdapter: .localDirectory(localTouchUp),
+                structureAdapter: localStructure.map(QualityArtifactSource.localDirectory)
+            )
+        }
+
+        if let localLegacyQuality = cachedLegacyQualityDirectory(hubCacheDirectory: hubCacheDirectory) {
+            return .legacyFused(source: .localDirectory(localLegacyQuality))
         }
 
         return .legacyFused(source: .huggingFace(id: LLMModelType.yoozQuality.huggingFaceID))
@@ -677,6 +700,7 @@ actor MLXLLMBackend: LLMBackend {
         // and no second on-disk copy. (Mirrors the STT bundle/local resolver.)
         let configuration: ModelConfiguration
         var resolvedBaseHFRepoID: String?
+        var resolvedQualityPlan: QualityLoadPlan?
         var resolvedQualitySharedPlan: (
             touchUp: QualityArtifactSource,
             structure: QualityArtifactSource?
@@ -684,6 +708,7 @@ actor MLXLLMBackend: LLMBackend {
 
         if modelType == .yoozQuality {
             let qualityPlan = Self.resolveQualityLoadPlan(localDirectoryOverride: localDirectoryOverride)
+            resolvedQualityPlan = qualityPlan
             switch qualityPlan {
             case .sharedBase(let base, let touchUpAdapter, let structureAdapter):
                 switch base {
@@ -734,77 +759,47 @@ actor MLXLLMBackend: LLMBackend {
                 }
             }
 
-            // Use `ByteProgressMLXDownloader()` (backed by
-            // `EngineCore.ByteProgressHubDownloader`) instead of `#hubDownloader()`
-            // so `progress.fractionCompleted` advances smoothly at 1% byte
-            // intervals even on single-file multi-GB `.safetensors` checkpoints.
-            //
-            // For a `.directory` configuration the downloader is bypassed; for an
-            // `.id` configuration first-run downloads stream into
-            // `~/.cache/huggingface/hub/` and cached snapshots reuse that layout.
-            let loadedContainer = try await loadModelContainer(
-                from: ByteProgressMLXDownloader(),
-                using: #huggingFaceTokenizerLoader(),
-                configuration: configuration,
-                progressHandler: { [weak self] progress in
-                    let fraction = progress.fractionCompleted
-                    Task {
-                        await self?.setDownloadProgress(fraction, generation: downloadGeneration)
+            let loadedContainer: ModelContainer?
+            do {
+                loadedContainer = try await loadContainerAndBindAdapters(
+                    configuration: configuration,
+                    resolvedQualitySharedPlan: resolvedQualitySharedPlan,
+                    downloadGeneration: downloadGeneration
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if let qualityPlan = resolvedQualityPlan,
+                   let fallbackPlan = Self.resolveOfflineLegacyFallbackPlan(failedPlan: qualityPlan),
+                   case .legacyFused(.localDirectory(let legacyDir)) = fallbackPlan {
+                    try Task.checkCancellation()
+                    logger.warning(
+                        """
+                        Shared-base Quality load failed (\(error.localizedDescription)); \
+                        falling back to locally cached legacy fused Quality at \(legacyDir.path)
+                        """
+                    )
+                    loraRegistry.resetModelBinding()
+                    for id in loraRegistry.registeredAdapterIDs {
+                        _ = try? loraRegistry.unregisterAdapter(id: id)
                     }
+                    downloadProgress = 0
+                    resolvedBaseHFRepoID = nil
+                    loadedContainer = try await loadContainerAndBindAdapters(
+                        configuration: ModelConfiguration(directory: legacyDir),
+                        resolvedQualitySharedPlan: nil,
+                        downloadGeneration: downloadGeneration
+                    )
+                } else {
+                    throw error
                 }
-            )
+            }
 
             try Task.checkCancellation()
-            if modelContainer != nil || isLoaded {
+            guard let loadedContainer else {
                 applyResidency(MLXResidency.shared.unregister(.touchUp))
                 return
             }
-
-            if let sharedPlan = resolvedQualitySharedPlan {
-                let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
-                try Task.checkCancellation()
-                try loraRegistry.registerAdapter(
-                    id: "nava-touchup",
-                    directory: touchUpDir,
-                    foldScale: true
-                )
-                try await loadedContainer.perform { context in
-                    try self.loraRegistry.bindAll(to: context.model)
-                    try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                }
-                if let structureSource = sharedPlan.structure {
-                    do {
-                        let structureDir = try await Self.resolveAdapterDirectory(structureSource)
-                        try Task.checkCancellation()
-                        try loraRegistry.registerAdapter(
-                            id: "nava-structure",
-                            directory: structureDir,
-                            foldScale: true
-                        )
-                        try await loadedContainer.perform { context in
-                            try self.loraRegistry.bindAll(to: context.model)
-                            try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        logger.warning(
-                            "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
-                        )
-                    }
-                }
-            } else if modelType == .yoozQuality {
-                // Legacy fused Quality has no runtime LoRA adapters; ensure any
-                // stale shared-base adapters are cleared before exposing the model.
-                for id in loraRegistry.registeredAdapterIDs {
-                    _ = try? loraRegistry.unregisterAdapter(id: id)
-                }
-            } else if loraRegistry.hasRegisteredAdapters {
-                try await loadedContainer.perform { context in
-                    try self.loraRegistry.bindAll(to: context.model)
-                }
-            }
-            try Task.checkCancellation()
             modelContainer = loadedContainer
             isLoaded = true
             // A bundled (`.directory`) load never fires the HF progress handler,
@@ -873,6 +868,79 @@ actor MLXLLMBackend: LLMBackend {
         throw LLMError.notAvailable("MLX framework not linked. Please rebuild with mlx-swift-lm package.")
         #endif
     }
+
+    #if canImport(MLXLMCommon) && canImport(MLXHuggingFace)
+    private func loadContainerAndBindAdapters(
+        configuration: ModelConfiguration,
+        resolvedQualitySharedPlan: (
+            touchUp: QualityArtifactSource,
+            structure: QualityArtifactSource?
+        )?,
+        downloadGeneration: UInt64
+    ) async throws -> ModelContainer? {
+        let loadedContainer = try await loadModelContainer(
+            from: ByteProgressMLXDownloader(),
+            using: #huggingFaceTokenizerLoader(),
+            configuration: configuration,
+            progressHandler: { [weak self] progress in
+                let fraction = progress.fractionCompleted
+                Task {
+                    await self?.setDownloadProgress(fraction, generation: downloadGeneration)
+                }
+            }
+        )
+
+        try Task.checkCancellation()
+        if modelContainer != nil || isLoaded {
+            return nil
+        }
+
+        if let sharedPlan = resolvedQualitySharedPlan {
+            let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
+            try Task.checkCancellation()
+            try loraRegistry.registerAdapter(
+                id: "nava-touchup",
+                directory: touchUpDir,
+                foldScale: true
+            )
+            try await loadedContainer.perform { context in
+                try self.loraRegistry.bindAll(to: context.model)
+                try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+            }
+            if let structureSource = sharedPlan.structure {
+                do {
+                    let structureDir = try await Self.resolveAdapterDirectory(structureSource)
+                    try Task.checkCancellation()
+                    try loraRegistry.registerAdapter(
+                        id: "nava-structure",
+                        directory: structureDir,
+                        foldScale: true
+                    )
+                    try await loadedContainer.perform { context in
+                        try self.loraRegistry.bindAll(to: context.model)
+                        try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    logger.warning(
+                        "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
+                    )
+                }
+            }
+        } else if modelType == .yoozQuality {
+            for id in loraRegistry.registeredAdapterIDs {
+                _ = try? loraRegistry.unregisterAdapter(id: id)
+            }
+        } else if loraRegistry.hasRegisteredAdapters {
+            try await loadedContainer.perform { context in
+                try self.loraRegistry.bindAll(to: context.model)
+            }
+        }
+
+        return loadedContainer
+    }
+    #endif
 
     func unload() {
         inFlightLoadTask?.cancel()

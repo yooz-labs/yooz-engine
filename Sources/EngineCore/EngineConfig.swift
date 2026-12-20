@@ -651,19 +651,19 @@ public enum EngineConfig {
     public static let navaStructureAdapterDirEnvVar = "YOOZ_NAVA_STRUCTURE_ADAPTER_DIR"
     public static let stage1StructureTimeoutSecEnvVar = "YOOZ_STAGE1_STRUCTURE_TIMEOUT_SEC"
 
-    /// Default policy for fresh Quality downloads when neither shared-base adapters
-    /// nor legacy fused Quality weights are cached locally. Remains `false` until
-    /// the published HuggingFace adapter repos go live (`YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=1`
-    /// opts into downloading `yooz-instruct-4b` + `nava-touchup` + `nava-structure`).
-    public static let defaultSharedQualityAdaptersEnabled = false
+    /// Default policy for Quality loads: `true` (uses the shared 4-bit base
+    /// `yooz-instruct-4b` + `"nava-touchup"` + `"nava-structure"` adapters).
+    /// Set `YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=0` to explicitly opt out and
+    /// use the legacy fused `Yooz-Quality-v3-Qwen3.5-4B` checkpoint.
+    public static let defaultSharedQualityAdaptersEnabled = true
 
     /// Default timeout (seconds) for a single Stage-1 (`nava-structure`) generation call.
     public static let defaultStage1StructureTimeoutSeconds: Double = 8.0
 
-    /// Whether fresh Quality downloads pull the shared 4-bit base (`yooz-instruct-4b`)
+    /// Whether Quality loads pull the shared 4-bit base (`yooz-instruct-4b`)
     /// plus `"nava-touchup"` / `"nava-structure"` adapters instead of legacy fused
-    /// `Yooz-Quality-v3-Qwen3.5-4B`. Already-cached local weights always resolve
-    /// shared-base first when present, else legacy fused.
+    /// `Yooz-Quality-v3-Qwen3.5-4B`. Defaults to `true`; `YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=0`
+    /// opts out to legacy fused.
     public static func isSharedQualityAdaptersEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {

@@ -662,6 +662,15 @@ final class StructurePipelineTests: XCTestCase {
     // MARK: - Shared-Base 4-Bit Adapter Catalog & Resolution
 
     func testAdapterCatalogAndQualityLoadPlanResolution() async throws {
+        XCTAssertTrue(EngineConfig.defaultSharedQualityAdaptersEnabled)
+        XCTAssertTrue(EngineConfig.isSharedQualityAdaptersEnabled(environment: [:]))
+        XCTAssertFalse(
+            EngineConfig.isSharedQualityAdaptersEnabled(
+                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "0"]
+            )
+        )
+        XCTAssertEqual(TouchUpModelSelection.yoozQuality.estimatedSize, 2460 * 1024 * 1024)
+
         let touchup = try XCTUnwrap(LLMModelCatalog.adapter(id: "nava-touchup"))
         XCTAssertEqual(touchup.baseModelID, "yooz-instruct-4b")
         XCTAssertEqual(touchup.huggingFaceID, "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B")
@@ -677,19 +686,23 @@ final class StructurePipelineTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempHub, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempHub) }
 
-        // 1. Fresh download with shared adapters disabled -> legacy fused HF
+        let savedHome = ProcessInfo.processInfo.environment["HF_HOME"]
+        let savedHub = ProcessInfo.processInfo.environment["HF_HUB_CACHE"]
+        let savedSharedFlag = ProcessInfo.processInfo.environment[EngineConfig.sharedQualityAdaptersEnabledEnvVar]
+        defer {
+            if let savedHome { setenv("HF_HOME", savedHome, 1) } else { unsetenv("HF_HOME") }
+            if let savedHub { setenv("HF_HUB_CACHE", savedHub, 1) } else { unsetenv("HF_HUB_CACHE") }
+            if let savedSharedFlag {
+                setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, savedSharedFlag, 1)
+            } else {
+                unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
+            }
+        }
+
+        // 1. Default (sharedEnabled == true) with empty cache -> shared 4B base + both adapters HF
         XCTAssertEqual(
             MLXLLMBackend.resolveQualityLoadPlan(
                 environment: [:],
-                hubCacheDirectory: tempHub
-            ),
-            .legacyFused(source: .huggingFace(id: "YoozLabs/Yooz-Quality-v3-Qwen3.5-4B"))
-        )
-
-        // 2. Fresh download with shared adapters enabled -> shared 4B base + both adapters HF
-        XCTAssertEqual(
-            MLXLLMBackend.resolveQualityLoadPlan(
-                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "1"],
                 hubCacheDirectory: tempHub
             ),
             .sharedBase(
@@ -699,20 +712,63 @@ final class StructurePipelineTests: XCTestCase {
             )
         )
 
-        // 3. Legacy fused cached locally without shared adapters -> falls back cleanly to legacy fused local
+        // 2. Explicit opt-out (=0) with empty cache -> legacy fused HF
+        XCTAssertEqual(
+            MLXLLMBackend.resolveQualityLoadPlan(
+                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "0"],
+                hubCacheDirectory: tempHub
+            ),
+            .legacyFused(source: .huggingFace(id: "YoozLabs/Yooz-Quality-v3-Qwen3.5-4B"))
+        )
+
+        // 3. Upgrade path: legacy fused cached locally:
+        //    - Default / sharedEnabled == true -> resolves .sharedBase(...) so existing users upgrade
+        //      and isModelCached returns false (presents upgraded 2.4 GB download)
+        //    - Explicit opt-out (=0) -> resolves .legacyFused(.localDirectory) and isModelCached == true
+        //    - Offline fallback helper recovers .legacyFused(.localDirectory) when HF download fails
         let legacySnapshot = tempHub
             .appendingPathComponent("models--YoozLabs--Yooz-Quality-v3-Qwen3.5-4B/snapshots/main")
         try FileManager.default.createDirectory(at: legacySnapshot, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: legacySnapshot.appendingPathComponent("config.json"))
         try Data([1]).write(to: legacySnapshot.appendingPathComponent("model.safetensors"))
 
+        let upgradePlan = MLXLLMBackend.resolveQualityLoadPlan(
+            environment: [:],
+            hubCacheDirectory: tempHub
+        )
+        XCTAssertEqual(
+            upgradePlan,
+            .sharedBase(
+                base: .huggingFace(id: "YoozLabs/Qwen3.5-4B-qat-lean-4bit-mlx"),
+                touchUpAdapter: .huggingFace(id: "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B"),
+                structureAdapter: .huggingFace(id: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B")
+            )
+        )
         XCTAssertEqual(
             MLXLLMBackend.resolveQualityLoadPlan(
-                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "1"],
+                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "0"],
                 hubCacheDirectory: tempHub
             ),
             .legacyFused(source: .localDirectory(legacySnapshot))
         )
+        XCTAssertEqual(
+            MLXLLMBackend.resolveOfflineLegacyFallbackPlan(
+                failedPlan: upgradePlan,
+                hubCacheDirectory: tempHub
+            ),
+            .legacyFused(source: .localDirectory(legacySnapshot))
+        )
+
+        setenv("HF_HUB_CACHE", tempHub.path, 1)
+        unsetenv("HF_HOME")
+        unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
+        let qualityBackend = MLXLLMBackend.create(for: .yoozQuality)
+        let legacyOnlyCachedByDefault = await qualityBackend.isModelCached
+        XCTAssertFalse(legacyOnlyCachedByDefault)
+        setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, "0", 1)
+        let legacyOnlyCachedOptOut = await qualityBackend.isModelCached
+        XCTAssertTrue(legacyOnlyCachedOptOut)
+        unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
 
         // 4. Shared 4B base cached locally while adapters missing + flag on -> reuses localBase
         let baseSnapshot = tempHub
@@ -733,7 +789,7 @@ final class StructurePipelineTests: XCTestCase {
 
         XCTAssertEqual(
             MLXLLMBackend.resolveQualityLoadPlan(
-                environment: [EngineConfig.sharedQualityAdaptersEnabledEnvVar: "1"],
+                environment: [:],
                 hubCacheDirectory: cleanHubForBaseReuse
             ),
             .sharedBase(
@@ -744,8 +800,9 @@ final class StructurePipelineTests: XCTestCase {
         )
 
         // 5. Shared 4B base + nava-touchup cached locally (missing nava-structure):
-        //    - with flag ON -> isModelCached must be false (would still download structureAdapter)
-        //    - with flag OFF -> isModelCached must be true (runs touchup without structureAdapter)
+        //    - with flag ON (default) -> isModelCached must be false (would still download structureAdapter)
+        //    - with flag OFF ("0") -> isModelCached must be true (runs touchup without structureAdapter)
+        //    - offline fallback returns nil when both base and touchUpAdapter are already local
         let touchUpSnapshot = tempHub
             .appendingPathComponent("models--YoozLabs--Yooz-Quality-v4-Adapter-Qwen3.5-4B/snapshots/main")
         try FileManager.default.createDirectory(at: touchUpSnapshot, withIntermediateDirectories: true)
@@ -767,27 +824,25 @@ final class StructurePipelineTests: XCTestCase {
         try Data("{}".utf8).write(to: touchUpOnlyAdapter.appendingPathComponent("adapter_config.json"))
         try Data([1]).write(to: touchUpOnlyAdapter.appendingPathComponent("adapters.safetensors"))
 
-        let savedHome = ProcessInfo.processInfo.environment["HF_HOME"]
-        let savedHub = ProcessInfo.processInfo.environment["HF_HUB_CACHE"]
-        let savedSharedFlag = ProcessInfo.processInfo.environment[EngineConfig.sharedQualityAdaptersEnabledEnvVar]
+        XCTAssertNil(
+            MLXLLMBackend.resolveOfflineLegacyFallbackPlan(
+                failedPlan: .sharedBase(
+                    base: .localDirectory(touchUpOnlyBase),
+                    touchUpAdapter: .localDirectory(touchUpOnlyAdapter),
+                    structureAdapter: .huggingFace(id: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B")
+                ),
+                hubCacheDirectory: tempHub
+            )
+        )
+
         setenv("HF_HUB_CACHE", touchUpOnlyHub.path, 1)
         unsetenv("HF_HOME")
-        defer {
-            if let savedHome { setenv("HF_HOME", savedHome, 1) } else { unsetenv("HF_HOME") }
-            if let savedHub { setenv("HF_HUB_CACHE", savedHub, 1) } else { unsetenv("HF_HUB_CACHE") }
-            if let savedSharedFlag {
-                setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, savedSharedFlag, 1)
-            } else {
-                unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
-            }
-        }
-        let qualityBackend = MLXLLMBackend.create(for: .yoozQuality)
-        setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, "1", 1)
-        let cachedWithFlagOn = await qualityBackend.isModelCached
-        XCTAssertFalse(cachedWithFlagOn)
         unsetenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar)
-        let cachedWithFlagOff = await qualityBackend.isModelCached
-        XCTAssertTrue(cachedWithFlagOff)
+        let cachedWithDefaultOn = await qualityBackend.isModelCached
+        XCTAssertFalse(cachedWithDefaultOn)
+        setenv(EngineConfig.sharedQualityAdaptersEnabledEnvVar, "0", 1)
+        let cachedWithOptOut = await qualityBackend.isModelCached
+        XCTAssertTrue(cachedWithOptOut)
 
         // 6. Shared 4B base + nava-touchup + nava-structure all cached locally -> prefers sharedBase local
         let structureSnapshot = tempHub
