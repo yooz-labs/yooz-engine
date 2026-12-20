@@ -745,15 +745,14 @@ actor MLXLLMBackend: LLMBackend {
             resolvedBaseHFRepoID = hfID
         }
 
-        let downloadGeneration: UInt64
         activeDownloadGeneration &+= 1
-        downloadGeneration = activeDownloadGeneration
+        var currentDownloadGeneration = activeDownloadGeneration
         isDownloadActive = true
         downloadProgress = 0
 
         do {
             defer {
-                if activeDownloadGeneration == downloadGeneration {
+                if activeDownloadGeneration == currentDownloadGeneration {
                     isDownloadActive = false
                     activeDownloadGeneration &+= 1
                 }
@@ -764,7 +763,7 @@ actor MLXLLMBackend: LLMBackend {
                 loadedContainer = try await loadContainerAndBindAdapters(
                     configuration: configuration,
                     resolvedQualitySharedPlan: resolvedQualitySharedPlan,
-                    downloadGeneration: downloadGeneration
+                    downloadGeneration: currentDownloadGeneration
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -783,12 +782,14 @@ actor MLXLLMBackend: LLMBackend {
                     for id in loraRegistry.registeredAdapterIDs {
                         _ = try? loraRegistry.unregisterAdapter(id: id)
                     }
+                    activeDownloadGeneration &+= 1
+                    currentDownloadGeneration = activeDownloadGeneration
                     downloadProgress = 0
                     resolvedBaseHFRepoID = nil
                     loadedContainer = try await loadContainerAndBindAdapters(
                         configuration: ModelConfiguration(directory: legacyDir),
                         resolvedQualitySharedPlan: nil,
-                        downloadGeneration: downloadGeneration
+                        downloadGeneration: currentDownloadGeneration
                     )
                 } else {
                     throw error
@@ -832,7 +833,7 @@ actor MLXLLMBackend: LLMBackend {
                 }
             }
         } catch is CancellationError {
-            if activeDownloadGeneration == downloadGeneration {
+            if activeDownloadGeneration == currentDownloadGeneration {
                 isDownloadActive = false
                 activeDownloadGeneration &+= 1
                 downloadProgress = 0
@@ -840,7 +841,7 @@ actor MLXLLMBackend: LLMBackend {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw CancellationError()
         } catch let error as LLMError {
-            if activeDownloadGeneration == downloadGeneration {
+            if activeDownloadGeneration == currentDownloadGeneration {
                 isDownloadActive = false
                 activeDownloadGeneration &+= 1
                 downloadProgress = 0
@@ -853,7 +854,7 @@ actor MLXLLMBackend: LLMBackend {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw error
         } catch {
-            if activeDownloadGeneration == downloadGeneration {
+            if activeDownloadGeneration == currentDownloadGeneration {
                 isDownloadActive = false
                 activeDownloadGeneration &+= 1
                 downloadProgress = 0

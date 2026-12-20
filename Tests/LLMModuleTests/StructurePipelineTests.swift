@@ -758,6 +758,29 @@ final class StructurePipelineTests: XCTestCase {
             ),
             .legacyFused(source: .localDirectory(legacySnapshot))
         )
+        let fakeLocalDir = tempHub.appendingPathComponent("fake-local")
+        XCTAssertEqual(
+            MLXLLMBackend.resolveOfflineLegacyFallbackPlan(
+                failedPlan: .sharedBase(
+                    base: .localDirectory(fakeLocalDir),
+                    touchUpAdapter: .huggingFace(id: "YoozLabs/Yooz-Quality-v4-Adapter-Qwen3.5-4B"),
+                    structureAdapter: .huggingFace(id: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B")
+                ),
+                hubCacheDirectory: tempHub
+            ),
+            .legacyFused(source: .localDirectory(legacySnapshot))
+        )
+        XCTAssertEqual(
+            MLXLLMBackend.resolveOfflineLegacyFallbackPlan(
+                failedPlan: .sharedBase(
+                    base: .huggingFace(id: "YoozLabs/Qwen3.5-4B-qat-lean-4bit-mlx"),
+                    touchUpAdapter: .localDirectory(fakeLocalDir),
+                    structureAdapter: .huggingFace(id: "YoozLabs/Nava-Structure-v1-Adapter-Qwen3.5-4B")
+                ),
+                hubCacheDirectory: tempHub
+            ),
+            .legacyFused(source: .localDirectory(legacySnapshot))
+        )
 
         setenv("HF_HUB_CACHE", tempHub.path, 1)
         unsetenv("HF_HOME")

@@ -653,8 +653,9 @@ public enum EngineConfig {
 
     /// Default policy for Quality loads: `true` (uses the shared 4-bit base
     /// `yooz-instruct-4b` + `"nava-touchup"` + `"nava-structure"` adapters).
-    /// Set `YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=0` to explicitly opt out and
-    /// use the legacy fused `Yooz-Quality-v3-Qwen3.5-4B` checkpoint.
+    /// Set `YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=0` to opt out to the legacy fused
+    /// `Yooz-Quality-v3-Qwen3.5-4B` checkpoint when `yooz-instruct-4b` and
+    /// `"nava-touchup"` are not already cached locally.
     public static let defaultSharedQualityAdaptersEnabled = true
 
     /// Default timeout (seconds) for a single Stage-1 (`nava-structure`) generation call.
@@ -663,7 +664,8 @@ public enum EngineConfig {
     /// Whether Quality loads pull the shared 4-bit base (`yooz-instruct-4b`)
     /// plus `"nava-touchup"` / `"nava-structure"` adapters instead of legacy fused
     /// `Yooz-Quality-v3-Qwen3.5-4B`. Defaults to `true`; `YOOZ_SHARED_QUALITY_ADAPTERS_ENABLED=0`
-    /// opts out to legacy fused.
+    /// opts out to the legacy fused checkpoint when `yooz-instruct-4b` and
+    /// `"nava-touchup"` are not already cached locally.
     public static func isSharedQualityAdaptersEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
