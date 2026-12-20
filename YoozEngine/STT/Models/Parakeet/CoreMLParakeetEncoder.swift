@@ -1191,8 +1191,8 @@ public final class AccelerateTDTStepEvaluator: TDTStepEvaluator {
         let durCount = max(0, weights.numClasses - tokCount)
         self.expScratch = [Float](repeating: 0, count: max(1, max(tokCount, durCount)))
         let maxGateCount = weights.lstmLayers.map { 4 * $0.hiddenSize }.max() ?? 0
-        self.lstmGateScratch = [Float](repeating: 0, count: maxGateCount)
-        self.initialZeroInput = [Float](repeating: 0, count: weights.predHidden)
+        self.lstmGateScratch = [Float](repeating: 0, count: max(1, maxGateCount))
+        self.initialZeroInput = [Float](repeating: 0, count: max(1, weights.predHidden))
 
         let jh = weights.jointHidden
         var projected = [Float](repeating: 0, count: maxLength * jh)

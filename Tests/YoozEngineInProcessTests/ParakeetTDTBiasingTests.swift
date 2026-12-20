@@ -2989,5 +2989,43 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         // Evicted entry 2 (tokB) must miss on re-request.
         _ = cache.automaton(hotwords: ["cat", "dog"], tokenizer: tokB, config: cfg)
         XCTAssertEqual(cache.missCount, 4)
+
+        // Config-field isolation: changing completionLambda, maxHotwords, or
+        // includeNaturalCaseVariants must miss cache and build the right automaton.
+        let cfgVocab = [
+            "<unk>", "▁CATS", "▁Cats", "▁dog",
+            "▁", "▁C", "▁CA", "▁CAT", "▁Ca", "▁Cat", "▁d", "▁do",
+            "C", "A", "T", "S", "a", "t", "s", "d", "o", "g",
+        ]
+        let cfgTok = Tokenizer(vocabulary: cfgVocab)
+        let cfgCache = ParakeetBiasingAutomatonCache(maxEntries: 8)
+
+        var baseCfg = ParakeetBiasingConfig.frozenProductionC22
+        baseCfg.includeNaturalCaseVariants = false
+        baseCfg.maxHotwords = 2
+        baseCfg.completionLambda = 2.4
+
+        let baseAuto = cfgCache.automaton(hotwords: ["CATS", "dog"], tokenizer: cfgTok, config: baseCfg)
+        XCTAssertEqual(cfgCache.missCount, 1)
+        XCTAssertEqual(baseAuto.phraseCount, 2)
+        XCTAssertEqual(baseAuto.completionLambda, 2.4)
+
+        var lambdaCfg = baseCfg
+        lambdaCfg.completionLambda = 1.8
+        let lambdaAuto = cfgCache.automaton(hotwords: ["CATS", "dog"], tokenizer: cfgTok, config: lambdaCfg)
+        XCTAssertEqual(cfgCache.missCount, 2)
+        XCTAssertEqual(lambdaAuto.completionLambda, 1.8)
+
+        var maxHotwordsCfg = baseCfg
+        maxHotwordsCfg.maxHotwords = 1
+        let maxAuto = cfgCache.automaton(hotwords: ["CATS", "dog"], tokenizer: cfgTok, config: maxHotwordsCfg)
+        XCTAssertEqual(cfgCache.missCount, 3)
+        XCTAssertEqual(maxAuto.phraseCount, 1)
+
+        var naturalCaseCfg = baseCfg
+        naturalCaseCfg.includeNaturalCaseVariants = true
+        let naturalAuto = cfgCache.automaton(hotwords: ["CATS", "dog"], tokenizer: cfgTok, config: naturalCaseCfg)
+        XCTAssertEqual(cfgCache.missCount, 4)
+        XCTAssertEqual(naturalAuto.phraseCount, 3, "Natural case variant 'Cats' must add a 3rd phrase")
     }
 }

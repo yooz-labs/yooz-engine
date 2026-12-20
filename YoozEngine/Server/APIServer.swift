@@ -2599,7 +2599,6 @@ final class APIServer: ObservableObject {
 
         // STT: Batch transcribe — routes to the currently selected engine.
         router.post("/v1/stt/batch") { [self] request, context in
-            let active = await MainActor.run { currentSTTEngine }
             let body: BatchSTTRequest
             do {
                 let buffer = try await request.body.collect(upTo: context.maxUploadSize)
@@ -2611,6 +2610,9 @@ final class APIServer: ObservableObject {
                     code: "invalid_request"
                 )
             }
+            // Read active engine AFTER body upload finishes so an engine switch
+            // mid-upload cannot race the atomic `expectedBackend` guard.
+            let active = await MainActor.run { currentSTTEngine }
             if let expectedBackend = body.expectedBackend {
                 let actualBackend: String
                 switch active {
@@ -2902,12 +2904,14 @@ final class APIServer: ObservableObject {
             }
 
             // GPU admission: scope `beginInteractive()` / `endInteractive()`
-            // strictly around active MLX streaming inference calls (never for
-            // the whole WebSocket lifetime), so an open, idle prewarmed
-            // connection does not hold `interactiveActive >= 1` across
-            // recordings and stall background TouchUp / prewarm calls for the
-            // full agingInterval. `endInteractive()` is a non-throwing actor
+            // strictly around active GPU-contending inference calls (Parakeet
+            // `addAudio`/`finalize`, Qwen3 `finalize`, Apple STT `batchTranscribe`
+            // on finalize) — never for the whole WebSocket lifetime — so an open,
+            // idle prewarmed connection does not hold `interactiveActive >= 1`
+            // across recordings and stall background TouchUp / prewarm calls for
+            // the full agingInterval. `endInteractive()` is a non-throwing actor
             // method so cleanup still runs on error or Task cancellation.
+            #if canImport(AppleSTTModule) || canImport(STTModule)
             func withInteractiveAdmission<T>(
                 _ operation: () async throws -> T
             ) async rethrows -> T {
@@ -2921,6 +2925,7 @@ final class APIServer: ObservableObject {
                     throw error
                 }
             }
+            #endif
 
             #if canImport(AppleSTTModule)
             // Apple STT streaming — Option A (batch-on-close, engine#123):
@@ -3190,9 +3195,11 @@ final class APIServer: ObservableObject {
                 // Clean close: finalize the buffered audio.
                 if appleConfigured && !appleBuffer.isEmpty {
                     do {
-                        let text = try await AppleSTTEngine.shared.batchTranscribe(
-                            samples: appleBuffer
-                        )
+                        let text = try await withInteractiveAdmission {
+                            try await AppleSTTEngine.shared.batchTranscribe(
+                                samples: appleBuffer
+                            )
+                        }
                         await sendAppleResult(WSSTTResult(
                             type: "final",
                             text: text,

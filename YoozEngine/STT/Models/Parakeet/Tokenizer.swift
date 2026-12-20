@@ -105,8 +105,9 @@ public struct Tokenizer: Sendable {
             var hasher = SHA256()
             var countLE = UInt64(vocabulary.count).littleEndian
             withUnsafeBytes(of: &countLE) { hasher.update(bufferPointer: $0) }
-            var sep: UInt8 = 0
             for piece in vocabulary {
+                var byteCountLE = UInt32(piece.utf8.count).littleEndian
+                withUnsafeBytes(of: &byteCountLE) { hasher.update(bufferPointer: $0) }
                 let hashedContiguously: Bool = piece.utf8.withContiguousStorageIfAvailable { buf in
                     hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
                     return true
@@ -114,7 +115,6 @@ public struct Tokenizer: Sendable {
                 if !hashedContiguously {
                     hasher.update(data: Data(piece.utf8))
                 }
-                withUnsafeBytes(of: &sep) { hasher.update(bufferPointer: $0) }
             }
             let digest = Data(hasher.finalize())
 

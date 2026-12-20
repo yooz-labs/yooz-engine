@@ -156,6 +156,11 @@ actor MLXLLMBackend: LLMBackend {
 
     private let bundleIdentifier: String
 
+    /// Coalesces concurrent `load()` calls across actor suspension points so
+    /// two callers never race `loadModelContainer(...)` or double-register
+    /// `.touchUp` in `MLXResidency.shared`.
+    private var inFlightLoadTask: Task<Void, Error>?
+
     #if canImport(MLXLMCommon)
     private var modelContainer: ModelContainer?
 
@@ -311,6 +316,24 @@ actor MLXLLMBackend: LLMBackend {
 
     func load() async throws {
         guard !isLoaded else { return }
+        if let existing = inFlightLoadTask {
+            try await existing.value
+            return
+        }
+        let task = Task { [self] in
+            try await self.performLoad()
+        }
+        inFlightLoadTask = task
+        defer {
+            if inFlightLoadTask == task {
+                inFlightLoadTask = nil
+            }
+        }
+        try await task.value
+    }
+
+    private func performLoad() async throws {
+        guard !isLoaded else { return }
 
         // Keep the hosting process alive for the whole download+load
         // (engine#286): in the nested-XPC packaging, launchd idle-exits the
@@ -367,7 +390,7 @@ actor MLXLLMBackend: LLMBackend {
             // For a `.directory` configuration the downloader is bypassed; for an
             // `.id` configuration first-run downloads stream into
             // `~/.cache/huggingface/hub/` and cached snapshots reuse that layout.
-            modelContainer = try await loadModelContainer(
+            let loadedContainer = try await loadModelContainer(
                 from: #hubDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: configuration,
@@ -390,6 +413,13 @@ actor MLXLLMBackend: LLMBackend {
                 }
             )
 
+            try Task.checkCancellation()
+            if modelContainer != nil || isLoaded {
+                applyResidency(MLXResidency.shared.unregister(.touchUp))
+                return
+            }
+
+            modelContainer = loadedContainer
             isLoaded = true
             // A bundled (`.directory`) load never fires the HF progress handler,
             // so pin progress to 1.0 on success — otherwise a consumer that gates
@@ -441,6 +471,8 @@ actor MLXLLMBackend: LLMBackend {
     }
 
     func unload() {
+        inFlightLoadTask?.cancel()
+        inFlightLoadTask = nil
         let wasLoaded = isLoaded
         #if canImport(MLXLMCommon)
         modelContainer = nil

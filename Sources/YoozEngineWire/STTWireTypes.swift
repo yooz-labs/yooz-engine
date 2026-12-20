@@ -604,16 +604,17 @@ public struct BatchSTTRequest: Codable, Sendable, Equatable {
             let b1 = UInt32(data[data.index(start, offsetBy: 5)])
             let b2 = UInt32(data[data.index(start, offsetBy: 6)])
             let b3 = UInt32(data[data.index(start, offsetBy: 7)])
-            let metaLength = Int(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+            let rawMetaLength = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
-            guard metaLength > 0, metaLength <= maxBinaryMetadataBytes else {
+            guard rawMetaLength > 0, rawMetaLength <= UInt32(maxBinaryMetadataBytes) else {
                 throw DecodingError.dataCorrupted(
                     DecodingError.Context(
                         codingPath: [],
-                        debugDescription: "Invalid YPCM metadata length: \(metaLength)"
+                        debugDescription: "Invalid YPCM metadata length: \(rawMetaLength)"
                     )
                 )
             }
+            let metaLength = Int(rawMetaLength)
             guard data.count - 8 >= metaLength else {
                 throw DecodingError.dataCorrupted(
                     DecodingError.Context(

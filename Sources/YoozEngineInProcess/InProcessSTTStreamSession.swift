@@ -79,18 +79,19 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     }
 
     /// Scope `MLXAdmissionGate.shared` interactive admission strictly around
-    /// active MLX GPU inference (`parakeet` `addAudio` / `finalize`) so an
-    /// open, idle prewarmed stream never leaks `interactiveActive >= 1` across
-    /// recordings and stalls background TouchUp / prewarm calls.
+    /// active GPU-contending inference (`parakeet` `addAudio` / `finalize`,
+    /// `apple` `batchTranscribe` on finalize) so an open, idle prewarmed
+    /// stream never leaks `interactiveActive >= 1` across recordings and
+    /// stalls background TouchUp / prewarm calls.
     ///
     /// `endInteractive()` is a non-throwing actor method, so it still executes
     /// even when the enclosing `Task` is cancelled or `operation` throws.
-    private static func withInteractiveAdmission<T>(
-        _ operation: () throws -> T
+    static func withInteractiveAdmission<T>(
+        _ operation: () async throws -> T
     ) async rethrows -> T {
         await MLXAdmissionGate.shared.beginInteractive()
         do {
-            let result = try operation()
+            let result = try await operation()
             await MLXAdmissionGate.shared.endInteractive()
             return result
         } catch {
@@ -195,7 +196,9 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
                 }
             case .apple(let engine):
                 let buffered = lock.withLock { appleBuffer }
-                let text = try await engine.batchTranscribe(samples: buffered)
+                let text = try await Self.withInteractiveAdmission {
+                    try await engine.batchTranscribe(samples: buffered)
+                }
                 result = StreamingSTTResult(type: "final", text: text, finalized: text, draft: "")
             case .custom(_, _, let onFinalize):
                 result = try await onFinalize(boundContext)

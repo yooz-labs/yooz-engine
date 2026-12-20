@@ -5,13 +5,15 @@
 //
 // In-process coverage for engine#228's GPU admission wiring:
 //
-// 1. The interactive-marker lifecycle of `InProcessSTTStreamSession` — the
-//    begin signal fired from `init` must be provably paired (and ordered
-//    before) the end signal from `close()` / `deinit`, on the process-wide
-//    `MLXAdmissionGate.shared`. The rapid create-close loop is a statistical
-//    regression net for the review-found ordering race where a
-//    fire-and-forget end task could land before the begin task and leak a
-//    permanently elevated interactive count.
+// 1. Scoped interactive-marker lifecycle on `InProcessSTTStreamSession`:
+//    - An open, idle prewarmed stream (including across `resetSession`) never
+//      holds `interactiveActive >= 1`, so background TouchUp / prewarm
+//      admission checkpoints pass immediately without hitting the 2,000 ms
+//      aging stall.
+//    - Active GPU-contending inference scoped via `withInteractiveAdmission`
+//      acquires `interactiveActive >= baseline + 1` while running and always
+//      releases back to `baseline` on normal completion, thrown errors, and
+//      `Task` cancellation.
 //
 // 2. The wire contract of the optional `workloadClass` request field on the
 //    in-process TouchUp path: omitted/known values pass, unknown values are
@@ -90,17 +92,76 @@ final class GPUAdmissionInProcessTests: XCTestCase {
     func testDroppedSessionWithoutCloseClearsMarkerViaDeinit() async throws {
         let baseline = await MLXAdmissionGate.shared.queueState.interactiveActive
 
-        // Create and immediately drop without calling close() — the deinit
-        // backstop must clear the marker so an abandoning consumer cannot
-        // throttle every future background generation for the process
-        // lifetime.
+        // Dropping a session without calling close() must leave interactiveActive
+        // untouched at baseline (no leaked marker for the process lifetime).
         _ = InProcessSTTStreamSession(backend: .apple(AppleSTTEngine.shared))
 
         let cleared = try await waitForInteractiveActive(toReturnTo: baseline)
         XCTAssertTrue(
             cleared,
-            "interactiveActive did not return to \(baseline) after dropping a session without close(); the deinit backstop is not firing"
+            "interactiveActive did not remain at \(baseline) after dropping a session without close()"
         )
+    }
+
+    func testWithInteractiveAdmissionAcquiresDuringActiveWorkAndReleasesOnSuccessErrorAndCancellation() async throws {
+        struct SyntheticInferenceError: Error {}
+        let baseline = await MLXAdmissionGate.shared.queueState.interactiveActive
+
+        // 1. Normal completion: acquires while active, releases on return.
+        let value = await InProcessSTTStreamSession.withInteractiveAdmission {
+            let active = await MLXAdmissionGate.shared.queueState.interactiveActive
+            XCTAssertGreaterThanOrEqual(
+                active,
+                baseline + 1,
+                "Active inference must hold interactiveActive >= baseline + 1"
+            )
+            return 42
+        }
+        XCTAssertEqual(value, 42)
+        let afterSuccess = await MLXAdmissionGate.shared.queueState.interactiveActive
+        XCTAssertEqual(afterSuccess, baseline, "interactiveActive must return to baseline after normal return")
+
+        // 2. Thrown error: acquires while active, releases on throw.
+        do {
+            _ = try await InProcessSTTStreamSession.withInteractiveAdmission {
+                let active = await MLXAdmissionGate.shared.queueState.interactiveActive
+                XCTAssertGreaterThanOrEqual(active, baseline + 1)
+                throw SyntheticInferenceError()
+            }
+            XCTFail("Expected SyntheticInferenceError to propagate")
+        } catch is SyntheticInferenceError {
+            // expected
+        }
+        let afterError = await MLXAdmissionGate.shared.queueState.interactiveActive
+        XCTAssertEqual(afterError, baseline, "interactiveActive must return to baseline when inference throws")
+
+        // 3. Task cancellation: acquires while active, releases even when cancelled mid-await.
+        let entered = AsyncStream<Void>.makeStream()
+        let task = Task<Void, Error> {
+            try await InProcessSTTStreamSession.withInteractiveAdmission {
+                let active = await MLXAdmissionGate.shared.queueState.interactiveActive
+                XCTAssertGreaterThanOrEqual(active, baseline + 1)
+                entered.continuation.yield()
+                entered.continuation.finish()
+                try await Task.sleep(for: .seconds(10))
+            }
+        }
+        for await _ in entered.stream { break }
+        let activeWhileSuspended = await MLXAdmissionGate.shared.queueState.interactiveActive
+        XCTAssertGreaterThanOrEqual(
+            activeWhileSuspended,
+            baseline + 1,
+            "Suspended active inference must hold interactiveActive >= baseline + 1"
+        )
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        let afterCancel = await MLXAdmissionGate.shared.queueState.interactiveActive
+        XCTAssertEqual(afterCancel, baseline, "interactiveActive must return to baseline after Task cancellation")
     }
 
     func testIdlePrewarmedStreamDoesNotStallBackgroundAdmissionCheckpoint() async throws {

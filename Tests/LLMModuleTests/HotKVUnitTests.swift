@@ -474,6 +474,74 @@ final class HotKVUnitTests: XCTestCase {
         XCTAssertEqual(qualityHit.status, .hit)
     }
 
+    func testPrewarmAndConcurrentProcessCoalesceLightLoadWithoutDoubleLoad() async throws {
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        await lightStub.setLoadDelay(nanoseconds: 200_000_000)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 64 * gib, environment: [:]),
+            backendFactory: { _, _ in lightStub }
+        )
+
+        _ = try await engine.setActiveModel(.yoozLight, preload: false)
+        let prewarm = await engine.prewarmPrefix(mode: .standard, contextAppName: "Notes")
+        XCTAssertEqual(prewarm.status, .reloading)
+
+        // First dictation arrives while prewarm's background load is still in flight:
+        // must coalesce onto `enqueueLoad(.yoozLight)` instead of invoking a second `load()`.
+        let result = await engine.processWithActiveModel(
+            text: "hello world",
+            mode: .standard,
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(result.modelUsed, .light)
+
+        // Let the background preload task settle.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let loads = await lightStub.loadCount
+        XCTAssertEqual(loads, 1, "Concurrent prewarm + process must coalesce into a single backend.load() call")
+    }
+
+    func testSupersededBackgroundReloadDropsStalePendingPrewarm() async throws {
+        let lightStub = StubLLMBackend(modelType: .yoozLight, isLoaded: false, isModelCached: true)
+        let qualityStub = StubLLMBackend(modelType: .yoozQuality, isLoaded: false, isModelCached: true)
+        await lightStub.setLoadDelay(nanoseconds: 200_000_000)
+
+        let engine = TouchUpEngine(
+            residencyPolicy: TouchUpResidencyPolicy(physicalMemoryBytes: 64 * gib, environment: [:]),
+            backendFactory: { type, _ in
+                type == .yoozQuality ? qualityStub : lightStub
+            }
+        )
+
+        _ = try await engine.setActiveModel(.yoozLight, preload: false)
+        let prewarm = await engine.prewarmPrefix(
+            mode: .standard,
+            contextVocabulary: ["StaleCanary"],
+            contextAppName: "Notes"
+        )
+        XCTAssertEqual(prewarm.status, .reloading)
+
+        // Switch away to Quality while Light's background reload is in flight.
+        _ = try await engine.setActiveModel(.yoozQuality, preload: false)
+
+        // Wait for Light's superseded background task to finish and clear stale pendingPrewarm.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let lightPrewarmsAfterSupersede = await lightStub.prewarmPrompts.count
+        XCTAssertEqual(lightPrewarmsAfterSupersede, 0, "Superseded reload must not prewarm an inactive model")
+
+        // Switch back to Light with preload — stale prompt must NOT replay.
+        _ = try await engine.setActiveModelAsync(.yoozLight, preload: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if await engine.isLightModelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let lightPrewarmsAfterSwitchBack = await lightStub.prewarmPrompts.count
+        XCTAssertEqual(lightPrewarmsAfterSwitchBack, 0, "Stale pendingPrewarm from superseded reload must not replay")
+    }
+
     // MARK: - 16 GB Air Residency Governor
 
     func test16GBAirGovernorKeepsLightHotCaps4BIdleUnloadsAndFallsBackWithoutStall() async throws {
