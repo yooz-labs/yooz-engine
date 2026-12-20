@@ -448,8 +448,10 @@ actor MLXLLMBackend: LLMBackend {
                 }
             )
 
-            isDownloadActive = false
-            activeDownloadGeneration &+= 1
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+            }
 
             try Task.checkCancellation()
             if modelContainer != nil || isLoaded {
@@ -489,15 +491,19 @@ actor MLXLLMBackend: LLMBackend {
                 }
             }
         } catch is CancellationError {
-            isDownloadActive = false
-            activeDownloadGeneration &+= 1
-            downloadProgress = 0
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw CancellationError()
         } catch let error as LLMError {
-            isDownloadActive = false
-            activeDownloadGeneration &+= 1
-            downloadProgress = 0
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             // Roll back the registration above: no model became resident, so
             // balance `register(.touchUp)` to keep the resident set (and the
             // flush-when-empty signal) accurate. The rollback flushes only if
@@ -506,9 +512,11 @@ actor MLXLLMBackend: LLMBackend {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw error
         } catch {
-            isDownloadActive = false
-            activeDownloadGeneration &+= 1
-            downloadProgress = 0
+            if activeDownloadGeneration == downloadGeneration {
+                isDownloadActive = false
+                activeDownloadGeneration &+= 1
+                downloadProgress = 0
+            }
             logger.error("Failed to load model: \(error.localizedDescription)")
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw LLMError.loadFailed(error.localizedDescription)

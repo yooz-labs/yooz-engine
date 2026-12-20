@@ -293,7 +293,7 @@ public final class ByteProgressHubDownloader: Sendable {
                         if let stored = try await self.downloadAndStoreEntry(entry, context: context) {
                             commitTracker.record(
                                 stored.commitHash,
-                                isCommitHash: Self.isCommitHash(stored.commitHash)
+                                isCommitHash: stored.isAuthoritativeCommit
                             )
                             storedTracker.record(stored)
                         }
@@ -365,6 +365,7 @@ public final class ByteProgressHubDownloader: Sendable {
         let filename: String
         let commitHash: String
         let etag: String
+        let isAuthoritativeCommit: Bool
     }
 
     private func downloadAndStoreEntry(
@@ -409,12 +410,19 @@ public final class ByteProgressHubDownloader: Sendable {
         try Task.checkCancellation()
 
         // Never use per-file `entry.lastCommit?.id` as snapshot commit (different files
-        // have different last-modified commits). Prefer `X-Repo-Commit` from redirect or
-        // final response, then an already-resolved snapshot commit, then local ref.
-        let commitHash =
+        // have different last-modified commits). Prefer authoritative `X-Repo-Commit`
+        // from redirect/final headers or a pinned 40-hex revision; only those may lock
+        // `ResolvedCommitTracker` or update `refs/<branch>`.
+        let authoritativeCommit =
             result.redirectMetadata.commitHash
             ?? result.finalMetadata.commitHash
             ?? (Self.isCommitHash(context.revision) ? context.revision : nil)
+        let isAuthoritativeCommit = authoritativeCommit != nil
+        if let authoritativeCommit {
+            context.commitTracker.record(authoritativeCommit, isCommitHash: true)
+        }
+        let commitHash =
+            authoritativeCommit
             ?? context.commitTracker.latest
             ?? cache.resolveRevision(repo: context.repo, kind: context.kind, ref: context.revision)
             ?? context.revision
@@ -436,13 +444,14 @@ public final class ByteProgressHubDownloader: Sendable {
             revision: commitHash,
             filename: entry.path,
             etag: etag,
-            ref: context.revision != commitHash ? context.revision : nil
+            ref: (isAuthoritativeCommit && context.revision != commitHash) ? context.revision : nil
         )
 
         return StoredEntryRecord(
             filename: entry.path,
             commitHash: commitHash,
-            etag: etag
+            etag: etag,
+            isAuthoritativeCommit: isAuthoritativeCommit
         )
     }
 
