@@ -351,6 +351,238 @@ actor MLXLLMBackend: LLMBackend {
         return nil
     }
 
+    // MARK: - Shared-Base 4-Bit Multi-Adapter Quality Resolution
+
+    enum QualityArtifactSource: Equatable, Sendable {
+        case localDirectory(URL)
+        case huggingFace(id: String)
+
+        static func == (lhs: QualityArtifactSource, rhs: QualityArtifactSource) -> Bool {
+            switch (lhs, rhs) {
+            case (.localDirectory(let lURL), .localDirectory(let rURL)):
+                return lURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    == rURL.resolvingSymlinksInPath().standardizedFileURL.path
+            case (.huggingFace(let lID), .huggingFace(let rID)):
+                return lID == rID
+            default:
+                return false
+            }
+        }
+    }
+
+    enum QualityLoadPlan: Equatable, Sendable {
+        case sharedBase(
+            base: QualityArtifactSource,
+            touchUpAdapter: QualityArtifactSource,
+            structureAdapter: QualityArtifactSource?
+        )
+        case legacyFused(source: QualityArtifactSource)
+    }
+
+    static func firstAdapterDirectory(in candidates: [URL]) -> URL? {
+        let fileManager = FileManager.default
+        for dir in candidates {
+            let hasConfig = fileManager.fileExists(
+                atPath: dir.appendingPathComponent("adapter_config.json").path
+            )
+            let hasWeights = fileManager.fileExists(
+                atPath: dir.appendingPathComponent("adapters.safetensors").path
+            )
+            if hasConfig && hasWeights {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    static func cachedHubSnapshotDirectory(
+        forHuggingFaceID id: String,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory,
+        validator: ([URL]) -> URL?
+    ) -> URL? {
+        guard let repoDirName = ModelCacheDescriptor.hubRepoDirName(forHuggingFaceID: id) else {
+            return nil
+        }
+        let repoRoot = hubCacheDirectory.appendingPathComponent(repoDirName)
+        let snapshotsRoot = repoRoot.appendingPathComponent("snapshots")
+        let refsMain = repoRoot.appendingPathComponent("refs").appendingPathComponent("main")
+        var candidates: [URL] = []
+        if let mainHash = try? String(contentsOf: refsMain, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !mainHash.isEmpty {
+            candidates.append(snapshotsRoot.appendingPathComponent(mainHash))
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: snapshotsRoot, includingPropertiesForKeys: nil
+        ) {
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !candidates.contains(entry) {
+                candidates.append(entry)
+            }
+        }
+        return validator(candidates)
+    }
+
+    static func isAdapterBundled(_ entry: LLMAdapterCatalogEntry) -> Bool {
+        var candidates: [URL] = [
+            EngineConfig.modelsDirectory.appendingPathComponent("adapters").appendingPathComponent(entry.id),
+            EngineConfig.modelsDirectory.appendingPathComponent(entry.id),
+        ]
+        if let resourcePath = Bundle.main.resourcePath {
+            let resourceDir = URL(fileURLWithPath: resourcePath)
+            candidates.append(
+                resourceDir.appendingPathComponent("Models/adapters").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent("adapters").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent("Models").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent(entry.id)
+            )
+        }
+        candidates += hostAppResourceCandidates(forNestedServiceAt: Bundle.main.bundleURL, id: entry.id)
+        return firstAdapterDirectory(in: candidates) != nil
+    }
+
+    static func cachedAdapterDirectory(
+        for entry: LLMAdapterCatalogEntry,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> URL? {
+        var candidates: [URL] = []
+        let overrideEnvKey: String? = switch entry.id {
+        case "nava-touchup": EngineConfig.navaTouchUpAdapterDirEnvVar
+        case "nava-structure": EngineConfig.navaStructureAdapterDirEnvVar
+        default: nil
+        }
+        if let overrideEnvKey,
+           let rawOverride = environment[overrideEnvKey]?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawOverride.isEmpty {
+            candidates.append(URL(fileURLWithPath: (rawOverride as NSString).expandingTildeInPath))
+        }
+        candidates.append(
+            EngineConfig.modelsDirectory.appendingPathComponent("adapters").appendingPathComponent(entry.id)
+        )
+        candidates.append(
+            EngineConfig.modelsDirectory.appendingPathComponent(entry.id)
+        )
+        if let resourcePath = Bundle.main.resourcePath {
+            let resourceDir = URL(fileURLWithPath: resourcePath)
+            candidates.append(
+                resourceDir.appendingPathComponent("Models/adapters").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent("adapters").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent("Models").appendingPathComponent(entry.id)
+            )
+            candidates.append(
+                resourceDir.appendingPathComponent(entry.id)
+            )
+        }
+        candidates += hostAppResourceCandidates(forNestedServiceAt: Bundle.main.bundleURL, id: entry.id)
+        if let direct = firstAdapterDirectory(in: candidates) {
+            return direct
+        }
+        return cachedHubSnapshotDirectory(
+            forHuggingFaceID: entry.huggingFaceID,
+            hubCacheDirectory: hubCacheDirectory,
+            validator: { firstAdapterDirectory(in: $0) }
+        )
+    }
+
+    static func cachedBaseModelDirectory(
+        for modelType: LLMModelType,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> URL? {
+        if let bundled = bundledModelDirectory(for: modelType) {
+            return bundled
+        }
+        return cachedHubSnapshotDirectory(
+            forHuggingFaceID: modelType.huggingFaceID,
+            hubCacheDirectory: hubCacheDirectory,
+            validator: { firstModelDirectory(containingConfigIn: $0) }
+        )
+    }
+
+    /// Resolve how `yooz-quality-v3` should load:
+    /// 1. Local override or bundled directory -> legacy fused local dir.
+    /// 2. Shared 4-bit base (`yooz-instruct-4b`) + `"nava-touchup"` adapter both cached locally
+    ///    -> `.sharedBase` (plus `"nava-structure"` local or HF if enabled).
+    /// 3. Legacy fused `YoozLabs/Yooz-Quality-v3-Qwen3.5-4B` cached locally -> `.legacyFused`.
+    /// 4. Fresh Quality download -> `.sharedBase` when `EngineConfig.isSharedQualityAdaptersEnabled()`
+    ///    is true, otherwise `.legacyFused`.
+    static func resolveQualityLoadPlan(
+        localDirectoryOverride: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> QualityLoadPlan {
+        if let localDirectoryOverride {
+            return .legacyFused(source: .localDirectory(localDirectoryOverride))
+        }
+        if let bundledQuality = bundledModelDirectory(for: .yoozQuality) {
+            return .legacyFused(source: .localDirectory(bundledQuality))
+        }
+
+        let sharedBaseEntry = LLMModelType.yoozInstruct4B
+        let touchUpEntry = LLMModelCatalog.adapter(id: "nava-touchup")
+        let structureEntry = LLMModelCatalog.adapter(id: "nava-structure")
+        let sharedEnabled = EngineConfig.isSharedQualityAdaptersEnabled(environment: environment)
+
+        let localBase = cachedBaseModelDirectory(
+            for: sharedBaseEntry,
+            hubCacheDirectory: hubCacheDirectory
+        )
+        let localTouchUp = touchUpEntry.flatMap {
+            cachedAdapterDirectory(for: $0, environment: environment, hubCacheDirectory: hubCacheDirectory)
+        }
+        let localStructure = structureEntry.flatMap {
+            cachedAdapterDirectory(for: $0, environment: environment, hubCacheDirectory: hubCacheDirectory)
+        }
+
+        if let localBase, let localTouchUp {
+            let structureSource: QualityArtifactSource?
+            if let localStructure {
+                structureSource = .localDirectory(localStructure)
+            } else if sharedEnabled, let structureEntry {
+                structureSource = .huggingFace(id: structureEntry.huggingFaceID)
+            } else {
+                structureSource = nil
+            }
+            return .sharedBase(
+                base: .localDirectory(localBase),
+                touchUpAdapter: .localDirectory(localTouchUp),
+                structureAdapter: structureSource
+            )
+        }
+
+        if let localLegacyQuality = cachedHubSnapshotDirectory(
+            forHuggingFaceID: LLMModelType.yoozQuality.huggingFaceID,
+            hubCacheDirectory: hubCacheDirectory,
+            validator: { firstModelDirectory(containingConfigIn: $0) }
+        ) {
+            return .legacyFused(source: .localDirectory(localLegacyQuality))
+        }
+
+        if sharedEnabled, let touchUpEntry {
+            let structureSource = structureEntry.map { QualityArtifactSource.huggingFace(id: $0.huggingFaceID) }
+            return .sharedBase(
+                base: localBase.map(QualityArtifactSource.localDirectory)
+                    ?? .huggingFace(id: sharedBaseEntry.huggingFaceID),
+                touchUpAdapter: localTouchUp.map(QualityArtifactSource.localDirectory)
+                    ?? .huggingFace(id: touchUpEntry.huggingFaceID),
+                structureAdapter: localStructure.map(QualityArtifactSource.localDirectory)
+                    ?? structureSource
+            )
+        }
+
+        return .legacyFused(source: .huggingFace(id: LLMModelType.yoozQuality.huggingFaceID))
+    }
+
     func load() async throws {
         guard !isLoaded else { return }
         try Task.checkCancellation()
@@ -444,7 +676,38 @@ actor MLXLLMBackend: LLMBackend {
         // passed below is never invoked for a bundled model — no HF round-trip
         // and no second on-disk copy. (Mirrors the STT bundle/local resolver.)
         let configuration: ModelConfiguration
-        if let localDirectoryOverride {
+        var resolvedBaseHFRepoID: String?
+        var resolvedQualitySharedPlan: (
+            touchUp: QualityArtifactSource,
+            structure: QualityArtifactSource?
+        )?
+
+        if modelType == .yoozQuality {
+            let qualityPlan = Self.resolveQualityLoadPlan(localDirectoryOverride: localDirectoryOverride)
+            switch qualityPlan {
+            case .sharedBase(let base, let touchUpAdapter, let structureAdapter):
+                switch base {
+                case .localDirectory(let dir):
+                    logger.info("Loading yooz-quality shared base from local dir \(dir.path)")
+                    configuration = ModelConfiguration(directory: dir)
+                case .huggingFace(let id):
+                    logger.info("Loading yooz-quality shared base from HF \(id)...")
+                    configuration = ModelConfiguration(id: id)
+                    resolvedBaseHFRepoID = id
+                }
+                resolvedQualitySharedPlan = (touchUp: touchUpAdapter, structure: structureAdapter)
+            case .legacyFused(let source):
+                switch source {
+                case .localDirectory(let dir):
+                    logger.info("Loading model \(self.modelType.rawValue) from local dir \(dir.path)")
+                    configuration = ModelConfiguration(directory: dir)
+                case .huggingFace(let id):
+                    logger.info("Loading model \(self.modelType.rawValue) from HF \(id)...")
+                    configuration = ModelConfiguration(id: id)
+                    resolvedBaseHFRepoID = id
+                }
+            }
+        } else if let localDirectoryOverride {
             logger.info("Loading model \(self.modelType.rawValue) from local override \(localDirectoryOverride.path)")
             configuration = ModelConfiguration(directory: localDirectoryOverride)
         } else if let localDir = Self.bundledModelDirectory(for: modelType) {
@@ -454,6 +717,7 @@ actor MLXLLMBackend: LLMBackend {
             let hfID = modelType.huggingFaceID
             logger.info("Loading model \(self.modelType.rawValue) from HF \(hfID)...")
             configuration = ModelConfiguration(id: hfID)
+            resolvedBaseHFRepoID = hfID
         }
 
         let downloadGeneration: UInt64
@@ -463,6 +727,13 @@ actor MLXLLMBackend: LLMBackend {
         downloadProgress = 0
 
         do {
+            defer {
+                if activeDownloadGeneration == downloadGeneration {
+                    isDownloadActive = false
+                    activeDownloadGeneration &+= 1
+                }
+            }
+
             // Use `ByteProgressMLXDownloader()` (backed by
             // `EngineCore.ByteProgressHubDownloader`) instead of `#hubDownloader()`
             // so `progress.fractionCompleted` advances smoothly at 1% byte
@@ -483,22 +754,57 @@ actor MLXLLMBackend: LLMBackend {
                 }
             )
 
-            if activeDownloadGeneration == downloadGeneration {
-                isDownloadActive = false
-                activeDownloadGeneration &+= 1
-            }
-
             try Task.checkCancellation()
             if modelContainer != nil || isLoaded {
                 applyResidency(MLXResidency.shared.unregister(.touchUp))
                 return
             }
 
-            if loraRegistry.hasRegisteredAdapters {
+            if let sharedPlan = resolvedQualitySharedPlan {
+                let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
+                try Task.checkCancellation()
+                try loraRegistry.registerAdapter(
+                    id: "nava-touchup",
+                    directory: touchUpDir,
+                    foldScale: true
+                )
+                try await loadedContainer.perform { context in
+                    try self.loraRegistry.bindAll(to: context.model)
+                    try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+                }
+                if let structureSource = sharedPlan.structure {
+                    do {
+                        let structureDir = try await Self.resolveAdapterDirectory(structureSource)
+                        try Task.checkCancellation()
+                        try loraRegistry.registerAdapter(
+                            id: "nava-structure",
+                            directory: structureDir,
+                            foldScale: true
+                        )
+                        try await loadedContainer.perform { context in
+                            try self.loraRegistry.bindAll(to: context.model)
+                            try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        logger.warning(
+                            "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
+                        )
+                    }
+                }
+            } else if modelType == .yoozQuality {
+                // Legacy fused Quality has no runtime LoRA adapters; ensure any
+                // stale shared-base adapters are cleared before exposing the model.
+                for id in loraRegistry.registeredAdapterIDs {
+                    _ = try? loraRegistry.unregisterAdapter(id: id)
+                }
+            } else if loraRegistry.hasRegisteredAdapters {
                 try await loadedContainer.perform { context in
                     try self.loraRegistry.bindAll(to: context.model)
                 }
             }
+            try Task.checkCancellation()
             modelContainer = loadedContainer
             isLoaded = true
             // A bundled (`.directory`) load never fires the HF progress handler,
@@ -512,10 +818,9 @@ actor MLXLLMBackend: LLMBackend {
             // (the disk-hygiene contract; see EngineCore.ModelStore). Skipped for
             // a bundled `.directory` load (writes no hub snapshot). Never blocks
             // or fails the load — the current `refs/main` snapshot is preserved.
-            if localDirectoryOverride == nil,
-               Self.bundledModelDirectory(for: modelType) == nil,
+            if let hfID = resolvedBaseHFRepoID,
                let repoDir = ModelCacheDescriptor.hubRepoDirName(
-                   forHuggingFaceID: modelType.huggingFaceID
+                   forHuggingFaceID: hfID
                ) {
                 do {
                     let reclaimed = try await ModelStore()
@@ -714,6 +1019,32 @@ actor MLXLLMBackend: LLMBackend {
 
     func loraLayerCounts() -> (total: Int, qLoRA: Int) {
         (loraRegistry.cachedLoRALayerCount, loraRegistry.cachedQLoRALayerCount)
+    }
+
+    var registeredAdapterIDs: [String] {
+        loraRegistry.registeredAdapterIDs
+    }
+
+    private static func resolveAdapterDirectory(_ source: QualityArtifactSource) async throws -> URL {
+        switch source {
+        case .localDirectory(let dir):
+            return dir
+        case .huggingFace(let hfID):
+            #if canImport(MLXHuggingFace)
+            guard let repoID = HuggingFace.Repo.ID(rawValue: hfID) else {
+                throw HuggingFaceDownloaderError.invalidRepositoryID(hfID)
+            }
+            return try await ByteProgressHubDownloader.shared.downloadSnapshot(
+                of: repoID,
+                kind: .model,
+                revision: "main",
+                matching: [],
+                localFilesOnly: false
+            )
+            #else
+            throw LLMError.notAvailable("MLXHuggingFace framework not linked")
+            #endif
+        }
     }
     #endif
 
@@ -1150,6 +1481,23 @@ actor MLXLLMBackend: LLMBackend {
     func prewarm(
         systemPrompt: String,
         workloadClass: MLXWorkloadClass = .background,
+        adapterId: String?
+    ) async throws -> MLXPrewarmOutcome {
+        #if canImport(MLXLMCommon)
+        let resolvedAdapter = adapterId ?? loraRegistry.currentActiveAdapterID
+        #else
+        let resolvedAdapter = adapterId ?? "vanilla"
+        #endif
+        return try await prewarm(
+            systemPrompt: systemPrompt,
+            workloadClass: workloadClass,
+            adapterId: resolvedAdapter
+        )
+    }
+
+    func prewarm(
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass = .background,
         adapterId: String
     ) async throws -> MLXPrewarmOutcome {
         let start = ContinuousClock.now
@@ -1266,6 +1614,27 @@ actor MLXLLMBackend: LLMBackend {
         systemPrompt: String,
         workloadClass: MLXWorkloadClass = .background,
         postProcess: Bool = true,
+        adapterId: String?
+    ) async throws -> String {
+        #if canImport(MLXLMCommon)
+        let resolvedAdapter = adapterId ?? loraRegistry.currentActiveAdapterID
+        #else
+        let resolvedAdapter = adapterId ?? "vanilla"
+        #endif
+        return try await generate(
+            prompt: prompt,
+            systemPrompt: systemPrompt,
+            workloadClass: workloadClass,
+            postProcess: postProcess,
+            adapterId: resolvedAdapter
+        )
+    }
+
+    func generate(
+        prompt: String,
+        systemPrompt: String,
+        workloadClass: MLXWorkloadClass = .background,
+        postProcess: Bool = true,
         adapterId: String
     ) async throws -> String {
         guard isLoaded else {
@@ -1369,7 +1738,13 @@ actor MLXLLMBackend: LLMBackend {
                     throw LLMError.notLoaded
                 }
                 let gpuStart = ContinuousClock.now
+                let previousAdapter = self.loraRegistry.currentActiveAdapterID
                 try self.loraRegistry.activate(adapterId: adapterId, on: context.model)
+                defer {
+                    if previousAdapter != adapterId {
+                        try? self.loraRegistry.activate(adapterId: previousAdapter, on: context.model)
+                    }
+                }
 
                 let resolution = Self.resolvePrefixCacheForGeneration(
                     PrefixRestoreInput(
@@ -1646,6 +2021,18 @@ actor MLXLLMBackend: LLMBackend {
         // no download). Check before the HF hub probe so the picker never offers a
         // download for a model already in the app bundle.
         if Self.bundledModelDirectory(for: modelType) != nil { return true }
+        if modelType == .yoozQuality {
+            switch Self.resolveQualityLoadPlan(localDirectoryOverride: localDirectoryOverride) {
+            case .sharedBase(.localDirectory, .localDirectory, .localDirectory),
+                 .sharedBase(.localDirectory, .localDirectory, .none),
+                 .legacyFused(.localDirectory):
+                return true
+            case .sharedBase:
+                return false
+            case .legacyFused:
+                break
+            }
+        }
         #if canImport(MLXHuggingFace)
         let id = modelType.huggingFaceID
         let parts = id.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)

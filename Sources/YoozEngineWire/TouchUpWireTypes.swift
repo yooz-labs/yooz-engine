@@ -55,6 +55,18 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
     /// or `"prose"`; engine#320). Nil unless the caller opts in; omitted on
     /// encode when `nil` for legacy JSON backward compatibility.
     public let contextScenario: String?
+    /// Optional structured dictation mode (`"off"`, `"explicit"`, or `"smart"`).
+    /// Nil unless the caller opts in; omitted on encode when `nil`.
+    public let structureMode: String?
+    /// Optional bullet formatting style (`"markdown"`, `"auto"`, or `"bullet"`).
+    /// Nil defaults to `"markdown"` when structure formatting runs; omitted on encode when `nil`.
+    public let bulletStyle: String?
+    /// Whether the dictation came from Push-to-Talk (`true`) vs Toggle/streaming (`false`).
+    /// Nil unless specified; omitted on encode when `nil`.
+    public let isPushToTalk: Bool?
+    /// Opt-in override to retain legacy unanchored regex spoken punctuation (`applyCommands`)
+    /// even when `structureMode` is enabled. Nil unless specified; omitted on encode when `nil`.
+    public let enableLegacySpokenPunctuation: Bool?
 
     public init(
         text: String,
@@ -63,7 +75,11 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
         workloadClass: GPUWorkloadClass? = nil,
         contextVocabulary: [String]? = nil,
         contextAppName: String? = nil,
-        contextScenario: String?
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
     ) {
         self.text = text
         self.mode = mode
@@ -72,18 +88,22 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
         self.contextVocabulary = contextVocabulary
         self.contextAppName = contextAppName
         self.contextScenario = contextScenario
+        self.structureMode = structureMode
+        self.bulletStyle = bulletStyle
+        self.isPushToTalk = isPushToTalk
+        self.enableLegacySpokenPunctuation = enableLegacySpokenPunctuation
     }
 
-    /// Source-compatible forwarding overload preserving the pre-ENG-201
-    /// initializer signature for typed function references and callers that
-    /// omit `contextScenario`.
+    /// Source-compatible forwarding overload preserving the 7-argument
+    /// initializer signature for typed function references.
     public init(
         text: String,
         mode: TouchUpMode,
-        language: String? = nil,
-        workloadClass: GPUWorkloadClass? = nil,
-        contextVocabulary: [String]? = nil,
-        contextAppName: String? = nil
+        language: String?,
+        workloadClass: GPUWorkloadClass?,
+        contextVocabulary: [String]?,
+        contextAppName: String?,
+        contextScenario: String?
     ) {
         self.init(
             text: text,
@@ -92,7 +112,36 @@ public struct TouchUpRequest: Codable, Sendable, Equatable {
             workloadClass: workloadClass,
             contextVocabulary: contextVocabulary,
             contextAppName: contextAppName,
-            contextScenario: nil
+            contextScenario: contextScenario,
+            structureMode: nil,
+            bulletStyle: nil,
+            isPushToTalk: nil,
+            enableLegacySpokenPunctuation: nil
+        )
+    }
+
+    /// Source-compatible forwarding overload preserving the pre-ENG-201
+    /// initializer signature for typed function references.
+    public init(
+        text: String,
+        mode: TouchUpMode,
+        language: String?,
+        workloadClass: GPUWorkloadClass?,
+        contextVocabulary: [String]?,
+        contextAppName: String?
+    ) {
+        self.init(
+            text: text,
+            mode: mode,
+            language: language,
+            workloadClass: workloadClass,
+            contextVocabulary: contextVocabulary,
+            contextAppName: contextAppName,
+            contextScenario: nil,
+            structureMode: nil,
+            bulletStyle: nil,
+            isPushToTalk: nil,
+            enableLegacySpokenPunctuation: nil
         )
     }
 }
@@ -103,19 +152,32 @@ public struct TouchUpResponse: Codable, Sendable, Equatable {
     public let processingTimeMs: Int?
     public let modelUsed: String?
     public let warnings: [String]?
+    /// Resolved structure kind (`"prose"`, `"bullet"`, `"numbered"`, or `"paragraphs"`)
+    /// when structure processing was active; `nil` otherwise.
+    public let structureKind: String?
+    /// Number of rendered structured items when non-prose structure was applied; `nil` otherwise.
+    public let structureItemCount: Int?
+    /// Whether Stage-1 (`nava-structure`) inference ran for this request; `nil` when inactive.
+    public let stage1Used: Bool?
 
     public init(
         result: String,
         mode: TouchUpMode,
         processingTimeMs: Int? = nil,
         modelUsed: String? = nil,
-        warnings: [String]? = nil
+        warnings: [String]? = nil,
+        structureKind: String? = nil,
+        structureItemCount: Int? = nil,
+        stage1Used: Bool? = nil
     ) {
         self.result = result
         self.mode = mode
         self.processingTimeMs = processingTimeMs
         self.modelUsed = modelUsed
         self.warnings = warnings
+        self.structureKind = structureKind
+        self.structureItemCount = structureItemCount
+        self.stage1Used = stage1Used
     }
 }
 

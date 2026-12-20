@@ -18,7 +18,7 @@ import Foundation
 /// match. When the training prompts change, update `prepare_data.py`,
 /// then this file, then `TouchUpPrompts.swift` aliases, then the parity
 /// test — all in the same PR.
-enum YoozPrompts {
+public enum YoozPrompts {
 
     /// Placeholder text that ends the Quality prompts' JSON shape example
     /// (`{"result": "corrected text"}`). Small models occasionally echo it
@@ -254,5 +254,24 @@ enum YoozPrompts {
         guard !lines.isEmpty else { return nil }
         lines.append(preserveFinalizedNumbersRule)
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Nava-Structure Stage-1 Prompt (locked to nava-structure/data/prompt_contract.json)
+
+    // swiftlint:disable line_length
+    /// Locked Stage-1 structure-detection system prompt (157 tokens), matching
+    /// `nava-structure/data/prompt_contract.json` `system_prompt` byte-for-byte.
+    public static let navaStructure = """
+        /no_think
+        Detect spoken list or paragraph structure. Output compact JSON only.
+        Never rewrite or paraphrase. Copy spans verbatim from Transcript, stripping only structural cues ("first", "bullet point", "new paragraph", "make this a bullet list:").
+        Output {"kind":"prose"} for plain prose, inline flat lists ("A, B, and C"), literal cue nouns ("new line of code", "bullet train", "grace period"), quoted directives ("tell Claude to..."), terminal (always prose), or directives in code_editor.
+        Otherwise output {"kind":"bullet"|"numbered"|"paragraphs","lead":"...","items":["...",...],"tail":"..."} (>=2 items; omit absent lead/tail; paragraphs omit both).
+        """
+    // swiftlint:enable line_length
+
+    /// Formats the Stage-1 user message matching the `nava-structure` training contract.
+    public static func navaStructureUserMessage(scenario: String, transcript: String) -> String {
+        "Scenario: \(scenario)\nTranscript: \(transcript)"
     }
 }

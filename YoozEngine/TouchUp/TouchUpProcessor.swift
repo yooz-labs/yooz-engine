@@ -49,19 +49,28 @@ public enum TouchUpProcessor {
         public let modelUsed: ModelUsed
         public let latencyMs: Double
         public let fallbackReason: String?
+        public let structureKind: String?
+        public let structureItemCount: Int?
+        public let stage1Used: Bool?
 
         public init(
             text: String,
             keepDecisions: [Bool],
             modelUsed: ModelUsed,
             latencyMs: Double,
-            fallbackReason: String?
+            fallbackReason: String?,
+            structureKind: String? = nil,
+            structureItemCount: Int? = nil,
+            stage1Used: Bool? = nil
         ) {
             self.text = text
             self.keepDecisions = keepDecisions
             self.modelUsed = modelUsed
             self.latencyMs = latencyMs
             self.fallbackReason = fallbackReason
+            self.structureKind = structureKind
+            self.structureItemCount = structureItemCount
+            self.stage1Used = stage1Used
         }
     }
 
@@ -189,16 +198,20 @@ public enum TouchUpProcessor {
         lightModel: any LLMBackend,
         qualityModel: any LLMBackend,
         proofreadPrompt: String = TouchUpPrompts.proofread,
-        workloadClass: MLXWorkloadClass = .background
+        workloadClass: MLXWorkloadClass = .background,
+        adapterId: String? = nil,
+        applyLegacyCommands: Bool = true
     ) async -> ProcessResult {
         let startTime = CFAbsoluteTimeGetCurrent()
 
-        // Step 1: Apply voice commands with regex (instant)
+        // Step 1: Apply voice commands with regex (instant) when enabled
         var processedText = text
-        let commands = detectCommands(in: text)
-        if !commands.isEmpty {
-            processedText = applyCommands(text, commands: commands)
-            logger.debug("Applied \(commands.count) voice commands")
+        if applyLegacyCommands {
+            let commands = detectCommands(in: text)
+            if !commands.isEmpty {
+                processedText = applyCommands(text, commands: commands)
+                logger.debug("Applied \(commands.count) voice commands")
+            }
         }
 
         // Step 2: Route based on whether replacements need validation
@@ -210,7 +223,8 @@ public enum TouchUpProcessor {
                     systemPrompt: proofreadPrompt,
                     workloadClass: workloadClass,
                     // Proofreading: the salvage pass belongs here (engine#312).
-                    postProcess: true
+                    postProcess: true,
+                    adapterId: adapterId
                 )
 
                 let (resultText, success) = parseProofreadResponse(response, fallback: processedText)
@@ -284,7 +298,8 @@ public enum TouchUpProcessor {
                     systemPrompt: TouchUpPrompts.validateAndProofread,
                     workloadClass: workloadClass,
                     // Proofreading: the salvage pass belongs here (engine#312).
-                    postProcess: true
+                    postProcess: true,
+                    adapterId: adapterId
                 )
 
                 let (resultText, keepDecisions, success) = parseValidateResponse(
@@ -364,14 +379,20 @@ public enum TouchUpProcessor {
 
     /// Process text with regex only (no LLM).
     /// Use this as a fast fallback when LLM models are not available.
-    static func processRegexOnly(text: String, replacements: [Replacement]) -> ProcessResult {
+    static func processRegexOnly(
+        text: String,
+        replacements: [Replacement],
+        applyLegacyCommands: Bool = true
+    ) -> ProcessResult {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         // Apply voice commands with regex (instant)
         var processedText = text
-        let commands = detectCommands(in: text)
-        if !commands.isEmpty {
-            processedText = applyCommands(text, commands: commands)
+        if applyLegacyCommands {
+            let commands = detectCommands(in: text)
+            if !commands.isEmpty {
+                processedText = applyCommands(text, commands: commands)
+            }
         }
 
         let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000

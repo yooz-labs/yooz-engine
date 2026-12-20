@@ -150,4 +150,25 @@ final class YoozPromptsParityTests: XCTestCase {
             "qualityFull must reference the resultPlaceholder verbatim"
         )
     }
+
+    // swiftlint:disable line_length
+    func testNavaStructureMatchesPromptContractByteForByte() throws {
+        let expected = "/no_think\nDetect spoken list or paragraph structure. Output compact JSON only.\nNever rewrite or paraphrase. Copy spans verbatim from Transcript, stripping only structural cues (\"first\", \"bullet point\", \"new paragraph\", \"make this a bullet list:\").\nOutput {\"kind\":\"prose\"} for plain prose, inline flat lists (\"A, B, and C\"), literal cue nouns (\"new line of code\", \"bullet train\", \"grace period\"), quoted directives (\"tell Claude to...\"), terminal (always prose), or directives in code_editor.\nOtherwise output {\"kind\":\"bullet\"|\"numbered\"|\"paragraphs\",\"lead\":\"...\",\"items\":[\"...\",...],\"tail\":\"...\"} (>=2 items; omit absent lead/tail; paragraphs omit both)."
+        XCTAssertEqual(Array(YoozPrompts.navaStructure.utf8), Array(expected.utf8))
+        XCTAssertEqual(YoozPrompts.navaStructure, expected)
+
+        let contractURL = URL(fileURLWithPath: "/Volumes/S1/yooz/research/nava-structure/data/prompt_contract.json")
+        if FileManager.default.fileExists(atPath: contractURL.path) {
+            let data = try Data(contentsOf: contractURL)
+            let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let contractPrompt = try XCTUnwrap(json["system_prompt"] as? String)
+            XCTAssertEqual(Array(YoozPrompts.navaStructure.utf8), Array(contractPrompt.utf8))
+        }
+
+        XCTAssertEqual(
+            YoozPrompts.navaStructureUserMessage(scenario: "email", transcript: "first buy milk second call Bob"),
+            "Scenario: email\nTranscript: first buy milk second call Bob"
+        )
+    }
+    // swiftlint:enable line_length
 }

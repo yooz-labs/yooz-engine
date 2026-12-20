@@ -197,14 +197,15 @@ final class LLMModuleTests: XCTestCase {
 
     func testCacheDescriptorsCoverEveryCatalogueEntry() {
         // Disk hygiene (cleanup/dedupe/delete) must see every catalogued
-        // model, including new additions, with no separate list to update.
+        // model and shared-base adapter, with no separate list to update.
         let descriptors = LLMModelCatalog.cacheDescriptors()
-        XCTAssertEqual(descriptors.count, LLMModelType.allCases.count)
+        let expectedIDs = Set(LLMModelType.allCases.map(\.rawValue))
+            .union(LLMModelCatalog.adapters.map(\.id))
+        XCTAssertEqual(descriptors.count, LLMModelType.allCases.count + LLMModelCatalog.adapters.count)
         XCTAssertTrue(descriptors.contains { $0.id == "yooz-instruct-4b" })
-        XCTAssertEqual(
-            Set(descriptors.map(\.id)),
-            Set(LLMModelType.allCases.map(\.rawValue))
-        )
+        XCTAssertTrue(descriptors.contains { $0.id == "nava-touchup" })
+        XCTAssertTrue(descriptors.contains { $0.id == "nava-structure" })
+        XCTAssertEqual(Set(descriptors.map(\.id)), expectedIDs)
     }
 
     func testCatalogueEquatableAndHashableAreByRawValueAlone() {
