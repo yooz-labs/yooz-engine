@@ -768,6 +768,10 @@ actor MLXLLMBackend: LLMBackend {
                     directory: touchUpDir,
                     foldScale: true
                 )
+                try await loadedContainer.perform { context in
+                    try self.loraRegistry.bindAll(to: context.model)
+                    try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+                }
                 if let structureSource = sharedPlan.structure {
                     do {
                         let structureDir = try await Self.resolveAdapterDirectory(structureSource)
@@ -777,33 +781,16 @@ actor MLXLLMBackend: LLMBackend {
                             directory: structureDir,
                             foldScale: true
                         )
+                        try await loadedContainer.perform { context in
+                            try self.loraRegistry.bindAll(to: context.model)
+                            try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
+                        }
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         logger.warning(
                             "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
                         )
-                    }
-                }
-                do {
-                    try await loadedContainer.perform { context in
-                        try self.loraRegistry.bindAll(to: context.model)
-                        try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if loraRegistry.registeredAdapterIDs.contains("nava-structure") {
-                        logger.warning(
-                            "Binding nava-structure adapter failed (\(error.localizedDescription)); retrying with nava-touchup only"
-                        )
-                        _ = try? loraRegistry.unregisterAdapter(id: "nava-structure")
-                        try await loadedContainer.perform { context in
-                            try self.loraRegistry.bindAll(to: context.model)
-                            try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                        }
-                    } else {
-                        throw error
                     }
                 }
             } else if modelType == .yoozQuality {
@@ -2040,7 +2027,9 @@ actor MLXLLMBackend: LLMBackend {
                  .sharedBase(.localDirectory, .localDirectory, .none),
                  .legacyFused(.localDirectory):
                 return true
-            case .sharedBase, .legacyFused:
+            case .sharedBase:
+                return false
+            case .legacyFused:
                 break
             }
         }

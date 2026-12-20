@@ -753,7 +753,10 @@ public enum StructureLosslessGuard {
             }
             if index > 0 {
                 let prevNormalized = tokens[index - 1].normalized
-                let hasListContext = !priorCueDigits.isEmpty || recognizedCueWords.contains(prevNormalized)
+                let isSequentialContinuation = priorCueDigits.max()
+                    .flatMap { Int(tokens[$0].normalized) }
+                    .map { value == $0 + 1 } ?? false
+                let hasListContext = isSequentialContinuation || recognizedCueWords.contains(prevNormalized)
                 if !blockedListDelimiterPredecessors.contains(prevNormalized) && hasListContext {
                     return true
                 }
