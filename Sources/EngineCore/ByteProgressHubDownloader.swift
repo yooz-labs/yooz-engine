@@ -187,9 +187,15 @@ public final class ByteProgressHubDownloader: Sendable {
             try Self.validateEntryPath(entry.path)
         }
 
+        let previousCachedCommit: String? = Self.isCommitHash(revision)
+            ? revision
+            : cache.resolveRevision(repo: repo, kind: kind, ref: revision)
+
         // Account for already-cached files and compute aggregate byte total.
         var totalBytes: Int64 = 0
         var cachedBytes: Int64 = 0
+        var unknownSizeCount = 0
+        var cachedEntries: [(entry: Git.TreeEntry, cachedPath: URL)] = []
         var uncachedEntries: [Git.TreeEntry] = []
 
         for entry in matchingEntries {
@@ -203,19 +209,20 @@ public final class ByteProgressHubDownloader: Sendable {
                 let size = entrySize ?? Self.fileSizeIfExists(at: cachedFile)
                 cachedBytes += size
                 totalBytes += size
+                cachedEntries.append((entry: entry, cachedPath: cachedFile))
             } else {
                 uncachedEntries.append(entry)
                 if let size = entrySize {
                     totalBytes += size
+                } else {
+                    unknownSizeCount += 1
                 }
             }
         }
 
         // Everything matching the globs is already cached locally.
         if uncachedEntries.isEmpty {
-            let resolvedCommit = Self.isCommitHash(revision)
-                ? revision
-                : cache.resolveRevision(repo: repo, kind: kind, ref: revision) ?? revision
+            let resolvedCommit = previousCachedCommit ?? revision
             let snapshotPath = try cache.snapshotPath(
                 repo: repo,
                 kind: kind,
@@ -231,14 +238,23 @@ public final class ByteProgressHubDownloader: Sendable {
         }
 
         // Prepare aggregate byte tracker and session-level download delegate.
+        // Stage temporary files inside the repo's blobs directory so `HubCache.storeFile`
+        // moves/links on the same volume (avoiding 2x copy overhead when HF_HUB_CACHE
+        // lives on an external SSD such as /Volumes/S1).
+        let stagingDirectory = cache.blobsDirectory(repo: repo, kind: kind)
         let tracker = AggregateByteTracker(
             initialCompletedBytes: cachedBytes,
             initialTotalBytes: totalBytes,
+            remainingFileCount: uncachedEntries.count,
+            pendingUnknownSizeCount: unknownSizeCount,
             progressHandler: progressHandler
         )
         tracker.emitInitial()
 
-        let delegate = SessionDownloadDelegate(tracker: tracker)
+        let delegate = SessionDownloadDelegate(
+            tracker: tracker,
+            stagingDirectory: stagingDirectory
+        )
         onDelegateCreated?(delegate)
 
         let session = URLSession(
@@ -250,7 +266,7 @@ public final class ByteProgressHubDownloader: Sendable {
         let bearerToken = await hubClient.bearerToken
         let userAgent = hubClient.userAgent
         let commitTracker = ResolvedCommitTracker()
-
+        let storedTracker = StoredEntryTracker()
         let context = EntryDownloadContext(
             repo: repo,
             kind: kind,
@@ -258,7 +274,8 @@ public final class ByteProgressHubDownloader: Sendable {
             bearerToken: bearerToken,
             userAgent: userAgent,
             session: session,
-            delegate: delegate
+            delegate: delegate,
+            commitTracker: commitTracker
         )
 
         do {
@@ -273,9 +290,12 @@ public final class ByteProgressHubDownloader: Sendable {
                     }
 
                     group.addTask { [self] in
-                        let commit = try await self.downloadAndStoreEntry(entry, context: context)
-                        if let commit {
-                            commitTracker.record(commit)
+                        if let stored = try await self.downloadAndStoreEntry(entry, context: context) {
+                            commitTracker.record(
+                                stored.commitHash,
+                                isCommitHash: Self.isCommitHash(stored.commitHash)
+                            )
+                            storedTracker.record(stored)
                         }
                     }
                     activeCount += 1
@@ -294,10 +314,21 @@ public final class ByteProgressHubDownloader: Sendable {
 
         let resolvedCommit =
             commitTracker.latest
+            ?? previousCachedCommit
             ?? (Self.isCommitHash(revision)
                 ? revision
                 : cache.resolveRevision(repo: repo, kind: kind, ref: revision))
             ?? revision
+
+        // Ensure the returned snapshot directory is 100% self-contained even if `main`
+        // advanced (C1 -> C2) while some files were already cached under C1, or if an
+        // earlier file lacked `X-Repo-Commit` and stored under a fallback commit.
+        try await materializeMissingSnapshotEntries(
+            resolvedCommit: resolvedCommit,
+            context: context,
+            cachedEntries: cachedEntries,
+            storedEntries: storedTracker.snapshot()
+        )
 
         if Self.isCommitHash(resolvedCommit) {
             try? saveCachedSnapshotMetadata(
@@ -327,12 +358,19 @@ public final class ByteProgressHubDownloader: Sendable {
         let userAgent: String?
         let session: URLSession
         let delegate: SessionDownloadDelegate
+        let commitTracker: ResolvedCommitTracker
+    }
+
+    fileprivate struct StoredEntryRecord: Sendable {
+        let filename: String
+        let commitHash: String
+        let etag: String
     }
 
     private func downloadAndStoreEntry(
         _ entry: Git.TreeEntry,
         context: EntryDownloadContext
-    ) async throws -> String? {
+    ) async throws -> StoredEntryRecord? {
         try Task.checkCancellation()
 
         // Re-check cache in case a sibling task populated this file.
@@ -370,11 +408,14 @@ public final class ByteProgressHubDownloader: Sendable {
 
         try Task.checkCancellation()
 
+        // Never use per-file `entry.lastCommit?.id` as snapshot commit (different files
+        // have different last-modified commits). Prefer `X-Repo-Commit` from redirect or
+        // final response, then an already-resolved snapshot commit, then local ref.
         let commitHash =
             result.redirectMetadata.commitHash
             ?? result.finalMetadata.commitHash
             ?? (Self.isCommitHash(context.revision) ? context.revision : nil)
-            ?? entry.lastCommit?.id
+            ?? context.commitTracker.latest
             ?? cache.resolveRevision(repo: context.repo, kind: context.kind, ref: context.revision)
             ?? context.revision
 
@@ -398,7 +439,85 @@ public final class ByteProgressHubDownloader: Sendable {
             ref: context.revision != commitHash ? context.revision : nil
         )
 
-        return commitHash
+        return StoredEntryRecord(
+            filename: entry.path,
+            commitHash: commitHash,
+            etag: etag
+        )
+    }
+
+    /// Link any already-cached entries (e.g. from an earlier commit `C1` when `main`
+    /// advanced to `C2`) and any entries stored under a fallback commit into
+    /// `snapshots/<resolvedCommit>/` (sharing blobs with zero data duplication).
+    private func materializeMissingSnapshotEntries(
+        resolvedCommit: String,
+        context: EntryDownloadContext,
+        cachedEntries: [(entry: Git.TreeEntry, cachedPath: URL)],
+        storedEntries: [StoredEntryRecord]
+    ) async throws {
+        let snapshotDir = try cache.snapshotPath(
+            repo: context.repo,
+            kind: context.kind,
+            commitHash: resolvedCommit
+        )
+        let refToUpdate = context.revision != resolvedCommit ? context.revision : nil
+
+        for (entry, oldCachedPath) in cachedEntries {
+            let targetFile = snapshotDir.appendingPathComponent(entry.path)
+            if FileManager.default.fileExists(atPath: targetFile.path) {
+                continue
+            }
+            let blobSource = oldCachedPath.resolvingSymlinksInPath()
+            let etag = try resolveEtagForCachedFile(oldCachedPath, entry: entry)
+            try await cache.storeFile(
+                at: blobSource,
+                repo: context.repo,
+                kind: context.kind,
+                revision: resolvedCommit,
+                filename: entry.path,
+                etag: etag,
+                ref: refToUpdate
+            )
+        }
+
+        for record in storedEntries where record.commitHash != resolvedCommit {
+            let targetFile = snapshotDir.appendingPathComponent(record.filename)
+            if FileManager.default.fileExists(atPath: targetFile.path) {
+                continue
+            }
+            guard let blobURL = cache.cachedBlobPath(
+                repo: context.repo,
+                kind: context.kind,
+                etag: record.etag
+            ) else {
+                continue
+            }
+            try await cache.storeFile(
+                at: blobURL,
+                repo: context.repo,
+                kind: context.kind,
+                revision: resolvedCommit,
+                filename: record.filename,
+                etag: record.etag,
+                ref: refToUpdate
+            )
+        }
+    }
+
+    private func resolveEtagForCachedFile(
+        _ cachedPath: URL,
+        entry: Git.TreeEntry
+    ) throws -> String {
+        if let linkTarget = try? FileManager.default.destinationOfSymbolicLink(atPath: cachedPath.path) {
+            let blobName = (linkTarget as NSString).lastPathComponent
+            if !blobName.isEmpty {
+                return blobName
+            }
+        }
+        if let oid = entry.oid, !oid.isEmpty {
+            return oid
+        }
+        return try Self.sha256Hex(ofFileAt: cachedPath.resolvingSymlinksInPath())
     }
 
     private func resolveFileURL(
@@ -519,9 +638,6 @@ public final class ByteProgressHubDownloader: Sendable {
         guard FileManager.default.fileExists(atPath: snapshotPath.path) else {
             return nil
         }
-        guard !globs.isEmpty else {
-            return snapshotPath
-        }
         guard let enumerator = FileManager.default.enumerator(
             at: snapshotPath,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
@@ -530,6 +646,7 @@ public final class ByteProgressHubDownloader: Sendable {
             return nil
         }
 
+        var relativeFiles: [String] = []
         while let fileURL = enumerator.nextObject() as? URL {
             let values = try? fileURL.resourceValues(
                 forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
@@ -537,12 +654,49 @@ public final class ByteProgressHubDownloader: Sendable {
             guard values?.isRegularFile == true || values?.isSymbolicLink == true else {
                 continue
             }
-            let relative = Self.relativePath(from: fileURL, baseDirectory: snapshotPath)
-            if globs.contains(where: { fnmatch($0, relative, 0) == 0 }) {
-                return snapshotPath
+            relativeFiles.append(Self.relativePath(from: fileURL, baseDirectory: snapshotPath))
+        }
+        guard !relativeFiles.isEmpty else {
+            return nil
+        }
+        guard !globs.isEmpty else {
+            return snapshotPath
+        }
+
+        let matchedFiles = relativeFiles.filter { relative in
+            globs.contains { fnmatch($0, relative, 0) == 0 }
+        }
+        guard !matchedFiles.isEmpty else {
+            return nil
+        }
+
+        // Without saved snapshot metadata (e.g. a pre-existing HF cache or an
+        // interrupted download that only landed config.json), verify essential
+        // snapshot completeness rather than accepting any single matched file.
+        let asksForConfig = globs.contains { fnmatch($0, "config.json", 0) == 0 }
+        if asksForConfig && !relativeFiles.contains("config.json") {
+            return nil
+        }
+
+        let asksForWeights = globs.contains { glob in
+            let lower = glob.lowercased()
+            return lower.contains("safetensors")
+                || lower.contains("mlmodelc")
+                || lower.contains(".bin")
+        }
+        if asksForWeights {
+            let hasWeights = relativeFiles.contains { path in
+                let lower = path.lowercased()
+                return lower.hasSuffix(".safetensors")
+                    || lower.hasSuffix(".bin")
+                    || lower.contains(".mlmodelc/")
+            }
+            if !hasWeights {
+                return nil
             }
         }
-        return nil
+
+        return snapshotPath
     }
 
     // MARK: - Path & Hash Utilities
@@ -551,12 +705,20 @@ public final class ByteProgressHubDownloader: Sendable {
         revision.count == 40 && revision.allSatisfy(\.isHexDigit)
     }
 
-    private static func validateEntryPath(_ path: String) throws {
-        guard !path.isEmpty, !path.hasPrefix("/") else {
+    static func validateEntryPath(_ path: String) throws {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == path,
+              !path.hasPrefix("/"),
+              !path.hasSuffix("/"),
+              !path.contains("\0"),
+              !path.contains("\\"),
+              !path.contains("//")
+        else {
             throw HubCacheError.invalidPathComponent(path)
         }
-        let components = path.split(separator: "/")
-        guard !components.contains("..") else {
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
             throw HubCacheError.invalidPathComponent(path)
         }
     }
@@ -601,7 +763,6 @@ public final class ByteProgressHubDownloader: Sendable {
 private struct ResponseHeaderMetadata: Sendable {
     var commitHash: String?
     var normalizedEtag: String?
-    var linkedSize: Int64?
 
     init() {}
 
@@ -610,9 +771,6 @@ private struct ResponseHeaderMetadata: Sendable {
         self.commitHash = Self.trimmedHeader(http, "X-Repo-Commit")
         let rawEtag = Self.trimmedHeader(http, "X-Linked-Etag") ?? Self.trimmedHeader(http, "ETag")
         self.normalizedEtag = rawEtag.map(Self.normalizeEtag)
-        if let rawSize = Self.trimmedHeader(http, "X-Linked-Size") {
-            self.linkedSize = Int64(rawSize)
-        }
     }
 
     mutating func merge(from response: HTTPURLResponse) {
@@ -622,9 +780,6 @@ private struct ResponseHeaderMetadata: Sendable {
         }
         if normalizedEtag == nil, let etag = parsed.normalizedEtag {
             normalizedEtag = etag
-        }
-        if linkedSize == nil, let size = parsed.linkedSize {
-            linkedSize = size
         }
     }
 
@@ -659,17 +814,32 @@ private struct DownloadedFileResult: Sendable {
 private final class ResolvedCommitTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var commit: String?
+    private var isVerifiedHash = false
 
     var latest: String? {
         lock.withLock { commit }
     }
 
-    func record(_ value: String) {
+    func record(_ value: String, isCommitHash: Bool) {
         lock.withLock {
-            if commit == nil {
+            if commit == nil || (isCommitHash && !isVerifiedHash) {
                 commit = value
+                isVerifiedHash = isCommitHash
             }
         }
+    }
+}
+
+private final class StoredEntryTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [ByteProgressHubDownloader.StoredEntryRecord] = []
+
+    func record(_ item: ByteProgressHubDownloader.StoredEntryRecord) {
+        lock.withLock { records.append(item) }
+    }
+
+    func snapshot() -> [ByteProgressHubDownloader.StoredEntryRecord] {
+        lock.withLock { records }
     }
 }
 
@@ -678,11 +848,14 @@ private final class AggregateByteTracker: @unchecked Sendable {
         var expectedBytes: Int64
         var writtenBytes: Int64
         var hadKnownSize: Bool
+        var hasResolvedExpectedSize: Bool
     }
 
     private let lock = NSLock()
     private var totalBytes: Int64
     private var completedFileBytes: Int64
+    private var remainingFileCount: Int
+    private var pendingUnknownSizeCount: Int
     private var activeTasks: [Int: ActiveTask] = [:]
     private var lastEmittedPercent: Int = -1
     private let progressHandler: (@Sendable (ByteProgressSnapshotUpdate) -> Void)?
@@ -690,27 +863,34 @@ private final class AggregateByteTracker: @unchecked Sendable {
     init(
         initialCompletedBytes: Int64,
         initialTotalBytes: Int64,
+        remainingFileCount: Int,
+        pendingUnknownSizeCount: Int,
         progressHandler: (@Sendable (ByteProgressSnapshotUpdate) -> Void)?
     ) {
         self.completedFileBytes = initialCompletedBytes
         self.totalBytes = initialTotalBytes
+        self.remainingFileCount = max(0, remainingFileCount)
+        self.pendingUnknownSizeCount = max(0, pendingUnknownSizeCount)
         self.progressHandler = progressHandler
     }
 
     func emitInitial() {
         let update: ByteProgressSnapshotUpdate? = lock.withLock {
-            let fraction: Double
+            let maxFraction = isStillInFlightLocked() ? 0.99 : 1.0
+            let maxPercent = isStillInFlightLocked() ? 99 : 100
+            let rawFraction: Double
             if totalBytes > 0 {
-                fraction = min(max(Double(completedFileBytes) / Double(totalBytes), 0.0), 1.0)
+                rawFraction = Double(completedFileBytes) / Double(totalBytes)
             } else {
-                fraction = 0.0
+                rawFraction = 0.0
             }
-            let percent = Int((fraction * 100.0).rounded(.down))
+            let clamped = min(max(rawFraction, 0.0), maxFraction)
+            let percent = min(Int((clamped * 100.0).rounded(.down)), maxPercent)
             lastEmittedPercent = percent
             return ByteProgressSnapshotUpdate(
                 completedBytes: completedFileBytes,
                 totalBytes: totalBytes,
-                fractionCompleted: fraction
+                fractionCompleted: clamped
             )
         }
         if let update {
@@ -720,10 +900,12 @@ private final class AggregateByteTracker: @unchecked Sendable {
 
     func registerTask(taskID: Int, knownSize: Int64?) {
         lock.withLock {
+            let hasKnown = knownSize != nil
             activeTasks[taskID] = ActiveTask(
                 expectedBytes: knownSize ?? 0,
                 writtenBytes: 0,
-                hadKnownSize: knownSize != nil
+                hadKnownSize: hasKnown,
+                hasResolvedExpectedSize: hasKnown
             )
         }
     }
@@ -737,12 +919,20 @@ private final class AggregateByteTracker: @unchecked Sendable {
             var task = activeTasks[taskID] ?? ActiveTask(
                 expectedBytes: 0,
                 writtenBytes: 0,
-                hadKnownSize: false
+                hadKnownSize: false,
+                hasResolvedExpectedSize: false
             )
 
-            if !task.hadKnownSize,
-               totalBytesExpectedToWrite > 0,
-               totalBytesExpectedToWrite > task.expectedBytes {
+            if !task.hasResolvedExpectedSize, totalBytesExpectedToWrite > 0 {
+                task.hasResolvedExpectedSize = true
+                pendingUnknownSizeCount = max(0, pendingUnknownSizeCount - 1)
+                if totalBytesExpectedToWrite > task.expectedBytes {
+                    totalBytes += (totalBytesExpectedToWrite - task.expectedBytes)
+                    task.expectedBytes = totalBytesExpectedToWrite
+                }
+            } else if !task.hadKnownSize,
+                      totalBytesExpectedToWrite > 0,
+                      totalBytesExpectedToWrite > task.expectedBytes {
                 totalBytes += (totalBytesExpectedToWrite - task.expectedBytes)
                 task.expectedBytes = totalBytesExpectedToWrite
             }
@@ -765,6 +955,10 @@ private final class AggregateByteTracker: @unchecked Sendable {
     func finishTask(taskID: Int, finalBytes: Int64) {
         let update: ByteProgressSnapshotUpdate? = lock.withLock {
             let task = activeTasks.removeValue(forKey: taskID)
+            if let task, !task.hasResolvedExpectedSize {
+                pendingUnknownSizeCount = max(0, pendingUnknownSizeCount - 1)
+            }
+            remainingFileCount = max(0, remainingFileCount - 1)
             let previousExpected = task?.expectedBytes ?? 0
             let previousWritten = task?.writtenBytes ?? 0
             let effective = max(previousExpected, max(previousWritten, finalBytes))
@@ -781,7 +975,9 @@ private final class AggregateByteTracker: @unchecked Sendable {
 
     func failTask(taskID: Int) {
         lock.withLock {
-            _ = activeTasks.removeValue(forKey: taskID)
+            if let task = activeTasks.removeValue(forKey: taskID), !task.hasResolvedExpectedSize {
+                pendingUnknownSizeCount = max(0, pendingUnknownSizeCount - 1)
+            }
         }
     }
 
@@ -801,18 +997,26 @@ private final class AggregateByteTracker: @unchecked Sendable {
         }
     }
 
+    private func isStillInFlightLocked() -> Bool {
+        remainingFileCount > 0 || pendingUnknownSizeCount > 0 || !activeTasks.isEmpty
+    }
+
     private func makeUpdateIfPercentAdvancedLocked() -> ByteProgressSnapshotUpdate? {
         guard totalBytes > 0 else { return nil }
         let inFlight = activeTasks.values.reduce(Int64(0)) { $0 + $1.writtenBytes }
         let completed = min(completedFileBytes + inFlight, totalBytes)
-        let fraction = min(max(Double(completed) / Double(totalBytes), 0.0), 1.0)
-        let percent = Int((fraction * 100.0).rounded(.down))
+        let rawFraction = Double(completed) / Double(totalBytes)
+        // Reserve 100% (1.0) exclusively for `emitFinalIfNeeded()` after all files
+        // complete and are stored, so unknown-size transfers or missing Content-Length
+        // never latch `lastEmittedPercent = 100` mid-download.
+        let clamped = min(max(rawFraction, 0.0), 0.99)
+        let percent = min(Int((clamped * 100.0).rounded(.down)), 99)
         guard percent > lastEmittedPercent else { return nil }
         lastEmittedPercent = percent
         return ByteProgressSnapshotUpdate(
             completedBytes: completed,
             totalBytes: totalBytes,
-            fractionCompleted: fraction
+            fractionCompleted: clamped
         )
     }
 }
@@ -854,9 +1058,11 @@ private final class SessionDownloadDelegate: NSObject, URLSessionDownloadDelegat
     private let lock = NSLock()
     private var states: [Int: TaskState] = [:]
     private let tracker: AggregateByteTracker
+    private let stagingDirectory: URL
 
-    init(tracker: AggregateByteTracker) {
+    init(tracker: AggregateByteTracker, stagingDirectory: URL) {
         self.tracker = tracker
+        self.stagingDirectory = stagingDirectory
     }
 
     func download(
@@ -902,9 +1108,10 @@ private final class SessionDownloadDelegate: NSObject, URLSessionDownloadDelegat
             states[task.taskIdentifier]?.redirectMetadata.merge(from: response)
         }
 
-        // Strip Authorization header when redirecting across hosts (e.g. HF Hub -> CDN).
+        // Strip Authorization whenever scheme, host, or effective port changes
+        // (e.g. HF Hub -> CDN, https -> http downgrade, or port change).
         var redirectRequest = request
-        if response.url?.host?.lowercased() != request.url?.host?.lowercased() {
+        if !Self.isSameOrigin(response.url, request.url) {
             redirectRequest.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(redirectRequest)
@@ -990,9 +1197,7 @@ private final class SessionDownloadDelegate: NSObject, URLSessionDownloadDelegat
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            let bodySnippet = (try? Data(contentsOf: location))
-                .flatMap { String(data: $0.prefix(512), encoding: .utf8) }
-                ?? "HTTP \(http.statusCode)"
+            let bodySnippet = Self.readErrorSnippet(from: location) ?? "HTTP \(http.statusCode)"
             lock.withLock {
                 states[downloadTask.taskIdentifier]?.stageError = HTTPClientError.responseError(
                     response: http,
@@ -1003,10 +1208,14 @@ private final class SessionDownloadDelegate: NSObject, URLSessionDownloadDelegat
         }
 
         // Foundation deletes `location` immediately after this delegate callback returns,
-        // so synchronously move the downloaded file to a staging path we own.
-        let stagingURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yooz-hf-\(UUID().uuidString).tmp")
+        // so synchronously move the downloaded file to a staging path on the cache volume.
+        let stagingURL = stagingDirectory
+            .appendingPathComponent(".tmp.\(UUID().uuidString)")
         do {
+            try FileManager.default.createDirectory(
+                at: stagingDirectory,
+                withIntermediateDirectories: true
+            )
             try FileManager.default.moveItem(at: location, to: stagingURL)
             let attrs = try? FileManager.default.attributesOfItem(atPath: stagingURL.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -1015,9 +1224,37 @@ private final class SessionDownloadDelegate: NSObject, URLSessionDownloadDelegat
                 states[downloadTask.taskIdentifier]?.stagedSize = fileSize
             }
         } catch {
+            try? FileManager.default.removeItem(at: stagingURL)
             lock.withLock {
                 states[downloadTask.taskIdentifier]?.stageError = error
             }
         }
+    }
+
+    // MARK: - Helpers
+
+    private static func isSameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        guard let lhsScheme = lhs.scheme?.lowercased(),
+              let rhsScheme = rhs.scheme?.lowercased(),
+              lhsScheme == rhsScheme
+        else {
+            return false
+        }
+        guard let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased(),
+              lhsHost == rhsHost
+        else {
+            return false
+        }
+        let defaultPort: Int? = (lhsScheme == "https") ? 443 : (lhsScheme == "http" ? 80 : nil)
+        return (lhs.port ?? defaultPort) == (rhs.port ?? defaultPort)
+    }
+
+    private static func readErrorSnippet(from location: URL, maxBytes: Int = 512) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: location) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes), !data.isEmpty else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }

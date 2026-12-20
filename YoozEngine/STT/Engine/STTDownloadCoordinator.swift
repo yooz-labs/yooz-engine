@@ -49,6 +49,11 @@ public actor STTDownloadCoordinator {
     /// task. Entries remove themselves on completion.
     private var tasks: [STTBackendID: Task<Void, Never>] = [:]
 
+    /// Active run token per backend. Stale progress tasks spawned by an
+    /// earlier download run (or arriving after cancel/completion) carry a
+    /// non-matching token and are dropped before touching `fractions`.
+    private var activeRunIDs: [STTBackendID: UUID] = [:]
+
     /// Latest fraction per backend while its download runs, for the
     /// `/v1/stt/engine` rows and the `/v1/state` snapshot. Cleared when the
     /// download settles so a finished backend never reports "downloading".
@@ -156,9 +161,11 @@ public actor STTDownloadCoordinator {
             )
             return
         }
+        let runID = UUID()
+        activeRunIDs[backend] = runID
         tasks[backend] = Task { [weak self] in
-            await self?.runDownload(backend, language: language)
-            await self?.clearTask(backend)
+            await self?.runDownload(backend, language: language, runID: runID)
+            await self?.clearTask(backend, runID: runID)
         }
     }
 
@@ -169,19 +176,23 @@ public actor STTDownloadCoordinator {
         logger.info("cancelDownload: \(backend.rawValue, privacy: .public)")
         task.cancel()
         tasks[backend] = nil
+        activeRunIDs[backend] = nil
         fractions[backend] = nil
         lastPublishedPercents[backend] = nil
     }
 
     // MARK: - Private
 
-    private func clearTask(_ backend: STTBackendID) {
+    private func clearTask(_ backend: STTBackendID, runID: UUID) {
+        guard activeRunIDs[backend] == runID else { return }
         tasks[backend] = nil
+        activeRunIDs[backend] = nil
         fractions[backend] = nil
         lastPublishedPercents[backend] = nil
     }
 
-    private func setFraction(_ fraction: Double, for backend: STTBackendID) async {
+    private func setFraction(_ fraction: Double, for backend: STTBackendID, runID: UUID) async {
+        guard tasks[backend] != nil, activeRunIDs[backend] == runID else { return }
         let clamped = min(max(fraction, 0.0), 1.0)
         let previous = fractions[backend] ?? -1
         // Monotonic (PR #294 review): unstructured tasks spawned from sync
@@ -208,7 +219,7 @@ public actor STTDownloadCoordinator {
         ))
     }
 
-    private func runDownload(_ backend: STTBackendID, language: STTLanguage) async {
+    private func runDownload(_ backend: STTBackendID, language: STTLanguage, runID: UUID) async {
         // Keep the hosting process alive for the whole fetch (engine#286):
         // launchd idle-exits a nested XPC service on transaction count, and
         // a detached download holds none.
@@ -224,7 +235,7 @@ public actor STTDownloadCoordinator {
         do {
             switch backend {
             case .qwen3ASRPreview:
-                try await runQwen3Download()
+                try await runQwen3Download(runID: runID)
             case .parakeet, .fastConformer:
                 // HF snapshot fetch, no memory load: `snapshot` resolves (and
                 // downloads) the language's repo into the shared cache, which
@@ -233,7 +244,7 @@ public actor STTDownloadCoordinator {
                     for: language,
                     localFilesOnly: false,
                     progress: { [weak self] fraction in
-                        Task { await self?.setFraction(fraction, for: backend) }
+                        Task { await self?.setFraction(fraction, for: backend, runID: runID) }
                     }
                 )
             case .appleSTT:
@@ -260,7 +271,7 @@ public actor STTDownloadCoordinator {
     /// Drive the Qwen3-ASR fetcher's progress stream. It reports real byte
     /// counts per file, so the fraction is genuine rather than per-file
     /// stepped.
-    private func runQwen3Download() async throws {
+    private func runQwen3Download(runID: UUID) async throws {
         let fetcher = Qwen3ASRModelFetcher()
         let modelDir = Qwen3ASRModelFetcher.defaultModelDir
         var totalBytes: Int64 = 0
@@ -284,7 +295,7 @@ public actor STTDownloadCoordinator {
             }
             guard totalBytes > 0 else { continue }
             let fraction = Double(completedBytes + currentFileDone) / Double(totalBytes)
-            await setFraction(min(fraction, 0.999), for: .qwen3ASRPreview)
+            await setFraction(min(fraction, 0.999), for: .qwen3ASRPreview, runID: runID)
         }
     }
 }

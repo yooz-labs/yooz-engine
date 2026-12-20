@@ -201,5 +201,28 @@ final class GrammarModuleTests: XCTestCase {
         XCTAssertEqual(spacedRange.result, "pages 5–10")
         let spacedRangeSimple = await engine.check(text: "pages 5 - 10", categories: ["grammar", "numbers"], usePOS: false)
         XCTAssertEqual(spacedRangeSimple.result, "pages 5–10")
+
+        // Multi-hyphen compounds and negative numbers must remain intact in both modes.
+        let tagger = NLTaggerBridge()
+        let stateOfTheArtTokens = tagger.tokenize("This is a state-of-the-art model.").map(\.text)
+        XCTAssertTrue(
+            stateOfTheArtTokens.contains("state-of-the-art"),
+            "Expected multi-hyphen compound merged into a single token; got \(stateOfTheArtTokens)"
+        )
+
+        let multiHyphenAll = "We ran an end-to-end benchmark."
+        for usePOS in [true, false] {
+            let res = await engine.check(text: multiHyphenAll, categories: nil, usePOS: usePOS)
+            XCTAssertEqual(res.result, multiHyphenAll, "Multi-hyphen corrupted for usePOS=\(usePOS)")
+        }
+
+        let negativeNum = "The temperature dropped to -5 degrees."
+        for usePOS in [true, false] {
+            let res = await engine.check(text: negativeNum, categories: nil, usePOS: usePOS)
+            XCTAssertTrue(
+                res.result.contains("-5"),
+                "Negative number corrupted for usePOS=\(usePOS): \(res.result)"
+            )
+        }
     }
 }

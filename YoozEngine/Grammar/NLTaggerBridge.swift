@@ -68,20 +68,41 @@ final class NLTaggerBridge {
     }
 
     /// Merge adjacent word tokens joined by a contiguous ASCII hyphen (`-`) with
-    /// zero intervening whitespace (e.g. `four` + `-` + `billing` -> `four-billing`).
+    /// zero intervening whitespace (e.g. `four` + `-` + `billing` -> `four-billing`,
+    /// `state` + `-` + `of` + `-` + `the` + `-` + `art` -> `state-of-the-art`) as
+    /// well as unary negative numbers (`-` + `5` -> `-5`).
     ///
-    /// NLTagger splits hyphenated compounds into three tokens; without merging,
-    /// Rust's `RuleEngine::reconstruct_text` does not treat `-` as attached
-    /// punctuation and emits `four - billing`. Spaced hyphens like `pages 5 - 10`
-    /// have `left.end < hyphen.start` and remain separate tokens.
+    /// NLTagger splits hyphenated compounds and negative numbers into separate
+    /// tokens; without merging, Rust's `RuleEngine::reconstruct_text` does not
+    /// treat `-` as attached punctuation and emits `four - billing` or `- 5`.
+    /// Spaced hyphens like `pages 5 - 10` have `left.end < hyphen.start` and
+    /// remain separate tokens.
     static func mergeHyphenatedCompounds(_ tokens: [PosToken]) -> [PosToken] {
-        guard tokens.count >= 3 else { return tokens }
+        guard tokens.count >= 2 else { return tokens }
         var merged: [PosToken] = []
         merged.reserveCapacity(tokens.count)
 
         var index = 0
         while index < tokens.count {
             var current = tokens[index]
+
+            // Unary negative number: `-` immediately followed by a `.number` with no space
+            // (and not glued to a preceding word token).
+            if current.text == "-",
+               index + 1 < tokens.count,
+               current.end == tokens[index + 1].start,
+               tokens[index + 1].tag == .number,
+               merged.last.map({ $0.end < current.start }) ?? true {
+                let number = tokens[index + 1]
+                current = createPosToken(
+                    text: "-" + number.text,
+                    tag: .number,
+                    start: current.start,
+                    end: number.end
+                )
+                index += 1
+            }
+
             while index + 2 < tokens.count {
                 let hyphen = tokens[index + 1]
                 let right = tokens[index + 2]

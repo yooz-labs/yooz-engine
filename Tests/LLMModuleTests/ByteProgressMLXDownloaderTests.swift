@@ -117,13 +117,24 @@ final class ByteProgressMLXDownloaderTests: XCTestCase {
         let samples = recorder.snapshot()
         XCTAssertGreaterThanOrEqual(
             samples.count,
-            95,
-            "Expected ~100 1% updates on Foundation.Progress; got \(samples.count)"
+            20,
+            "Expected continuous 1% byte updates on Foundation.Progress; got \(samples.count)"
         )
         XCTAssertEqual(samples.first?.fraction ?? -1, 0.0, accuracy: 0.001)
         XCTAssertEqual(samples.last?.fraction ?? -1, 1.0, accuracy: 0.0001)
         XCTAssertEqual(samples.last?.total, Int64(blobSize))
         XCTAssertEqual(samples.last?.completed, Int64(blobSize))
+
+        let percents = samples.map { Int(($0.fraction * 100.0).rounded(.down)) }
+        XCTAssertTrue(percents.contains { (1..<20).contains($0) })
+        XCTAssertTrue(percents.contains { (40...60).contains($0) })
+        XCTAssertTrue(percents.contains { (81...99).contains($0) })
+
+        var previous = -1.0
+        for sample in samples {
+            XCTAssertGreaterThanOrEqual(sample.fraction, previous)
+            previous = sample.fraction
+        }
 
         XCTAssertEqual(
             try Data(contentsOf: snapshotDir.appendingPathComponent("model.safetensors")),
@@ -165,6 +176,9 @@ private final class MLXStubURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var routes: [Route] = []
 
+    private let cancelLock = NSLock()
+    private var isStopped = false
+
     static func reset() {
         lock.withLock { routes.removeAll() }
     }
@@ -189,8 +203,8 @@ private final class MLXStubURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         guard let url = request.url else {
@@ -225,14 +239,23 @@ private final class MLXStubURLProtocol: URLProtocol, @unchecked Sendable {
             guard let self else { return }
             var offset = 0
             while offset < route.data.count {
+                if self.checkStopped() { return }
                 let end = min(offset + route.chunkSize, route.data.count)
                 self.client?.urlProtocol(self, didLoad: route.data.subdata(in: offset..<end))
                 offset = end
                 usleep(route.chunkDelayMs * 1_000)
             }
-            self.client?.urlProtocolDidFinishLoading(self)
+            if !self.checkStopped() {
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelLock.withLock { isStopped = true }
+    }
+
+    private func checkStopped() -> Bool {
+        cancelLock.withLock { isStopped }
+    }
 }

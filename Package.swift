@@ -262,7 +262,7 @@ let package = Package(
         // Pure-logic EngineCore unit tests. Mirrors the xcodegen
         // `EngineCoreTests` bundle (project.yml) so this suite also runs under
         // a headless `swift test` — it has no MLX / macro / app-host
-        // dependencies, only `@testable import EngineCore`.
+        // dependencies (only `EngineCore` + `HuggingFace`).
         .testTarget(
             name: "EngineCoreTests",
             dependencies: [

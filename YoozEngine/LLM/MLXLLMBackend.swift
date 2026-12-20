@@ -150,9 +150,11 @@ actor MLXLLMBackend: LLMBackend {
     private(set) var isLoaded = false
 
     /// Download progress (0.0 to 1.0). First-run downloads stream from
-    /// Hugging Face via `#huggingFaceLoadModelContainer`; cached snapshots
+    /// Hugging Face via `ByteProgressMLXDownloader`; cached snapshots
     /// jump straight to 1.0.
     private(set) var downloadProgress: Double = 0
+    private var activeDownloadGeneration: UInt64 = 0
+    private var isDownloadActive = false
 
     private let bundleIdentifier: String
 
@@ -419,6 +421,12 @@ actor MLXLLMBackend: LLMBackend {
             configuration = ModelConfiguration(id: hfID)
         }
 
+        let downloadGeneration: UInt64
+        activeDownloadGeneration &+= 1
+        downloadGeneration = activeDownloadGeneration
+        isDownloadActive = true
+        downloadProgress = 0
+
         do {
             // Use `ByteProgressMLXDownloader()` (backed by
             // `EngineCore.ByteProgressHubDownloader`) instead of `#hubDownloader()`
@@ -435,10 +443,13 @@ actor MLXLLMBackend: LLMBackend {
                 progressHandler: { [weak self] progress in
                     let fraction = progress.fractionCompleted
                     Task {
-                        await self?.setDownloadProgress(fraction)
+                        await self?.setDownloadProgress(fraction, generation: downloadGeneration)
                     }
                 }
             )
+
+            isDownloadActive = false
+            activeDownloadGeneration &+= 1
 
             try Task.checkCancellation()
             if modelContainer != nil || isLoaded {
@@ -478,9 +489,15 @@ actor MLXLLMBackend: LLMBackend {
                 }
             }
         } catch is CancellationError {
+            isDownloadActive = false
+            activeDownloadGeneration &+= 1
+            downloadProgress = 0
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw CancellationError()
         } catch let error as LLMError {
+            isDownloadActive = false
+            activeDownloadGeneration &+= 1
+            downloadProgress = 0
             // Roll back the registration above: no model became resident, so
             // balance `register(.touchUp)` to keep the resident set (and the
             // flush-when-empty signal) accurate. The rollback flushes only if
@@ -489,6 +506,9 @@ actor MLXLLMBackend: LLMBackend {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw error
         } catch {
+            isDownloadActive = false
+            activeDownloadGeneration &+= 1
+            downloadProgress = 0
             logger.error("Failed to load model: \(error.localizedDescription)")
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw LLMError.loadFailed(error.localizedDescription)
@@ -511,6 +531,8 @@ actor MLXLLMBackend: LLMBackend {
         lastGenerateMetrics = nil
         #endif
         isLoaded = false
+        isDownloadActive = false
+        activeDownloadGeneration &+= 1
         downloadProgress = 0
         // Release this model's residency. Trims the global cache budget to the
         // categories still resident; the freed weight/KV buffers are returned
@@ -1237,9 +1259,12 @@ actor MLXLLMBackend: LLMBackend {
 
     // MARK: - Progress
 
-    private func setDownloadProgress(_ value: Double) {
-        downloadProgress = value
-        logger.debug("Download progress: \(Int(value * 100))%")
+    private func setDownloadProgress(_ value: Double, generation: UInt64) {
+        guard isDownloadActive, generation == activeDownloadGeneration else { return }
+        let clamped = min(max(value, 0.0), 1.0)
+        guard clamped > downloadProgress else { return }
+        downloadProgress = clamped
+        logger.debug("Download progress: \(Int(clamped * 100))%")
     }
 
     // MARK: - Post-Processing
