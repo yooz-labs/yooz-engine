@@ -675,12 +675,14 @@ actor MLXLLMBackend: LLMBackend {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let existed: Bool
         if isLoaded, let container = modelContainer {
-            existed = try await container.perform { _ in
-                if await self.isCurrentContainer(container) {
-                    return try self.loraRegistry.unregisterAdapter(id: trimmed)
-                }
+            let removed: Bool? = try await container.perform { _ in
+                guard await self.isCurrentContainer(container) else { return nil }
                 return try self.loraRegistry.unregisterAdapter(id: trimmed)
             }
+            guard let removed else {
+                return false
+            }
+            existed = removed
         } else {
             existed = try loraRegistry.unregisterAdapter(id: trimmed)
         }

@@ -315,13 +315,13 @@ public final class LoRAAdapterRegistry: @unchecked Sendable {
         let previousRegistered: RegisteredAdapter?
         let previousBound: BoundAdapter?
         let wasActive: Bool
-        let previousNeedsLayerDisable: Bool
     }
 
     private let lock = NSLock()
     private var registered: [String: RegisteredAdapter] = [:]
     private var boundAdapters: [String: BoundAdapter] = [:]
     private var pendingRollback: [String: RegistrationRollback] = [:]
+    private var pendingNeedsLayerDisable: Bool?
     private var allLayers: [LoRALayer] = []
     private var qLoRALayers: [QLoRALinear] = []
     private var layerMap: [String: LoRALayer] = [:]
@@ -386,12 +386,14 @@ public final class LoRAAdapterRegistry: @unchecked Sendable {
         )
 
         lock.lock()
+        if pendingRollback.isEmpty {
+            pendingNeedsLayerDisable = needsLayerDisable
+        }
         if pendingRollback[trimmed] == nil {
             pendingRollback[trimmed] = RegistrationRollback(
                 previousRegistered: registered[trimmed],
                 previousBound: boundAdapters[trimmed],
-                wasActive: activeAdapterId == trimmed,
-                previousNeedsLayerDisable: needsLayerDisable
+                wasActive: activeAdapterId == trimmed
             )
         }
         registered[trimmed] = RegisteredAdapter(id: trimmed, directory: directory, preloaded: preloaded)
@@ -454,9 +456,12 @@ public final class LoRAAdapterRegistry: @unchecked Sendable {
             if snapshot.wasActive {
                 activeAdapterId = id
             }
-            needsLayerDisable = snapshot.previousNeedsLayerDisable
+        }
+        if let savedNeedsDisable = pendingNeedsLayerDisable {
+            needsLayerDisable = savedNeedsDisable
         }
         pendingRollback.removeAll()
+        pendingNeedsLayerDisable = nil
     }
 
     /// Install skeleton LoRA layers once (if needed) and bind all registered adapters
@@ -562,6 +567,7 @@ public final class LoRAAdapterRegistry: @unchecked Sendable {
             isBoundToModel = true
             needsLayerDisable = false
             pendingRollback.removeAll()
+            pendingNeedsLayerDisable = nil
             lock.unlock()
         } catch {
             restorePendingRollback()
@@ -657,6 +663,8 @@ public final class LoRAAdapterRegistry: @unchecked Sendable {
         layerMap.removeAll()
         isBoundToModel = false
         needsLayerDisable = false
+        pendingRollback.removeAll()
+        pendingNeedsLayerDisable = nil
         activeAdapterId = Self.vanillaAdapterID
         lock.unlock()
     }

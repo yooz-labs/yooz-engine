@@ -854,6 +854,20 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
             XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
             XCTAssertTrue(handlesByPath.values.allSatisfy { !$0.loraEnabled })
             XCTAssertFalse(try registry.unregisterAdapter(id: "good"))
+
+            // 5. resetModelBinding() clears pendingRollback so a failed bindAll on a new model
+            //    cannot restore stale layer handles or activeAdapterId from a previously unloaded model.
+            let model1 = TinyLoRAModel()
+            try registry.registerAdapter(id: "good", directory: goodV1Dir)
+            try registry.bindAll(to: model1)
+            try registry.activate(adapterId: "good", on: model1)
+            try registry.registerAdapter(id: "good", directory: badShapeDir)
+            registry.resetModelBinding()
+
+            let model2 = TinyLoRAModel()
+            XCTAssertThrowsError(try registry.bindAll(to: model2))
+            XCTAssertEqual(registry.currentActiveAdapterID, "vanilla")
+            XCTAssertEqual(registry.cachedLoRALayerCount, 0)
         }
     }
 
