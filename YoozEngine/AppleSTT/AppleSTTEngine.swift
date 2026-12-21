@@ -161,12 +161,7 @@ public actor AppleSTTEngine {
     }
 
     /// Per-recording-session reset (engine issue #114). Today's engine is
-    /// batch-only (`startStream` throws), so there is no streaming buffer to
-    /// drop. Conforming now means the route fan-out is wired; when the real
-    /// streaming path lands behind `startStream`, the implementer of that
-    /// path is expected to extend this method with recognition-task teardown
-    /// (cancelling the active `SFSpeechRecognitionTask`, dropping any
-    /// streaming-session state).
+    /// batch-only, so there is no streaming buffer to drop.
     ///
     /// Defensively flips `isStreaming` to `false` so a session boundary is
     /// always a clean slate; `backend` + `isLoaded` are preserved because
@@ -204,15 +199,6 @@ public actor AppleSTTEngine {
             throw AppleSTTError.recognitionFailed("engine not started; call start(language:) first")
         }
         return try await backend.transcribeAligned(samples: samples, context: context)
-    }
-
-    /// Streaming entry point. Not implemented in the initial deliverable; the
-    /// server layer returns an error when called. `SFSpeechAudioBufferRecognitionRequest`
-    /// supports `append(_:)` and partial results, so a real streaming path
-    /// lands behind this same method signature in a follow-up without
-    /// reshaping the public API.
-    public func startStream() async throws {
-        throw AppleSTTError.recognitionFailed("AppleSTTEngine streaming is not implemented; use batchTranscribe")
     }
 
     /// Cancel whatever in-flight work the engine is tracking. Called by the

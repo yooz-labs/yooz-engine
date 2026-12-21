@@ -486,29 +486,6 @@ public enum EngineConfig {
         return isTouchUpContextEnabled(backend: backend, mode: contextMode)
     }
 
-    /// Legacy aggregate compiled default: `true` iff at least one cell in
-    /// `defaultTouchUpContextMatrix` is enabled. Prefer
-    /// `defaultTouchUpContextMatrix` and `isTouchUpContextEnabled(backend:mode:)`.
-    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
-    public static var defaultTouchUpContextEnabled: Bool {
-        defaultTouchUpContextMatrix.values.contains { modes in
-            modes.values.contains(true)
-        }
-    }
-
-    /// Legacy aggregate accessor driven by `YOOZ_TOUCHUP_CONTEXT_ENABLED`:
-    /// `"1"`/`"true"` forces on, `"0"`/`"false"` forces off; unset or any
-    /// other value falls back to `defaultTouchUpContextEnabled`. Prefer
-    /// `isTouchUpContextEnabled(backend:mode:)`.
-    @available(*, deprecated, message: "Use isTouchUpContextEnabled(backend:mode:) instead")
-    public static var touchUpContextEnabled: Bool {
-        switch ProcessInfo.processInfo.environment["YOOZ_TOUCHUP_CONTEXT_ENABLED"] {
-        case "1", "true": return true
-        case "0", "false": return false
-        default: return defaultTouchUpContextEnabled
-        }
-    }
-
     /// Path to the JSONL metrics file under `telemetryDirectory`.
     public static var sttMetricsFileURL: URL {
         telemetryDirectory.appendingPathComponent("stt_metrics.jsonl")
@@ -549,11 +526,6 @@ public enum EngineConfig {
     }
 
     // MARK: - ASR contextual biasing kill-switches (DEC-301 / ENG-305)
-
-    /// Compiled CP3 default for second-pass span rescoring (Track C0).
-    /// Remains strictly `false` in packaged CP3; `YOOZ_SECOND_PASS_RESCORING_ENABLED=0`
-    /// provides an explicit off override.
-    public static let defaultSecondPassRescoringEnabled = false
 
     /// Compiled CP3 default for Qwen3-ASR contextual prompt conditioning (Track C1).
     /// Remains strictly `false` in packaged CP3; `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED=0`
@@ -604,13 +576,6 @@ public enum EngineConfig {
         }
     }
 
-    /// The C0 override also vetoes a programmatically enabled rescorer.
-    public static func isSecondPassRescoringVetoed(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        isExplicitlyOff(environment["YOOZ_SECOND_PASS_RESCORING_ENABLED"])
-    }
-
     /// Returns `true` when `YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED` or the global
     /// `YOOZ_ASR_BIASING_ENABLED` kill-switch explicitly vetoes Qwen3-ASR Track C1
     /// contextual prompting in the engine process (`"0"`, `"false"`, `"no"`, `"off"`).
@@ -623,13 +588,6 @@ public enum EngineConfig {
     ) -> Bool {
         isASRBiasingVetoed(environment: environment)
             || isExplicitlyOff(environment["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED"])
-    }
-
-    /// Effective packaged CP3 flag for C0.
-    public static func secondPassRescoringEnabled(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        defaultSecondPassRescoringEnabled && !isSecondPassRescoringVetoed(environment: environment)
     }
 
     /// Effective packaged CP3 flag for C1. Qwen3ASR applies this same explicit

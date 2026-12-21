@@ -112,16 +112,6 @@ public struct ParakeetBiasingAutomaton: Sendable {
         return false
     }
 
-    /// Returns `true` when `state` is a completed trie leaf (terminal with no child edges).
-    /// Used by the C2.1 greedy comparator to reset to root on completed leaves so
-    /// overlapping phrases (`New York` / `York City`) do not chain via failure links (engine#332).
-    @inline(__always)
-    public func isCompletedLeaf(state: Int) -> Bool {
-        guard state > 0, state < nodes.count else { return false }
-        let node = nodes[state]
-        return !node.isDeferredBoundary && node.terminalReward > 0 && node.children.isEmpty
-    }
-
     /// Build an Aho-Corasick biasing automaton from already-encoded token ID sequences.
     public init(
         encodedPhrases: [[Int]],
@@ -469,21 +459,6 @@ public struct ParakeetBiasingAutomaton: Sendable {
             completedTokens: completedTokens,
             isTrieMatch: false
         )
-    }
-
-    /// Return the direct continuation token IDs reachable from `state` (including failure-link
-    /// continuations and root starters) that advance along the trie.
-    public func activeContinuationTokens(from state: Int) -> Set<Int> {
-        guard !isEmpty else { return [] }
-        var result = rootTokenIDs
-        var cursor = (state >= 0 && state < nodes.count) ? state : 0
-        while cursor != 0 {
-            for tokenID in nodes[cursor].children.keys {
-                result.insert(tokenID)
-            }
-            cursor = nodes[cursor].failure
-        }
-        return result
     }
 
     /// Direct child continuation tokens strictly advancing the current partial match

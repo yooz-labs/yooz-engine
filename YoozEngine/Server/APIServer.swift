@@ -1312,22 +1312,6 @@ final class APIServer: ObservableObject {
         let router = Router(context: YoozEngineRequestContext.self)
         #if canImport(STTModule)
         let sttEngine = YoozSTTEngine.shared
-        // Hoist the metrics sink + preview fallback hook so they
-        // share lifecycle with the router (one engine `start()` call
-        // = one sink + one hook, surviving across requests). The
-        // hook's cold-start state machine relies on this — a
-        // per-request hook would treat every request as a new
-        // cold-start.
-        let metricsSink: any STTMetricsSink = makeSTTMetricsSink(
-            optedIn: EngineConfig.telemetryOptedIn,
-            fileURL: EngineConfig.sttMetricsFileURL
-        )
-        let previewFallbackHook = PreviewFallbackHook(
-            fetcher: Qwen3ASRPreviewFetcherAdapter(),
-            preview: Qwen3ASRPreviewBackendAdapter(),
-            fallback: ParakeetFallbackAdapter(),
-            sink: metricsSink
-        )
         #endif
 
         // Health

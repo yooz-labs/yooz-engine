@@ -749,23 +749,6 @@ public actor TouchUpEngine {
         )
     }
 
-    /// Generate text using Apple Intelligence (Foundation Models).
-    /// Used when the caller specifically wants the Apple backend.
-    ///
-    /// - Parameters:
-    ///   - prompt: The user prompt
-    ///   - systemPrompt: Optional system prompt
-    /// - Returns: Generated text
-    public func generateWithFoundationModels(
-        prompt: String,
-        systemPrompt: String? = nil
-    ) async throws -> String {
-        guard let backend = foundationModelsBackend, await backend.isLoaded else {
-            throw LLMError.notAvailable("Apple Intelligence not available or not loaded")
-        }
-        return try await backend.generate(prompt: prompt, systemPrompt: systemPrompt)
-    }
-
     // MARK: - TouchUp Processing
 
     /// Process text with mode-aware prompt selection and smart two-model routing.
@@ -806,7 +789,6 @@ public actor TouchUpEngine {
         let replacementStructs = replacements.map {
             TouchUpProcessor.Replacement(original: $0.original, replacement: $0.replacement)
         }
-        _ = Self.cappedContextVocabulary(contextVocabulary)
 
         // Mode off: no LLM cleanup is requested — return regex-only (voice
         // commands) without loading any model. Must precede the lazy-load below
@@ -878,24 +860,7 @@ public actor TouchUpEngine {
         ) ?? TouchUpPrompts.proofread
 
         // Route to appropriate processing
-        if replacements.isEmpty || !qualityAvailable {
-            let degradedReason = (!replacements.isEmpty ? qualityLoadError.map { "Quality model unavailable: \($0)" } : nil)
-            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
-                text: text,
-                replacements: [],
-                lightModel: light,
-                targetModel: light,
-                reportedModelUsed: .light,
-                proofreadPrompt: proofreadPrompt,
-                workloadClass: workloadClass,
-                contextScenario: contextScenario,
-                structureMode: structureMode,
-                bulletStyle: bulletStyle,
-                isPushToTalk: isPushToTalk,
-                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
-                fallbackReasonOverride: degradedReason
-            ))
-        } else if let quality = backends[.yoozQuality] {
+        if !replacements.isEmpty, qualityAvailable, let quality = backends[.yoozQuality] {
             qualityInUseCount += 1
             defer {
                 qualityInUseCount -= 1
@@ -917,6 +882,7 @@ public actor TouchUpEngine {
                 fallbackReasonOverride: nil
             ))
         } else {
+            let degradedReason = (!replacements.isEmpty ? qualityLoadError.map { "Quality model unavailable: \($0)" } : nil)
             return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
                 text: text,
                 replacements: [],
@@ -930,7 +896,7 @@ public actor TouchUpEngine {
                 bulletStyle: bulletStyle,
                 isPushToTalk: isPushToTalk,
                 enableLegacySpokenPunctuation: enableLegacySpokenPunctuation,
-                fallbackReasonOverride: nil
+                fallbackReasonOverride: degradedReason
             ))
         }
     }
@@ -1174,13 +1140,6 @@ public actor TouchUpEngine {
         case .full:
             return qualityAvailable ? YoozPrompts.qualityFull : YoozPrompts.lightFull
         }
-    }
-
-    private func selectPrompt(
-        for mode: TouchUpMode,
-        qualityAvailable: Bool
-    ) -> String {
-        Self.selectBasePrompt(for: mode, qualityAvailable: qualityAvailable)
     }
 
     // MARK: - Context injection (engine#280 Phase 4, eval-gated)

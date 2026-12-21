@@ -155,7 +155,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertEqual(ParakeetBiasingConfig.fromEnvironment([:]).mode, .off)
         XCTAssertEqual(
             ParakeetBiasingConfig.fromEnvironment(["YOOZ_PARAKEET_BIASING_MODE": "c2_1"]).mode,
-            .blankGuardedGreedy
+            .off
         )
         XCTAssertEqual(
             ParakeetBiasingConfig.fromEnvironment(["YOOZ_PARAKEET_BIASING_MODE": "c2_2"]).mode,
@@ -169,14 +169,12 @@ final class ParakeetTDTBiasingTests: XCTestCase {
 
         let draft = "PrivateDraftXYZ"
         let result = ParakeetResult(text: "\(secretHotword) \(draft)", finalized: secretHotword, draft: draft)
-        for event in [YoozSTTEngine.TranscriptionLogEvent.batchComplete(.normal), .streamStopped, .streamUpdate] {
-            let log = YoozSTTEngine.transcriptionLog(event, result: result)
-            XCTAssertFalse(log.contains(secretHotword))
-            XCTAssertFalse(log.contains(draft))
-            XCTAssertTrue(log.contains("chars=\(result.text.count)"))
-            XCTAssertTrue(log.contains("finalizedChars=\(secretHotword.count)"))
-            XCTAssertTrue(log.contains("draftChars=\(draft.count)"))
-        }
+        let log = YoozSTTEngine.transcriptionLog(.batchComplete(.normal), result: result)
+        XCTAssertFalse(log.contains(secretHotword))
+        XCTAssertFalse(log.contains(draft))
+        XCTAssertTrue(log.contains("chars=\(result.text.count)"))
+        XCTAssertTrue(log.contains("finalizedChars=\(secretHotword.count)"))
+        XCTAssertTrue(log.contains("draftChars=\(draft.count)"))
     }
 
     // MARK: - 3. Automaton Completion Reward & Exact EOS Refund Math
@@ -257,7 +255,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         )
     }
 
-    // MARK: - 4. Blank Non-Boost & Silence Suppression (C2.1 & C2.2)
+    // MARK: - 4. Blank Non-Boost & Silence Suppression (C2.2)
 
     func testBlankIsNeverBoostedAndSilenceIsSuppressed() {
         let tokenizer = Tokenizer(vocabulary: Self.miniVocab)
@@ -279,12 +277,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             return (tok, dur)
         }
 
-        let c21Cfg = ParakeetBiasingConfig(
-            mode: .blankGuardedGreedy,
-            greedyBoost: 10.0, // Huge boost must STILL be blocked by blank margin guard!
-            greedyMaxBlankMargin: 2.0,
-            greedyMaxTopTokenMargin: 4.0
-        )
         let c22Cfg = ParakeetBiasingConfig(
             mode: .completionRewardBeam,
             beamWidth: 4,
@@ -298,16 +290,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             tokenizer: tokenizer,
             config: c22Cfg
         )
-
-        let resC21 = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: blankDominated,
-            tokenizer: tokenizer,
-            automaton: automaton,
-            config: c21Cfg,
-            audioRMS: 0.05
-        )
-        XCTAssertTrue(resC21.tokens.isEmpty, "C2.1 must never force tokens on blank-dominated frames")
-        XCTAssertEqual(resC21.boostedStepCount, 0)
 
         let resC22 = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
             evaluator: blankDominated,
@@ -332,16 +314,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
             return (tok, [-5.0, 5.0, -5.0, -5.0, -5.0])
         }
 
-        let silentC21 = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: lowMargin,
-            tokenizer: tokenizer,
-            automaton: automaton,
-            config: c21Cfg,
-            audioRMS: 0.0
-        )
-        XCTAssertTrue(silentC21.suppressedForSilence)
-        XCTAssertTrue(silentC21.tokens.isEmpty)
-
         let silentC22 = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
             evaluator: lowMargin,
             tokenizer: tokenizer,
@@ -351,83 +323,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         )
         XCTAssertTrue(silentC22.suppressedForSilence)
         XCTAssertTrue(silentC22.tokens.isEmpty)
-    }
-
-    // MARK: - 5. C2.1 Blank-Guarded Greedy Eligibility Bounds
-
-    func testC21BlankGuardedGreedyRescuesPlausibleAndBlocksImplausible() {
-        let tokenizer = Tokenizer(vocabulary: Self.miniVocab)
-        let blank = Self.miniVocab.count
-        // Unbiased emits "▁Ney", "mar" ([18, 19]); hotword "NEMAR" is [13, 14, 15].
-        let plausibleEval = SyntheticTDTStepEvaluator(
-            maxLength: 3,
-            blankToken: blank,
-            durations: [0, 1, 2, 3, 4],
-            maxSymbols: 10,
-            timeToSeconds: 0.08
-        ) { frame, _ in
-            var tok = [Float](repeating: -10.0, count: blank + 1)
-            tok[blank] = 0.0
-            switch frame {
-            case 0:
-                tok[18] = 5.0 // ▁Ney
-                tok[13] = 4.0 // ▁N (margin 1.0 <= 3.0)
-            case 1:
-                tok[19] = 5.0 // mar
-                tok[14] = 4.0 // EM (margin 1.0 <= 3.0)
-            default:
-                tok[blank] = 4.5
-                tok[15] = 4.2 // AR (blank margin 0.3 <= 2.0)
-            }
-            return (tok, [-5.0, 5.0, -5.0, -5.0, -5.0])
-        }
-
-        let cfg = ParakeetBiasingConfig(
-            mode: .blankGuardedGreedy,
-            greedyBoost: 1.8,
-            greedyMaxBlankMargin: 2.0,
-            greedyMaxTopTokenMargin: 3.0,
-            greedyMaxCandidateRank: 8
-        )
-        let automaton = ParakeetBiasingAutomaton(hotwords: ["NEMAR"], tokenizer: tokenizer, config: cfg)
-        let res = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: plausibleEval,
-            tokenizer: tokenizer,
-            automaton: automaton,
-            config: cfg,
-            audioRMS: 0.05
-        )
-        XCTAssertEqual(tokenizer.decodeNormalized(tokens: res.tokens.map(\.id)), "NEMAR")
-        XCTAssertGreaterThan(res.boostedStepCount, 0)
-
-        // Implausible distractor (margin 8.0 > greedyMaxTopTokenMargin 3.0) MUST NOT be boosted.
-        let distractorEval = SyntheticTDTStepEvaluator(
-            maxLength: 2,
-            blankToken: blank,
-            durations: [0, 1, 2, 3, 4],
-            maxSymbols: 10,
-            timeToSeconds: 0.08
-        ) { frame, _ in
-            var tok = [Float](repeating: -10.0, count: blank + 1)
-            tok[blank] = 0.0
-            if frame == 0 {
-                tok[18] = 8.0
-                tok[13] = 0.0 // margin 8.0 > 3.0
-            } else {
-                tok[19] = 8.0
-                tok[14] = 0.0
-            }
-            return (tok, [-5.0, 5.0, -5.0, -5.0, -5.0])
-        }
-        let resDist = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: distractorEval,
-            tokenizer: tokenizer,
-            automaton: automaton,
-            config: cfg,
-            audioRMS: 0.05
-        )
-        XCTAssertEqual(tokenizer.decodeNormalized(tokens: resDist.tokens.map(\.id)), "Neymar")
-        XCTAssertEqual(resDist.boostedStepCount, 0)
     }
 
     // MARK: - 6. C2.2 Beam: EOS Refund vs Completion Reward
@@ -554,12 +449,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let emptyAutomaton = ParakeetBiasingAutomaton(encodedPhrases: [])
         let c22Cfg = ParakeetBiasingConfig(mode: .completionRewardBeam)
 
-        let inst = ParakeetTDTBiasingAlgorithms.decodeWithInstrumentation(
-            evaluator: evaluator,
-            tokenizer: tokenizer,
-            queriedTokens: [20, 18],
-            topK: 4
-        )
         let beam = ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
             evaluator: evaluator,
             tokenizer: tokenizer,
@@ -568,11 +457,9 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         )
 
         // Exact token-for-token equivalence with unbiased greedy and bounded zero-dur termination
-        XCTAssertEqual(inst.tokens.map(\.id), [20, 20, 20, 18])
-        XCTAssertEqual(beam.tokens.map(\.id), inst.tokens.map(\.id))
-        XCTAssertEqual(inst.steps[0].queriedTokenRanks[20]?.rankAmongNonBlank, 1)
-        XCTAssertEqual(inst.steps[0].durationFrames, 0)
-        XCTAssertEqual(inst.steps[3].durationFrames, 3)
+        XCTAssertEqual(beam.tokens.map(\.id), [20, 20, 20, 18])
+        XCTAssertEqual(beam.tokens[0].duration, 0, accuracy: 1e-6)
+        XCTAssertEqual(beam.tokens[3].duration, Float(3) * 0.08, accuracy: 1e-6)
     }
 
     // MARK: - 8. Streaming Committed-Prefix Stability & Zero Duplicate Pastes
@@ -924,7 +811,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
                 decoder: predictNet,
                 joint: jointNet,
                 context: populatedCtx,
-                config: ParakeetBiasingConfig(mode: .blankGuardedGreedy)
+                config: ParakeetBiasingConfig(mode: .completionRewardBeam)
             )
             XCTAssertTrue(tdt.tokenizer.hasInitializedEncodingTables)
         }
@@ -1457,110 +1344,13 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertEqual(cantRes.winningBiasingScore, 0.0, accuracy: 1e-5)
     }
 
-    // MARK: - 16. engine#332 Fix 3: C2.1 Greedy Completed-Leaf Root Reset (`New York` / `York City`)
-
-    func testEngine332C21GreedyCompletedLeafResetsToRootNewYorkYorkCity() {
-        let vocab: [String] = [
-            "<unk>",  // 0
-            "▁New",   // 1
-            "▁York",  // 2
-            "▁City",  // 3
-            "▁Times", // 4
-            "▁",      // 5
-            "▁N", "▁Ne", "▁Y", "▁Yo", "rk", "▁C", "▁Ci", "▁Cit",
-            "N", "e", "w", "Y", "o", "r", "k", "C", "i", "t", "y",
-        ]
-        let tok = Tokenizer(vocabulary: vocab)
-        let blank = vocab.count
-        let cfg = ParakeetBiasingConfig(
-            mode: .blankGuardedGreedy,
-            greedyBoost: 1.5,
-            greedyMaxBlankMargin: 2.0,
-            greedyMaxTopTokenMargin: 2.5,
-            greedyMaxCandidateRank: 8
-        )
-        let automaton = ParakeetBiasingAutomaton(
-            hotwords: ["New York", "York City"],
-            tokenizer: tok,
-            config: cfg
-        )
-        XCTAssertEqual(tok.encodeStrict("New York"), [1, 2])
-        XCTAssertEqual(tok.encodeStrict("York City"), [2, 3])
-
-        // Speaker says "New York Times", with "▁City" trailing "▁Times" by -0.8.
-        // After completing leaf "New York" ([1, 2]), C2.1 MUST reset to root 0 so
-        // failure link -> "▁York" does NOT expose "▁City" and chain into "New York City".
-        let nyTimesEval = SyntheticTDTStepEvaluator(
-            maxLength: 3,
-            blankToken: blank,
-            durations: [0, 1, 2, 3, 4],
-            maxSymbols: 10,
-            timeToSeconds: 0.08
-        ) { frame, _ in
-            var logits = [Float](repeating: -10.0, count: blank + 1)
-            logits[blank] = -2.0
-            switch frame {
-            case 0:
-                logits[1] = 6.0 // ▁New
-            case 1:
-                logits[2] = 6.0 // ▁York (completes leaf "New York")
-            default:
-                logits[4] = 5.0 // ▁Times (true spoken word)
-                logits[3] = 4.2 // ▁City (must NOT be boosted after completed leaf!)
-            }
-            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
-        }
-        let nyTimesRes = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: nyTimesEval,
-            tokenizer: tok,
-            automaton: automaton,
-            config: cfg,
-            audioRMS: 0.05
-        )
-        XCTAssertEqual(tok.decodeNormalized(tokens: nyTimesRes.tokens.map(\.id)), "New York Times")
-
-        // Sanity: starting directly with "York City" from root 0 still boosts "▁City" as expected.
-        let ycEval = SyntheticTDTStepEvaluator(
-            maxLength: 2,
-            blankToken: blank,
-            durations: [0, 1, 2, 3, 4],
-            maxSymbols: 10,
-            timeToSeconds: 0.08
-        ) { frame, _ in
-            var logits = [Float](repeating: -10.0, count: blank + 1)
-            logits[blank] = -2.0
-            if frame == 0 {
-                logits[2] = 6.0 // ▁York
-            } else {
-                logits[4] = 5.0 // ▁Times
-                logits[3] = 4.2 // ▁City (boosted +1.5 -> 5.7 > 5.0)
-            }
-            return (logits, [-5.0, 5.0, -5.0, -5.0, -5.0])
-        }
-        let ycRes = ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-            evaluator: ycEval,
-            tokenizer: tok,
-            automaton: automaton,
-            config: cfg,
-            audioRMS: 0.05
-        )
-        XCTAssertEqual(tok.decodeNormalized(tokens: ycRes.tokens.map(\.id)), "York City")
-    }
-
     // MARK: - 17. ENG-305 Frozen C2.2 Parameters, Kill-Switches, & Per-Backend Eligibility
 
     func testPrototypeOffOverridesVetoProgrammaticEnablement() {
-        let c0 = SecondPassRescoringConfig(secondPassRescoringEnabled: true)
-        XCTAssertTrue(c0.isEnabled(environment: [:]))
-        XCTAssertFalse(c0.isEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]))
-        XCTAssertFalse(c0.isEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": " OFF "]))
-        XCTAssertTrue(c0.isEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]))
-
         let c1 = Qwen3ASRContextPromptConfig(enabled: true)
         XCTAssertTrue(c1.applyingOffOverride(environment: [:]).enabled)
         XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]).enabled)
         XCTAssertFalse(c1.applyingOffOverride(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": " OFF "]).enabled)
-        XCTAssertTrue(c1.applyingOffOverride(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]).enabled)
     }
 
     func testENG305FrozenC22ConfigKillSwitchesAndPerBackendEligibility() async {
@@ -1583,11 +1373,8 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         XCTAssertTrue(frozen.includeNaturalCaseVariants)
         XCTAssertEqual(frozen.silenceRMSThreshold, 0.0005, accuracy: 1e-6)
 
-        // Packaged CP3 keeps C0 second-pass and C1 Qwen prompting strictly off,
+        // Packaged CP3 keeps C1 Qwen prompting strictly off,
         // including under explicit =0 overrides.
-        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: [:]))
-        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "0"]))
-        XCTAssertFalse(EngineConfig.secondPassRescoringEnabled(environment: ["YOOZ_SECOND_PASS_RESCORING_ENABLED": "1"]))
         XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: [:]))
         XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "0"]))
         XCTAssertFalse(EngineConfig.qwenContextPromptingEnabled(environment: ["YOOZ_QWEN_CONTEXT_PROMPTING_ENABLED": "1"]))
@@ -2147,204 +1934,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let is_empty_audio: Bool
     }
 
-    private struct C20StepRecord: Encodable {
-        let step: Int
-        let frame: Int
-        let emitted_token: Int
-        let emitted_text: String
-        let is_blank: Bool
-        let dur_idx: Int
-        let dur_frames: Int
-        let zero_dur_count: Int
-        let blank_logit: Float
-        let blank_log_prob: Float
-        let top_nb_token: Int
-        let top_nb_logit: Float
-        let top_nb_log_prob: Float
-        let blank_margin_logit: Float
-        let blank_margin_log_prob: Float
-        let dur_log_probs: [Float]
-        let queried: [String: C20QueriedToken]
-    }
-
-    private struct C20QueriedToken: Encodable {
-        let rank_nb: Int
-        let rank_all: Int
-        let logit: Float
-        let log_prob: Float
-        let margin_to_top_nb: Float
-        let margin_to_blank: Float
-    }
-
-    private struct C20EntityTokenization: Encodable {
-        let text: String
-        let canonical_ids: [Int]
-        let canonical_pieces: [String]
-        let title_ids: [Int]?
-        let lower_ids: [Int]?
-        let round_trip_ok: Bool
-    }
-
-    private struct C20UtteranceRecord: Encodable {
-        let utterance_id: String
-        let split: String
-        let language: String
-        let reference_text: String
-        let unbiased_text: String
-        let is_empty_audio: Bool
-        let total_frames: Int
-        let encode_ms: Double
-        let decode_ms: Double
-        let tokens: [C20AlignedTokenRecord]
-        let entities: [C20EntityTokenization]
-        let steps: [C20StepRecord]
-    }
-
-    private struct C20AlignedTokenRecord: Encodable {
-        let id: Int
-        let text: String
-        let start: Float
-        let duration: Float
-    }
-
-    /// Env-gated C2.0 unbiased decoder instrumentation runner.
-    ///
-    /// Invoke via `gpuq.py` with `YOOZ_ENG304_BENCH_MODE=c2_0`,
-    /// `YOOZ_ENG304_BENCH_SPLIT=dev`, `YOOZ_ENG304_BENCH_OUT=/path.jsonl`, and
-    /// `swift test -c release --filter ParakeetTDTBiasingTests/testRunENG304C20Instrumentation`.
-    func testRunENG304C20Instrumentation() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["YOOZ_ENG304_BENCH_MODE"] == "c2_0" else {
-            throw XCTSkip("Set YOOZ_ENG304_BENCH_MODE=c2_0 to run ENG-304 C2.0 instrumentation")
-        }
-        guard let outPath = env["YOOZ_ENG304_BENCH_OUT"], !outPath.isEmpty else {
-            XCTFail("YOOZ_ENG304_BENCH_OUT must be set")
-            return
-        }
-
-        let manifestPath = env["YOOZ_ENG304_MANIFEST"]
-            ?? "/Volumes/S1/yooz/stt-test-data/context-bench-v1/manifest.jsonl"
-        let splitFilter = env["YOOZ_ENG304_BENCH_SPLIT"] ?? "dev"
-        let rows = try Self.loadManifest(path: manifestPath, split: splitFilter, language: "en")
-        XCTAssertFalse(rows.isEmpty)
-
-        guard let parakeetDir = env["YOOZ_ENG304_PARAKEET_DIR"] ?? Self.resolveCachedParakeetDir() else {
-            XCTFail("Could not locate cached parakeet-tdt-0.6b-v3 snapshot")
-            return
-        }
-        let model = try ParakeetModel.fromDirectory(URL(fileURLWithPath: parakeetDir), dtype: .bfloat16)
-        _ = model.transcribe([Float](repeating: 0, count: 16_000)) // warm up Metal shaders
-
-        let tokenizer = model.tokenizer
-        let encoder = JSONEncoder()
-        var lines: [String] = []
-        lines.reserveCapacity(rows.count)
-
-        for row in rows {
-            let pcm = try Self.loadWAV16kMono(path: row.audio_path)
-
-            // Collect all entity first-subword (and full-sequence) token IDs to query exact ranks.
-            var queried = Set<Int>()
-            var entityToks: [C20EntityTokenization] = []
-            for span in row.entity_spans {
-                let canonicalIDs = tokenizer.encodeStrict(span.text, addDummyPrefix: true) ?? []
-                let canonicalPieces = tokenizer.encodePieces(span.text, addDummyPrefix: true)
-                let lowered = span.text.lowercased()
-                let titled = lowered.isEmpty ? "" : (lowered.prefix(1).uppercased() + lowered.dropFirst())
-                let titleIDs = tokenizer.encodeStrict(titled, addDummyPrefix: true)
-                let lowerIDs = tokenizer.encodeStrict(lowered, addDummyPrefix: true)
-
-                if let first = canonicalIDs.first { queried.insert(first) }
-                for id in canonicalIDs { queried.insert(id) }
-                if let firstT = titleIDs?.first { queried.insert(firstT) }
-                if let firstL = lowerIDs?.first { queried.insert(firstL) }
-
-                entityToks.append(
-                    C20EntityTokenization(
-                        text: span.text,
-                        canonical_ids: canonicalIDs,
-                        canonical_pieces: canonicalPieces,
-                        title_ids: titleIDs,
-                        lower_ids: lowerIDs,
-                        round_trip_ok: tokenizer.verifyRoundTrip(span.text)
-                    )
-                )
-            }
-
-            let tEnc = ContinuousClock.now
-            let (features, totalFrames) = model.encodeAudio(pcm)
-            let encodeMs = Self.elapsedMs(since: tEnc)
-
-            let tDec = ContinuousClock.now
-            let inst = model.tdtDecodeWithInstrumentation(
-                features: features,
-                length: totalFrames,
-                queriedTokens: queried,
-                topK: 32
-            )
-            let decodeMs = Self.elapsedMs(since: tDec)
-
-            let stepRecs = inst.steps.map { s -> C20StepRecord in
-                var qMap: [String: C20QueriedToken] = [:]
-                for (tokID, obs) in s.queriedTokenRanks {
-                    qMap[String(tokID)] = C20QueriedToken(
-                        rank_nb: obs.rankAmongNonBlank,
-                        rank_all: obs.rankAmongAll,
-                        logit: obs.logit,
-                        log_prob: obs.logProb,
-                        margin_to_top_nb: obs.marginToTopNonBlank,
-                        margin_to_blank: obs.marginToBlank
-                    )
-                }
-                return C20StepRecord(
-                    step: s.stepIndex,
-                    frame: s.frameIndex,
-                    emitted_token: s.emittedToken,
-                    emitted_text: s.isBlank ? "<blank>" : tokenizer.decode(token: s.emittedToken),
-                    is_blank: s.isBlank,
-                    dur_idx: s.durationIndex,
-                    dur_frames: s.durationFrames,
-                    zero_dur_count: s.zeroDurCount,
-                    blank_logit: s.blankLogit,
-                    blank_log_prob: s.blankLogProb,
-                    top_nb_token: s.topNonBlankToken,
-                    top_nb_logit: s.topNonBlankLogit,
-                    top_nb_log_prob: s.topNonBlankLogProb,
-                    blank_margin_logit: s.blankMarginLogit,
-                    blank_margin_log_prob: s.blankMarginLogProb,
-                    dur_log_probs: s.durationLogProbs,
-                    queried: qMap
-                )
-            }
-
-            let tokRecs = inst.tokens.map {
-                C20AlignedTokenRecord(id: $0.id, text: $0.text, start: $0.start, duration: $0.duration)
-            }
-            let rec = C20UtteranceRecord(
-                utterance_id: row.utterance_id,
-                split: row.split,
-                language: row.language,
-                reference_text: row.reference_text,
-                unbiased_text: STTModule.TranscriptionResult(tokens: inst.tokens).text,
-                is_empty_audio: row.is_empty_audio,
-                total_frames: totalFrames,
-                encode_ms: Self.round2(encodeMs),
-                decode_ms: Self.round2(decodeMs),
-                tokens: tokRecs,
-                entities: entityToks,
-                steps: stepRecs
-            )
-            lines.append(String(bytes: try encoder.encode(rec), encoding: .utf8) ?? "")
-        }
-
-        let outURL = URL(fileURLWithPath: outPath)
-        try FileManager.default.createDirectory(
-            at: outURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try (lines.joined(separator: "\n") + "\n").write(to: outURL, atomically: true, encoding: .utf8)
-    }
-
     private struct ShootoutPredictionRow: Encodable {
         let utterance_id: String
         let split: String
@@ -2367,7 +1956,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let boosted_step_count: Int
     }
 
-    /// Env-gated C2.1 & C2.2 corpus shootout runner on `yooz-context-bench-v1`.
+    /// Env-gated C2.2 corpus shootout runner on `yooz-context-bench-v1`.
     func testRunENG304C2Shootout() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["YOOZ_ENG304_BENCH_MODE"] == "shootout" else {
@@ -2381,7 +1970,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         let manifestPath = env["YOOZ_ENG304_MANIFEST"]
             ?? "/Volumes/S1/yooz/stt-test-data/context-bench-v1/manifest.jsonl"
         let splitFilter = env["YOOZ_ENG304_BENCH_SPLIT"] ?? "dev"
-        let variantsEnv = env["YOOZ_ENG304_VARIANTS"] ?? "unbiased,c2_1,c2_2"
+        let variantsEnv = env["YOOZ_ENG304_VARIANTS"] ?? "unbiased,c2_2"
         let variants = variantsEnv.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
 
         let rows = try Self.loadManifest(path: manifestPath, split: splitFilter, language: "en")
@@ -2395,8 +1984,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
         _ = model.transcribe([Float](repeating: 0, count: 16_000))
 
         let baseCfg = ParakeetBiasingConfig.fromEnvironment(env)
-        var c21Cfg = baseCfg
-        c21Cfg.mode = .blankGuardedGreedy
         var c22Cfg = baseCfg
         c22Cfg.mode = .completionRewardBeam
 
@@ -2447,39 +2034,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
                             eos_refund_applied: 0,
                             completed_biased_tokens: 0,
                             boosted_step_count: 0
-                        )
-                        lines.append(String(bytes: try encoder.encode(rec), encoding: .utf8) ?? "")
-
-                    case "c2_1":
-                        let t0 = ContinuousClock.now
-                        let out = model.tdtDecodeBiased(
-                            features: features,
-                            length: totalFrames,
-                            context: ctx,
-                            config: c21Cfg
-                        )
-                        let decMs = Self.elapsedMs(since: t0)
-                        let text = STTModule.TranscriptionResult(tokens: out.tokens).text
-                        let rec = ShootoutPredictionRow(
-                            utterance_id: row.utterance_id,
-                            split: row.split,
-                            language: row.language,
-                            condition: condName,
-                            system: "parakeet_c2_1",
-                            hypothesis_text: text,
-                            latency_ms: Self.round2(encodeMs + decMs),
-                            encode_ms: Self.round2(encodeMs),
-                            decode_ms: Self.round2(decMs),
-                            suppressed_for_silence: out.suppressedForSilence,
-                            biasing_active: out.biasingActive,
-                            used_unbiased_fallback: out.usedUnbiasedFallback,
-                            winning_log_prob: out.winningLogProb,
-                            winning_acoustic_log_prob: out.winningAcousticLogProb,
-                            winning_biasing_score: out.winningBiasingScore,
-                            unbiased_log_prob: out.unbiasedLogProb,
-                            eos_refund_applied: out.eosRefundApplied,
-                            completed_biased_tokens: out.completedBiasedTokens,
-                            boosted_step_count: out.boostedStepCount
                         )
                         lines.append(String(bytes: try encoder.encode(rec), encoding: .utf8) ?? "")
 
@@ -2729,7 +2283,6 @@ final class ParakeetTDTBiasingTests: XCTestCase {
 
         var cfg = ParakeetBiasingConfig.fromEnvironment(env)
         switch probeMode {
-        case "c2_1": cfg.mode = .blankGuardedGreedy
         case "c2_2": cfg.mode = .completionRewardBeam
         default: cfg.mode = .off
         }

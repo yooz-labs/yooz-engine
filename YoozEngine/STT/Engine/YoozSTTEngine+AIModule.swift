@@ -18,17 +18,11 @@ import EngineCore
 extension YoozSTTEngine: AIModule, SessionResettable {
     public static var name: String { "stt" }
 
-    /// Per-recording-session reset (engine issue #114). Drops the active
-    /// `StreamingTranscriber`'s accumulated audio buffer + finalized/draft
-    /// token state so the next recording starts cold. Does NOT unload the
+    /// Per-recording-session reset (engine issue #114). Streaming sessions are
+    /// owned per-connection by `InProcessSTTStreamSession` and `APIServer`, so
+    /// `YoozSTTEngine` holds no per-recording stream buffer. Does NOT unload
     /// Parakeet weights; `stop()` is the separate operation that does that.
-    ///
-    /// Idempotent: if no stream is active (the most common case at the very
-    /// start of a recording, before the WS connect lands), `resetStream()`
-    /// is a no-op.
-    public func resetForNewSession() async {
-        resetStream()
-    }
+    public func resetForNewSession() async {}
 
     public func healthCheck() async -> ModuleHealth {
         let running = isRunning

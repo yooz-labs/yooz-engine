@@ -123,24 +123,6 @@ private struct PrefixSnapshotSpec {
     let parameters: GenerateParameters
 }
 
-/// Result from `runLegacyCacheOffsetProbe` confirming the shipped `cache.first?.offset` bug
-/// on Qwen3.5 hybrid (`MambaCache` + `KVCacheSimple`) layers.
-struct MLXLegacyCacheProbeResult: Sendable {
-    let modelId: String
-    let sysOnlyTokenCount: Int
-    let layerCount: Int
-    let mambaLayerCount: Int
-    let attentionLayerCount: Int
-    let layer0Type: String
-    let layer0IsTrimmable: Bool
-    let layer0TrimReturned: Int
-    let layer0OffsetAfterGenerate: Int
-    let layer0OffsetAfterTrim: Int
-    let legacyTrimAmount: Int
-    let legacyLogicDropsSnapshot: Bool
-    let attentionOffsetsAfterGenerate: [Int]
-}
-
 /// Per-generate-call result captured inside the `container.perform`
 /// closure and returned to the actor for post-processing. Lifted into a
 /// struct so the closure return type stays under the swiftlint
@@ -1434,84 +1416,6 @@ actor MLXLLMBackend: LLMBackend {
             promptKVCache.removeAll()
         }
     }
-
-    /// Step 0 diagnostic probe: executes the pre-ENG-602 `cache.first?.offset`
-    /// post-generation trim logic against a real model run to confirm why v3
-    /// Qwen3.5 models drop `cachedPromptKVState` when layer 0 is `MambaCache`.
-    func runLegacyCacheOffsetProbe(
-        prompt: String,
-        systemPrompt: String
-    ) async throws -> MLXLegacyCacheProbeResult {
-        guard isLoaded, let container = modelContainer else {
-            throw LLMError.notLoaded
-        }
-        guard let prefix = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container) else {
-            throw LLMError.generationFailed("Probe requires non-empty system prefix")
-        }
-        let userInput = UserInput(
-            chat: [.system(systemPrompt), .user(prompt)],
-            additionalContext: Self.templateContext
-        )
-        let fullInput = try await container.prepare(input: userInput)
-        let sysCount = prefix.tokenCount
-        let maxTokens = Self.computeMaxTokens(userTokenCount: max(1, fullInput.text.tokens.size - sysCount))
-        let params = GenerateParameters(
-            maxTokens: maxTokens,
-            temperature: Self.touchUpTemperature,
-            repetitionPenalty: Self.touchUpRepetitionPenalty,
-            repetitionContextSize: Self.touchUpRepetitionContextSize
-        )
-        let modelId = modelType.rawValue
-
-        return try await container.perform { (context: ModelContext) in
-            let cache = context.model.newCache(parameters: params)
-            let stream = try MLXLMCommon.generate(
-                input: fullInput,
-                cache: cache,
-                parameters: params,
-                context: context
-            )
-            for await _ in stream {}
-
-            let attentionOffsets = cache.filter(\.isTrimmable).map(\.offset)
-            let mambaCount = cache.filter { !$0.isTrimmable }.count
-            let layer0 = cache.first
-            let layer0Type = layer0.map { String(describing: type(of: $0)) } ?? "none"
-            let layer0Trimmable = layer0?.isTrimmable ?? false
-            let offsetBeforeTrim = layer0?.offset ?? 0
-            let trimAmount = offsetBeforeTrim - sysCount
-            var trimReturned = 0
-            if trimAmount > 0 {
-                for (idx, layer) in cache.enumerated() {
-                    let trimmed = layer.trim(trimAmount)
-                    if idx == 0 {
-                        trimReturned = trimmed
-                    }
-                }
-                eval(cache)
-            } else if let layer0 {
-                trimReturned = layer0.trim(1)
-            }
-            let offsetAfterTrim = layer0?.offset ?? 0
-            let legacyDrops = !(trimAmount >= 0 && offsetAfterTrim == sysCount)
-
-            return MLXLegacyCacheProbeResult(
-                modelId: modelId,
-                sysOnlyTokenCount: sysCount,
-                layerCount: cache.count,
-                mambaLayerCount: mambaCount,
-                attentionLayerCount: attentionOffsets.count,
-                layer0Type: layer0Type,
-                layer0IsTrimmable: layer0Trimmable,
-                layer0TrimReturned: trimReturned,
-                layer0OffsetAfterGenerate: offsetBeforeTrim,
-                layer0OffsetAfterTrim: offsetAfterTrim,
-                legacyTrimAmount: trimAmount,
-                legacyLogicDropsSnapshot: legacyDrops,
-                attentionOffsetsAfterGenerate: attentionOffsets
-            )
-        }
-    }
     #endif
 
     func prewarm(
@@ -1527,23 +1431,6 @@ actor MLXLLMBackend: LLMBackend {
             systemPrompt: systemPrompt,
             workloadClass: workloadClass,
             adapterId: activeAdapter
-        )
-    }
-
-    func prewarmPrefix(
-        systemPrompt: String,
-        workloadClass: MLXWorkloadClass = .background,
-        adapterId: String? = nil
-    ) async throws -> MLXPrewarmOutcome {
-        #if canImport(MLXLMCommon)
-        let resolvedAdapter = adapterId ?? loraRegistry.currentActiveAdapterID
-        #else
-        let resolvedAdapter = adapterId ?? "vanilla"
-        #endif
-        return try await prewarm(
-            systemPrompt: systemPrompt,
-            workloadClass: workloadClass,
-            adapterId: resolvedAdapter
         )
     }
 

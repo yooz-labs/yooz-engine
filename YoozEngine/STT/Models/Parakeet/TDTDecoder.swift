@@ -139,39 +139,8 @@ public struct TDTDecoder {
         return hypothesis
     }
 
-    /// Run C2.0 unbiased TDT decoder instrumentation returning per-step blank margins,
-    /// duration distributions, top-K tokens, and exact ranks for `queriedTokens`.
-    public func decodeWithInstrumentation(
-        features: MLXArray,
-        lengths: MLXArray,
-        decoder: PredictNetwork,
-        joint: JointNetwork,
-        queriedTokens: Set<Int> = [],
-        topK: Int = 32
-    ) -> TDTInstrumentationResult {
-        let maxLength = Int(lengths[0].item(Int32.self))
-        let blankToken = vocabulary.count
-        let timeToSeconds = Float(subsamplingFactor) / Float(sampleRate) * Float(hopLength)
-        let evaluator = MLXTDTStepEvaluator(
-            features: features,
-            maxLength: maxLength,
-            blankToken: blankToken,
-            durations: durations,
-            maxSymbols: maxSymbols ?? 10,
-            timeToSeconds: timeToSeconds,
-            decoder: decoder,
-            joint: joint
-        )
-        return ParakeetTDTBiasingAlgorithms.decodeWithInstrumentation(
-            evaluator: evaluator,
-            tokenizer: tokenizer,
-            queriedTokens: queriedTokens,
-            topK: topK
-        )
-    }
-
     // swiftlint:disable function_parameter_count
-    /// Decode encoded features with optional Track C2 contextual biasing (`C2.1` or `C2.2`).
+    /// Decode encoded features with optional Track C2.2 contextual biasing.
     ///
     /// When `config.mode == .off` or `context` is nil/empty, runs the exact unmodified
     /// unbiased greedy `decode(...)` path.
@@ -300,14 +269,6 @@ public struct TDTDecoder {
                 completedBiasedTokens: 0,
                 boostedStepCount: 0,
                 totalSteps: 0
-            )
-        case .blankGuardedGreedy:
-            return ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-                evaluator: evaluator,
-                tokenizer: tokenizer,
-                automaton: automaton,
-                config: config,
-                audioRMS: context.audioRMS
             )
         case .completionRewardBeam:
             return ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
