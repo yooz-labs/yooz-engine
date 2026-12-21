@@ -160,13 +160,6 @@ public actor ModuleEagerLoader {
         return states
     }
 
-    /// Read a single module's readiness state. Used by the legacy
-    /// bool-shape fields on `/v1/health` so we don't double-walk the
-    /// map for each module field.
-    public func readiness(for module: ModuleID) -> ModuleReadiness {
-        states[module.rawValue]?.state ?? .notLoaded
-    }
-
     /// Reset the loader to the pre-kickoff state. Used by
     /// `APIServer.stop()` so a subsequent `start()` re-runs the
     /// load policy against unloaded engines, and by tests for

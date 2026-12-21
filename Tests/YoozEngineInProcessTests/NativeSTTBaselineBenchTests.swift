@@ -48,13 +48,6 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
         func invalidate() { listener.invalidate() }
     }
 
-    private struct FastConformerSpec {
-        let modelName: String
-        let language: String
-        let modelDir: String
-        let wavPath: String
-    }
-
     private struct LoadedClip {
         let samples: [Float]
         let sourceDurationSec: Double
@@ -190,28 +183,6 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
                     + "models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/"
                     + "a8379a2e2f9e313c9292cdf1af4055ab56d50d55",
                 graftTokenizerFrom: nil,
-                clipSec: clipSec,
-                warmTrials: warmTrials
-            )
-        case "fastconformer-ar":
-            record = try benchFastConformer(
-                spec: FastConformerSpec(
-                    modelName: model,
-                    language: "ar",
-                    modelDir: "/Volumes/S1/yooz/stt-models/fastconformer-ar",
-                    wavPath: "/Volumes/S1/yooz/stt-test-data/arabic/test_001.wav"
-                ),
-                clipSec: clipSec,
-                warmTrials: warmTrials
-            )
-        case "fastconformer-fa":
-            record = try benchFastConformer(
-                spec: FastConformerSpec(
-                    modelName: model,
-                    language: "fa",
-                    modelDir: "/Volumes/S1/yooz/stt-models/fastconformer-fa",
-                    wavPath: "/Volumes/S1/yooz/stt-test-data/persian/test_001.wav"
-                ),
                 clipSec: clipSec,
                 warmTrials: warmTrials
             )
@@ -443,62 +414,6 @@ final class NativeSTTBaselineBenchTests: XCTestCase {
             alignedTokensCount: alignedResult.tokens?.count,
             executionPath: "XPCTransport -> XPCServiceHandler -> InProcessTransport -> Qwen3ASRBackend",
             tokenizerParity: parityInfo
-        ))
-    }
-
-    private func benchFastConformer(
-        spec: FastConformerSpec,
-        clipSec: Int,
-        warmTrials: Int
-    ) throws -> BaselineRecord {
-        let clip = try Self.loadSlicedPCM(path: spec.wavPath, seconds: clipSec)
-        let pcm = clip.samples
-        Memory.cacheLimit = EngineConfig.mlxCacheBudgetPerCategoryBytes
-        Memory.peakMemory = 0
-
-        let coldStart = ContinuousClock.now
-        let model = try FastConformerModel.fromDirectory(
-            URL(fileURLWithPath: spec.modelDir), dtype: .bfloat16
-        )
-        let loadMs = Self.elapsedMs(since: coldStart)
-
-        let firstStart = ContinuousClock.now
-        let firstResult = model.transcribe(pcm)
-        let firstInferMs = Self.elapsedMs(since: firstStart)
-        let coldMs = Self.elapsedMs(since: coldStart)
-        XCTAssertFalse(
-            firstResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            "\(spec.modelName) must produce non-empty transcript on real speech"
-        )
-
-        // Extra warm-up
-        _ = model.transcribe(pcm)
-
-        var warmMs: [Double] = []
-        warmMs.reserveCapacity(warmTrials)
-        for _ in 0..<warmTrials {
-            let t0 = ContinuousClock.now
-            let res = model.transcribe(pcm)
-            warmMs.append(Self.elapsedMs(since: t0))
-            XCTAssertFalse(res.text.isEmpty)
-        }
-
-        let snap = Memory.snapshot()
-        return makeRecord(RecordInput(
-            model: spec.modelName,
-            language: spec.language,
-            clipSec: clipSec,
-            sourceDurationSec: clip.sourceDurationSec,
-            loopedToTarget: clip.loopedToTarget,
-            coldMs: coldMs,
-            loadMs: loadMs,
-            firstInferMs: firstInferMs,
-            warmMs: warmMs,
-            mlxSnapshot: snap,
-            transcriptChars: firstResult.text.count,
-            alignedTokensCount: firstResult.tokens.count,
-            executionPath: "STTModule.FastConformerModel.fromDirectory (native MLX, no HF mirror in YoozSTTEngine yet)",
-            tokenizerParity: nil
         ))
     }
 

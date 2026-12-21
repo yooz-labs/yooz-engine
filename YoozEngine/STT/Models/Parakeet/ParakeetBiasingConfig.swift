@@ -9,8 +9,6 @@ import Foundation
 public enum ParakeetBiasingMode: String, Codable, Sendable, Equatable {
     /// Unbiased greedy TDT decoding (production default).
     case off
-    /// Track C2.1: Blank-guarded greedy biasing (never boosts blank; bounded eligibility).
-    case blankGuardedGreedy = "c2_1"
     /// Track C2.2: Bounded time-synchronous completion-reward beam with EOS refund
     /// and retained unbiased hypothesis.
     case completionRewardBeam = "c2_2"
@@ -85,7 +83,7 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
         secondDurationMargin: 1.5
     )
 
-    /// Active biasing mode (`.off`, `.blankGuardedGreedy`, `.completionRewardBeam`).
+    /// Active biasing mode (`.off`, `.completionRewardBeam`).
     public var mode: ParakeetBiasingMode
 
     // MARK: - Shared Guards
@@ -96,28 +94,11 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
     /// Maximum number of hotwords compiled into the automaton (bounded latency/memory).
     public var maxHotwords: Int
 
-    /// Include natural-cased (Title Case) pronunciation variants for ALL-CAPS phrases >= 4 letters
-    /// (off by default unless C2.0 instrumentation demonstrates benefit).
+    /// Include natural-cased (Title Case) pronunciation variants for ALL-CAPS phrases >= 4 letters.
     public var includeNaturalCaseVariants: Bool
 
     /// Minimum number of characters required for a hotword to enter the biasing trie.
     public var minHotwordChars: Int
-
-    // MARK: - C2.1 Blank-Guarded Greedy Parameters
-
-    /// Additive logit boost applied to eligible automaton continuation tokens in C2.1.
-    public var greedyBoost: Float
-
-    /// Maximum allowed `blankLogit - topNonBlankLogit` margin for C2.1 eligibility.
-    /// If blank exceeds the top non-blank token by more than this margin, biasing is skipped.
-    public var greedyMaxBlankMargin: Float
-
-    /// Maximum allowed `topNonBlankLogit - candidateLogit` margin for C2.1 eligibility.
-    /// Prevents forcing acoustically implausible tokens far below the acoustic top-1.
-    public var greedyMaxTopTokenMargin: Float
-
-    /// Optional rank cap (1-based among non-blank tokens) for C2.1 candidate eligibility.
-    public var greedyMaxCandidateRank: Int
 
     // MARK: - C2.2 Time-Synchronous Completion-Reward Beam Parameters
 
@@ -166,10 +147,6 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
         maxHotwords: Int = 64,
         includeNaturalCaseVariants: Bool = false,
         minHotwordChars: Int = 2,
-        greedyBoost: Float = 1.2,
-        greedyMaxBlankMargin: Float = 1.5,
-        greedyMaxTopTokenMargin: Float = 2.5,
-        greedyMaxCandidateRank: Int = 16,
         beamWidth: Int = 6,
         topKNonBlank: Int = 32,
         completionLambda: Float = 2.4,
@@ -187,10 +164,6 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
         self.maxHotwords = maxHotwords
         self.includeNaturalCaseVariants = includeNaturalCaseVariants
         self.minHotwordChars = minHotwordChars
-        self.greedyBoost = greedyBoost
-        self.greedyMaxBlankMargin = greedyMaxBlankMargin
-        self.greedyMaxTopTokenMargin = greedyMaxTopTokenMargin
-        self.greedyMaxCandidateRank = greedyMaxCandidateRank
         self.beamWidth = max(2, beamWidth)
         self.topKNonBlank = max(1, topKNonBlank)
         self.completionLambda = completionLambda
@@ -221,18 +194,12 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
         }
         if let rawMode = env["YOOZ_PARAKEET_BIASING_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             switch rawMode {
-            case "c2_1", "c2.1", "greedy", "blank_guarded_greedy":
-                cfg.mode = .blankGuardedGreedy
             case "c2_2", "c2.2", "beam", "completion_reward_beam":
                 cfg.mode = .completionRewardBeam
             default:
                 cfg.mode = .off
             }
         }
-        if let v = env["YOOZ_PARAKEET_GREEDY_BOOST"].flatMap(Float.init) { cfg.greedyBoost = v }
-        if let v = env["YOOZ_PARAKEET_GREEDY_MAX_BLANK_MARGIN"].flatMap(Float.init) { cfg.greedyMaxBlankMargin = v }
-        if let v = env["YOOZ_PARAKEET_GREEDY_MAX_TOP_MARGIN"].flatMap(Float.init) { cfg.greedyMaxTopTokenMargin = v }
-        if let v = env["YOOZ_PARAKEET_GREEDY_MAX_RANK"].flatMap(Int.init) { cfg.greedyMaxCandidateRank = v }
         if let v = env["YOOZ_PARAKEET_BEAM_WIDTH"].flatMap(Int.init) { cfg.beamWidth = max(2, v) }
         if let v = env["YOOZ_PARAKEET_BEAM_TOPK"].flatMap(Int.init) { cfg.topKNonBlank = max(1, v) }
         if let v = env["YOOZ_PARAKEET_COMPLETION_LAMBDA"].flatMap(Float.init) { cfg.completionLambda = v }
@@ -252,7 +219,7 @@ public struct ParakeetBiasingConfig: Sendable, Equatable, CustomStringConvertibl
     }
 
     public var description: String {
-        "ParakeetBiasingConfig(mode=\(mode.rawValue), greedyBoost=\(greedyBoost), "
+        "ParakeetBiasingConfig(mode=\(mode.rawValue), "
             + "beamWidth=\(beamWidth), topK=\(topKNonBlank), lambda=\(completionLambda), "
             + "beta=\(potentialBeta))"
     }

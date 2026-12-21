@@ -160,46 +160,6 @@ actor FoundationModelsBackend {
         #endif
     }
 
-    // MARK: - Streaming
-
-    func streamGenerate(prompt: String, systemPrompt: String?) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            Task {
-                guard self.isLoaded else {
-                    continuation.finish(throwing: LLMError.notLoaded)
-                    return
-                }
-
-                #if canImport(FoundationModels)
-                if #available(macOS 26.0, *) {
-                    do {
-                        let instructions = systemPrompt ?? "Proofread this text."
-                        let session = LanguageModelSession(instructions: instructions)
-
-                        let stream = session.streamResponse(to: prompt)
-                        var previousLength = 0
-                        for try await snapshot in stream {
-                            let content = snapshot.content
-                            if content.count > previousLength {
-                                let startIndex = content.index(content.startIndex, offsetBy: previousLength)
-                                continuation.yield(String(content[startIndex...]))
-                                previousLength = content.count
-                            }
-                        }
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                } else {
-                    continuation.finish(throwing: LLMError.notAvailable("FoundationModels requires macOS 26+"))
-                }
-                #else
-                continuation.finish(throwing: LLMError.notAvailable("FoundationModels framework not available"))
-                #endif
-            }
-        }
-    }
-
     // MARK: - Availability
 
     nonisolated func isAvailable() -> Bool {

@@ -16,22 +16,6 @@ final class HotKVCacheEvalTests: XCTestCase {
         ProcessInfo.processInfo.environment["YOOZ_LLM_LOAD_MODELS"] == "1"
     }
 
-    private struct ProbeSummary: Encodable {
-        let modelId: String
-        let sysOnlyTokenCount: Int
-        let layerCount: Int
-        let mambaLayerCount: Int
-        let attentionLayerCount: Int
-        let layer0Type: String
-        let layer0IsTrimmable: Bool
-        let layer0TrimReturned: Int
-        let layer0OffsetAfterGenerate: Int
-        let layer0OffsetAfterTrim: Int
-        let legacyTrimAmount: Int
-        let legacyLogicDropsSnapshot: Bool
-        let attentionOffsetsSample: [Int]
-    }
-
     private struct ModelEvalSummary: Encodable {
         let modelId: String
         let prefixTokenCount: Int
@@ -77,7 +61,6 @@ final class HotKVCacheEvalTests: XCTestCase {
     private struct HotKVReceipt: Encodable {
         let card: String
         let timestampISO8601: String
-        let probes: [ProbeSummary]
         let lightV3: ModelEvalSummary
         let qualityV3: ModelEvalSummary
         let fidelity: FidelitySummary
@@ -124,31 +107,7 @@ final class HotKVCacheEvalTests: XCTestCase {
         let lightSystemPrompt = YoozPrompts.lightStandard + "\n\n" + TouchUpFidelityEvalTests.sharedContextBlock
         let qualitySystemPrompt = YoozPrompts.qualityStandard + "\n\n" + TouchUpFidelityEvalTests.sharedContextBlock
 
-        // 1. Step 0 Diagnostic Probe: confirm pre-ENG-602 `cache.first?.offset` drop bug on both v3 models.
-        let lightProbe = try await lightBackend.runLegacyCacheOffsetProbe(
-            prompt: "hello world",
-            systemPrompt: lightSystemPrompt
-        )
-        let qualityProbe = try await qualityBackend.runLegacyCacheOffsetProbe(
-            prompt: "hello world",
-            systemPrompt: qualitySystemPrompt
-        )
-
-        XCTAssertEqual(lightProbe.layer0Type, "MambaCache")
-        XCTAssertFalse(lightProbe.layer0IsTrimmable)
-        XCTAssertEqual(lightProbe.layer0TrimReturned, 0)
-        XCTAssertEqual(lightProbe.layer0OffsetAfterGenerate, 0)
-        XCTAssertLessThan(lightProbe.legacyTrimAmount, 0)
-        XCTAssertTrue(lightProbe.legacyLogicDropsSnapshot)
-
-        XCTAssertEqual(qualityProbe.layer0Type, "MambaCache")
-        XCTAssertFalse(qualityProbe.layer0IsTrimmable)
-        XCTAssertEqual(qualityProbe.layer0TrimReturned, 0)
-        XCTAssertEqual(qualityProbe.layer0OffsetAfterGenerate, 0)
-        XCTAssertLessThan(qualityProbe.legacyTrimAmount, 0)
-        XCTAssertTrue(qualityProbe.legacyLogicDropsSnapshot)
-
-        // 2. 20 active-vocab utterances: cold vs warm prewarmed reuse on both v3 models.
+        // 1. 20 active-vocab utterances: cold vs warm prewarmed reuse on both v3 models.
         let lightSummary = try await evaluateVocabUtterances(
             backend: lightBackend,
             modelId: LLMModelType.yoozLight.rawValue,
@@ -218,11 +177,10 @@ final class HotKVCacheEvalTests: XCTestCase {
         XCTAssertTrue(qualityBleed.digestUnchanged, "Quality MambaCache/KVCache snapshot mutated across turns")
         XCTAssertTrue(lightBleed.allReused && qualityBleed.allReused)
 
-        // 5. Write receipt JSON to both canonical ENG-602 receipt paths.
+        // 4. Write receipt JSON to both canonical ENG-602 receipt paths.
         let receipt = HotKVReceipt(
             card: "ENG-602",
             timestampISO8601: ISO8601DateFormatter().string(from: Date()),
-            probes: [makeProbeSummary(lightProbe), makeProbeSummary(qualityProbe)],
             lightV3: lightSummary,
             qualityV3: qualitySummary,
             fidelity: FidelitySummary(
@@ -259,24 +217,6 @@ final class HotKVCacheEvalTests: XCTestCase {
     }
 
     // MARK: - Helpers
-
-    private func makeProbeSummary(_ probe: MLXLegacyCacheProbeResult) -> ProbeSummary {
-        ProbeSummary(
-            modelId: probe.modelId,
-            sysOnlyTokenCount: probe.sysOnlyTokenCount,
-            layerCount: probe.layerCount,
-            mambaLayerCount: probe.mambaLayerCount,
-            attentionLayerCount: probe.attentionLayerCount,
-            layer0Type: probe.layer0Type,
-            layer0IsTrimmable: probe.layer0IsTrimmable,
-            layer0TrimReturned: probe.layer0TrimReturned,
-            layer0OffsetAfterGenerate: probe.layer0OffsetAfterGenerate,
-            layer0OffsetAfterTrim: probe.layer0OffsetAfterTrim,
-            legacyTrimAmount: probe.legacyTrimAmount,
-            legacyLogicDropsSnapshot: probe.legacyLogicDropsSnapshot,
-            attentionOffsetsSample: Array(probe.attentionOffsetsAfterGenerate.prefix(4))
-        )
-    }
 
     private func evaluateVocabUtterances(
         backend: MLXLLMBackend,

@@ -253,24 +253,6 @@ public final class ParakeetModel: Module {
         )
     }
 
-    /// Run C2.0 unbiased decoder instrumentation on precomputed encoder features.
-    public func tdtDecodeWithInstrumentation(
-        features: MLXArray,
-        length: Int,
-        queriedTokens: Set<Int> = [],
-        topK: Int = 32
-    ) -> TDTInstrumentationResult {
-        let lengths = full([features.dim(0)], values: Int32(length))
-        return tdtDecoder.decodeWithInstrumentation(
-            features: features,
-            lengths: lengths,
-            decoder: decoder,
-            joint: joint,
-            queriedTokens: queriedTokens,
-            topK: topK
-        )
-    }
-
     /// Encode audio samples into `(features, totalFrames)` for reuse across biasing comparisons.
     public func encodeAudio(_ audio: [Float]) -> (features: MLXArray, totalFrames: Int) {
         let mel = preprocessor.logMelSpectrogram(MLXArray(audio))
@@ -413,14 +395,6 @@ public final class ParakeetModel: Module {
         case .off:
             let tokens = evaluator.decodeGreedy(tokenizer: tdtDecoder.tokenizer)
             return Self.unbiasedFallbackResult(tokens: tokens, mode: .off, suppressedForSilence: false)
-        case .blankGuardedGreedy:
-            return ParakeetTDTBiasingAlgorithms.decodeBlankGuardedGreedy(
-                evaluator: evaluator,
-                tokenizer: tdtDecoder.tokenizer,
-                automaton: automaton,
-                config: biasingConfig,
-                audioRMS: context.audioRMS
-            )
         case .completionRewardBeam:
             return ParakeetTDTBiasingAlgorithms.decodeCompletionRewardBeam(
                 evaluator: evaluator,

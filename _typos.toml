@@ -5,11 +5,6 @@ extend-exclude = [
     "*.mlpackage",
     "*.mlmodelc",
     "text-cleanup/",
-    # Issue #10 research artifacts: raw transcripts in CSV / JSON contain
-    # voice-recognition fragments (truncated words, sentence-boundary
-    # tokens) that look like typos but are intentional input data.
-    "results/phase2_prototype/*.csv",
-    "results/phase2_prototype/*.json",
 ]
 
 [default.extend-words]
