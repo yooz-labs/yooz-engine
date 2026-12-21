@@ -63,7 +63,7 @@ public enum TouchUpModelSelection: String, Codable, Sendable, CaseIterable {
     var estimatedSize: Int64? {
         switch self {
         case .yoozLight: return 605 * 1024 * 1024  // ~605 MB
-        case .yoozQuality: return 3277 * 1024 * 1024  // ~3.2 GB
+        case .yoozQuality: return 2460 * 1024 * 1024  // ~2.4 GB (shared 4-bit base + dual LoRA adapters)
         case .foundationModels: return nil
         }
     }
