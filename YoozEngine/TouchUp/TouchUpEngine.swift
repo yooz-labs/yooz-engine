@@ -2411,8 +2411,9 @@ public actor TouchUpEngine {
         let resolvedPushToTalk = isPushToTalk ?? false
 
         // Frozen L0 whole-sentence spoken punctuation rule (runs on both Light 0.8B
-        // and Quality 4B whenever legacy regex commands are disabled and mode != .off).
-        let workingText: String = !applyLegacyCommands
+        // and Quality 4B on replacement-free requests whenever legacy regex commands
+        // are disabled and mode != .off).
+        let workingText: String = (replacements.isEmpty && !applyLegacyCommands)
             ? StandaloneSpokenPunctuation.apply(to: text, scenario: resolvedScenario)
             : text
 

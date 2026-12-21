@@ -177,10 +177,13 @@ public enum Stage0StructureGate {
         }
 
         let delegateBulletsToStage1 = (mode == .smart && isPushToTalk && hasNavaStructure)
+        let words = trimmedText.split { $0.isWhitespace || $0.isNewline }
 
         if delegateBulletsToStage1 {
-            if !containsBulletOrListCue(trimmedText),
-               let paragraphPlan = explicitParagraphOrLineSplitPlan(for: trimmedText) {
+            if containsBulletOrListCue(trimmedText) && words.count >= 6 {
+                return .runStage1Model
+            }
+            if let paragraphPlan = explicitParagraphOrLineSplitPlan(for: trimmedText) {
                 return .explicitSplit(paragraphPlan)
             }
         } else if let explicitPlan = explicitBoundarySplitPlan(for: trimmedText) {
@@ -191,7 +194,6 @@ public enum Stage0StructureGate {
             return .skip
         }
 
-        let words = trimmedText.split { $0.isWhitespace || $0.isNewline }
         guard words.count >= 6 else {
             return .skip
         }
@@ -221,15 +223,15 @@ public enum Stage0StructureGate {
         pattern: #"\b(?:(?:next\s+)?bullet\s+point|next\s+bullet|next\s+item)\b"#,
         options: [.caseInsensitive]
     )
-    private static let openingBulletDirectiveRegex: NSRegularExpression? = {
+    static let openingBulletDirectiveRegex: NSRegularExpression? = {
         let filler = #"(?:(?:uh|um|okay|ok|so|well|please)[,\s]+)*"#
         let leadIn = #"(?:(?:let(?:'|’)?s|please)\s+)?"#
         let bulletNoun = #"(?:bullet(?:ed)?\s+(?:points?|list)|bullets)"#
         let verbForm = #"(?:make|insert|add|create|start|use)\s+(?:(?:this|these)\s+(?:into\s+)?)?(?:a\s+|some\s+)?"# + bulletNoun
         let transformForm = #"(?:format|turn)\s+(?:(?:this|these)\s+)?(?:as|into)\s+(?:a\s+)?"# + bulletNoun
-        let bareForm = #"bullet(?:ed)?\s+(?:points|list)\s*(?:[.!?:;,\-]+|$)"#
+        let bareForm = #"bullet(?:ed)?\s+(?:points|list)"#
         let pattern = #"^"# + filler + leadIn
-            + #"(?:(?:"# + verbForm + #"|"# + transformForm + #")(?:\s*[.!?:;,\-]+|\s+|$)|"# + bareForm + #")"#
+            + #"(?:"# + verbForm + #"|"# + transformForm + #"|"# + bareForm + #")\s*(?:[.!?:;,\-]+(?=\s|$)|$)"#
         return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
     private static let englishListDirectiveRegex = try? NSRegularExpression(
@@ -983,15 +985,16 @@ public enum StructureLosslessGuard {
 
         // 3. Dropped token check: every dropped token is either a recognized structural cue
         //    OR total non-cue content coverage >= 95%.
+        let openingDirectiveTokenCount = openingBulletDirectiveTokenCount(in: raw)
         var nonCueTotal = 0
         var nonCueDropped = 0
         for (idx, token) in rawTokens.enumerated() {
-            let isCue = recognizedCueWords.contains(token.normalized)
+            let isCue = idx < openingDirectiveTokenCount
+                || recognizedCueWords.contains(token.normalized)
                 || cueDigitIndices.contains(idx)
                 || isExplicitCueSpokenNumber(at: idx, in: rawTokens)
                 || isAnchoredNoCue(at: idx, in: rawTokens, cueDigitIndices: cueDigitIndices)
                 || isAnchoredRealParagraphCue(at: idx, in: rawTokens)
-                || isAnchoredBulletDirectiveVerb(at: idx, in: rawTokens)
             guard !isCue else { continue }
             nonCueTotal += 1
             if !matchedRawIndices.contains(idx) {
@@ -1102,48 +1105,37 @@ public enum StructureLosslessGuard {
         return nextToken.normalized == "paragraph" && nextToken.hasTrailingCuePunctuation
     }
 
-    private static let bulletDirectiveVerbs: Set<String> = [
-        "insert", "add", "create", "start", "use",
-    ]
-    private static let bulletDirectiveTargets: Set<String> = [
-        "bullet", "bullets", "bulleted",
-    ]
-
-    private static func isAnchoredBulletDirectiveVerb(
-        at index: Int,
-        in tokens: [StructureTextTokenizer.Token]
-    ) -> Bool {
-        guard bulletDirectiveVerbs.contains(tokens[index].normalized),
-              index + 1 < tokens.count
+    private static func openingBulletDirectiveTokenCount(in raw: String) -> Int {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let regex = Stage0StructureGate.openingBulletDirectiveRegex
         else {
-            return false
+            return 0
         }
-        let next = tokens[index + 1].normalized
-        if bulletDirectiveTargets.contains(next) {
-            return true
+        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let match = regex.firstMatch(in: trimmed, range: nsRange),
+              let matchRange = Range(match.range, in: trimmed)
+        else {
+            return 0
         }
-        if next == "a" || next == "some",
-           index + 2 < tokens.count,
-           bulletDirectiveTargets.contains(tokens[index + 2].normalized) {
-            return true
-        }
-        return false
+        return StructureTextTokenizer.tokenizeWithContext(String(trimmed[matchRange])).count
     }
 }
 
 /// Frozen L0 deterministic whole-sentence spoken punctuation rule (0 ms CPU-only).
 ///
 /// Matches ONLY an entire standalone Parakeet sentence preceded by sentence-ending
-/// punctuation (`[.!?]` + whitespace) and terminated by `.` (followed by whitespace
-/// or end-of-string):
+/// punctuation (`[.!?]` + horizontal whitespace or single newline) and terminated by `.`
+/// (followed by whitespace or end-of-string):
 /// - `Exclamation point.` / `Exclamation mark.` -> replaces preceding `.` with `!`
 /// - `Question mark.` -> replaces preceding `.` with `?`
 /// - `Period.` -> keeps preceding punctuation and removes the standalone cue sentence
 ///
-/// Skips `"terminal"` scenario and never fires on literal mid-sentence phrases.
+/// Skips `"terminal"` scenario, ellipses (`...`), blank-line paragraph breaks (`\n\n`),
+/// and never fires on literal mid-sentence phrases.
 public enum StandaloneSpokenPunctuation {
     private static let standaloneCueRegex = try? NSRegularExpression(
-        pattern: #"([.!?])\s+(exclamation\s+(?:point|mark)|question\s+mark|period)\.(?=\s|$)"#,
+        pattern: #"((?<!\.)\.|[!?])(?:[ \t]+|[ \t]*\r?\n[ \t]*)(exclamation\s+(?:point|mark)|question\s+mark|period)\.(?=\s|$)"#,
         options: [.caseInsensitive]
     )
 

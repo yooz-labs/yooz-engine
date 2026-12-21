@@ -1719,6 +1719,18 @@ final class StructurePipelineTests: XCTestCase {
         )
         XCTAssertEqual(off6F6.text, dogfood6F6)
 
+        // Non-empty replacements also bypass L0 spoken punctuation
+        let withReplacements6F6 = await engine.processWithActiveModel(
+            text: "We need to move faster. Exclamation point.",
+            mode: .full,
+            replacements: [(original: "foster", replacement: "faster")],
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertTrue(withReplacements6F6.text.hasSuffix(". Exclamation point."))
+        XCTAssertFalse(withReplacements6F6.text.contains("!"))
+
         // Light 0.8B: L0 spoken punctuation runs on 6F6D5D0F, and Stage-0 bullet opener fix runs on 707EBDE5
         _ = try await engine.setActiveModel(.yoozLight, preload: true)
         let light6F6 = await engine.processWithActiveModel(
@@ -1872,6 +1884,10 @@ final class StructurePipelineTests: XCTestCase {
                 ["check CI.", "merge PR."]
             ),
             (
+                "Please make bullet points. Check CI. Next bullet point, merge PR.",
+                ["Check CI.", "merge PR."]
+            ),
+            (
                 "Insert bullet points. Fix the parser. Next bullet point, add tests.",
                 ["Fix the parser.", "add tests."]
             ),
@@ -1902,6 +1918,42 @@ final class StructurePipelineTests: XCTestCase {
                 "Lossless guard must pass for opener variant: \(variant.raw)"
             )
         }
+
+        // Mixed paragraph + singular "Next item" routes straight to Stage-1 in Smart+4B (never .skip)
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Summary goes here. New paragraph. Next item, ship the fix.",
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .runStage1Model
+        )
+
+        // Mid-clause "Add bullets to the slide deck." must NOT strip "Add bullets " as an opening directive
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Add bullets to the slide deck. Next bullet point, keep them short.",
+                scenario: "prose",
+                mode: .explicit,
+                isPushToTalk: true,
+                hasNavaStructure: false
+            ),
+            .skip
+        )
+
+        // Mid-sentence verb drop must FAIL StructureLosslessGuard.verify
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "First we must use bullet trains. Second never add bullets here.",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["we must bullet trains.", "never bullets here."]
+                )
+            ),
+            "Dropping mid-sentence 'use'/'add' before 'bullet'/'bullets' must fail lossless guard"
+        )
 
         // 5. 6F6D5D0F: Standalone spoken punctuation rule
         let dogfood6F6D5D0F =
@@ -1995,6 +2047,9 @@ final class StructurePipelineTests: XCTestCase {
             ("We need to move faster, exclamation point. Next step.", "prose"),
             ("He asked about a question mark in the UI.", "prose"),
             ("There is no exclamation point in the string.", "code_editor"),
+            ("Wait... Exclamation point.", "prose"),
+            ("First sentence.\n\nExclamation point.", "prose"),
+            ("First sentence.\r\n\r\nQuestion mark.", "prose"),
             (
                 "We need to move forward faster. Exclamation point. Done. Period.",
                 "terminal"
