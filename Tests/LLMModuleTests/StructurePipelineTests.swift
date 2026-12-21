@@ -261,6 +261,264 @@ final class StructurePipelineTests: XCTestCase {
         }
     }
 
+    func testStage0DirectParagraphAndLineCommandsIncludingLiveLogUtterances() {
+        // Real build 86 live log 613E5A1B: standalone sentence-bounded "Paragraph."
+        let liveLog613E5A1B =
+            "We're gonna start with uh one plan and then we will go for the next phase. Paragraph. " +
+            "The plan is to have a notes app."
+        let expected613E5A1B = StructuredUtterancePlan(
+            kind: .paragraphs,
+            lead: nil,
+            items: [
+                "We're gonna start with uh one plan and then we will go for the next phase.",
+                "The plan is to have a notes app.",
+            ],
+            tail: nil
+        )
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: liveLog613E5A1B,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true
+            ),
+            .explicitSplit(expected613E5A1B)
+        )
+        XCTAssertTrue(StructureLosslessGuard.verify(raw: liveLog613E5A1B, plan: expected613E5A1B))
+
+        // Real build 86 live log B6F8FE3D: Parakeet near-miss "Real paragraph."
+        let liveLogB6F8FE3D =
+            "At its peak I had four cloud subscriptions. Real paragraph. " +
+            "Then however it is I find it hypocritical and sad."
+        let expectedB6F8FE3D = StructuredUtterancePlan(
+            kind: .paragraphs,
+            lead: nil,
+            items: [
+                "At its peak I had four cloud subscriptions.",
+                "Then however it is I find it hypocritical and sad.",
+            ],
+            tail: nil
+        )
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: liveLogB6F8FE3D,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true
+            ),
+            .explicitSplit(expectedB6F8FE3D)
+        )
+        XCTAssertTrue(StructureLosslessGuard.verify(raw: liveLogB6F8FE3D, plan: expectedB6F8FE3D))
+
+        // Direct "new paragraph.", "next paragraph", and "next line" commands
+        let directCases: [(raw: String, items: [String])] = [
+            (
+                "First section is done. New paragraph. Second section begins now.",
+                ["First section is done.", "Second section begins now."]
+            ),
+            (
+                "Thanks for the update, next paragraph please send the revised budget.",
+                ["Thanks for the update", "please send the revised budget."]
+            ),
+            (
+                "Dear team, next line Please find the quarterly summary attached.",
+                ["Dear team", "Please find the quarterly summary attached."]
+            ),
+            (
+                "Line one is ready. Next line. Line two starts here.",
+                ["Line one is ready.", "Line two starts here."]
+            ),
+        ]
+
+        for sample in directCases {
+            let expectedPlan = StructuredUtterancePlan(
+                kind: .paragraphs,
+                lead: nil,
+                items: sample.items,
+                tail: nil
+            )
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample.raw,
+                    scenario: "email",
+                    mode: .explicit,
+                    isPushToTalk: false
+                ),
+                .explicitSplit(expectedPlan),
+                "Expected explicit paragraph/line split for: \(sample.raw)"
+            )
+            XCTAssertTrue(
+                StructureLosslessGuard.verify(raw: sample.raw, plan: expectedPlan),
+                "Lossless guard must pass for: \(sample.raw)"
+            )
+        }
+    }
+
+    func testStage0DirectRepeatedBulletCommandsWithAndWithoutLead() {
+        struct BulletCase {
+            let raw: String
+            let lead: String?
+            let items: [String]
+        }
+
+        let cases: [BulletCase] = [
+            BulletCase(
+                raw: "Bullet point check CI. Bullet point merge PR.",
+                lead: nil,
+                items: ["check CI.", "merge PR."]
+            ),
+            BulletCase(
+                raw: "Action items: bullet point review the PR, next bullet deploy staging, next item notify the team.",
+                lead: "Action items:",
+                items: ["review the PR", "deploy staging", "notify the team."]
+            ),
+            BulletCase(
+                raw: "For today, next item buy milk, next item call Bob.",
+                lead: "For today",
+                items: ["buy milk", "call Bob."]
+            ),
+            BulletCase(
+                raw: "Here is the plan. Bullet point. Fix the parser. Next bullet. Add unit tests.",
+                lead: "Here is the plan.",
+                items: ["Fix the parser.", "Add unit tests."]
+            ),
+        ]
+
+        for sample in cases {
+            let expectedPlan = StructuredUtterancePlan(
+                kind: .bullet,
+                lead: sample.lead,
+                items: sample.items,
+                tail: nil
+            )
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample.raw,
+                    scenario: "email",
+                    mode: .explicit,
+                    isPushToTalk: false
+                ),
+                .explicitSplit(expectedPlan),
+                "Expected explicit bullet split for: \(sample.raw)"
+            )
+            XCTAssertTrue(
+                StructureLosslessGuard.verify(raw: sample.raw, plan: expectedPlan),
+                "Lossless guard must pass for bullet split: \(sample.raw)"
+            )
+        }
+
+        // Single bullet marker does NOT deterministic-split in explicit mode
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Bullet point check CI and merge PR.",
+                scenario: "email",
+                mode: .explicit,
+                isPushToTalk: true
+            ),
+            .skip
+        )
+
+        // Paragraph split takes precedence when both paragraph and bullet cues exist
+        let mixed = "Intro text. New paragraph. Bullet point check CI. Bullet point merge PR."
+        let mixedDecision = Stage0StructureGate.decide(
+            text: mixed,
+            scenario: "email",
+            mode: .explicit,
+            isPushToTalk: true
+        )
+        if case .explicitSplit(let plan) = mixedDecision {
+            XCTAssertEqual(plan.kind, .paragraphs)
+            XCTAssertTrue(StructureLosslessGuard.verify(raw: mixed, plan: plan))
+        } else {
+            XCTFail("Expected .explicitSplit(.paragraphs), got \(mixedDecision)")
+        }
+    }
+
+    func testStage0BroadenedSmartTriggersAndLiteralNPFalseTriggerRejection() {
+        // Real build 86 live log E8A2B0C6 + broadened EN/FA/AR Stage-1 smart triggers
+        let smartCases = [
+            "Uh let's make a list. A buy milk. B call Bob. C send the report.",
+            "Insert bullet points: buy milk, call Bob, and send the report.",
+            "Make a bullet list: review the PR, run tests, and ship it.",
+            "Numbered list: clone the repo, build the app, and verify logs.",
+            "Please split this text into paragraphs so it reads more cleanly.",
+            "این متن را به دو پاراگراف جدا تقسیم کن لطفاً",
+            "قسم هذا النص إلى فقرة أولى وثانية من فضلك",
+        ]
+
+        for sample in smartCases {
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .smart,
+                    isPushToTalk: true
+                ),
+                .runStage1Model,
+                "Expected .runStage1Model in smart PTT for: \(sample)"
+            )
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .smart,
+                    isPushToTalk: false
+                ),
+                .skip,
+                "Toggle mode must skip Stage-1 for: \(sample)"
+            )
+        }
+
+        // Negative / literal-NP phrases MUST stay .skip in both explicit and smart PTT
+        let literalNPCases = [
+            "Write a paragraph about cats.",
+            "Write a paragraph about cats and dogs.",
+            "Write a paragraph. It should be short.",
+            "Read the next paragraph carefully.",
+            "Read the next paragraph carefully before answering.",
+            "That is a real paragraph of text.",
+            "Add a new line of code.",
+            "Take a look at the next line.",
+            "She made a good bullet point in the meeting.",
+            "The next item is already on the schedule for tomorrow.",
+        ]
+
+        for sample in literalNPCases {
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .explicit,
+                    isPushToTalk: true
+                ),
+                .skip,
+                "Literal NP must stay .skip in explicit mode: \(sample)"
+            )
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .smart,
+                    isPushToTalk: true
+                ),
+                .skip,
+                "Literal NP must stay .skip in smart PTT mode: \(sample)"
+            )
+        }
+
+        // Anchored "real" cue guard must still reject dropping content word "real" outside "Real paragraph."
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "first there is a real problem second fix it",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["there is a problem", "fix it"]
+                )
+            ),
+            "Dropping content word 'real' outside clause-initial 'real paragraph' must be rejected"
+        )
+    }
+
     // MARK: - Stage-1 JSON Parser
 
     func testParseStructuredPlanStrictDecodeAndNormalization() {
