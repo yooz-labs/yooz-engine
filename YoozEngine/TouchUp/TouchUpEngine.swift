@@ -2410,6 +2410,12 @@ public actor TouchUpEngine {
         let resolvedBulletStyle = BulletStyle(rawWireValue: bulletStyle)
         let resolvedPushToTalk = isPushToTalk ?? false
 
+        // Frozen L0 whole-sentence spoken punctuation rule (runs on both Light 0.8B
+        // and Quality 4B whenever legacy regex commands are disabled and mode != .off).
+        let workingText: String = !applyLegacyCommands
+            ? StandaloneSpokenPunctuation.apply(to: text, scenario: resolvedScenario)
+            : text
+
         var verifiedPlan: StructuredUtterancePlan?
         var stage1Used = false
 
@@ -2417,17 +2423,18 @@ public actor TouchUpEngine {
         // legacy regex spoken punctuation is disabled (applyLegacyCommands == false).
         if replacements.isEmpty && !applyLegacyCommands {
             let decision = Stage0StructureGate.decide(
-                text: text,
+                text: workingText,
                 scenario: resolvedScenario,
                 mode: activeStructureMode,
-                isPushToTalk: resolvedPushToTalk
+                isPushToTalk: resolvedPushToTalk,
+                hasNavaStructure: hasNavaStructure
             )
 
             switch decision {
             case .skip:
                 verifiedPlan = nil
             case .explicitSplit(let splitPlan):
-                if StructureLosslessGuard.verify(raw: text, plan: splitPlan) {
+                if StructureLosslessGuard.verify(raw: workingText, plan: splitPlan) {
                     verifiedPlan = splitPlan
                 } else {
                     verifiedPlan = nil
@@ -2436,7 +2443,7 @@ public actor TouchUpEngine {
                 if hasNavaStructure {
                     let stage1UserPrompt = YoozPrompts.navaStructureUserMessage(
                         scenario: resolvedScenario,
-                        transcript: text
+                        transcript: workingText
                     )
                     do {
                         let rawStage1 = try await generateStage1WithTimeout(
@@ -2448,7 +2455,7 @@ public actor TouchUpEngine {
                         if let parsedPlan = StructurePipeline.parseStructuredPlan(rawStage1) {
                             stage1Used = true
                             if parsedPlan.kind != .prose,
-                               StructureLosslessGuard.verify(raw: text, plan: parsedPlan) {
+                               StructureLosslessGuard.verify(raw: workingText, plan: parsedPlan) {
                                 verifiedPlan = parsedPlan
                             } else {
                                 verifiedPlan = nil
@@ -2570,7 +2577,7 @@ public actor TouchUpEngine {
 
         // Plain prose, `.skip`, or fail-open fallback: run exact single-pass Touch-Up path.
         let singlePass = await TouchUpProcessor.process(
-            text: text,
+            text: workingText,
             replacements: replacements,
             lightModel: lightModel,
             qualityModel: targetModel,

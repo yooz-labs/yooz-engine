@@ -165,7 +165,8 @@ public enum Stage0StructureGate {
         text: String,
         scenario: String,
         mode: StructureMode,
-        isPushToTalk: Bool
+        isPushToTalk: Bool,
+        hasNavaStructure: Bool = false
     ) -> Stage0Decision {
         let normalizedScenario = scenario
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -175,7 +176,14 @@ public enum Stage0StructureGate {
             return .skip
         }
 
-        if let explicitPlan = explicitBoundarySplitPlan(for: trimmedText) {
+        let delegateBulletsToStage1 = (mode == .smart && isPushToTalk && hasNavaStructure)
+
+        if delegateBulletsToStage1 {
+            if !containsBulletOrListCue(trimmedText),
+               let paragraphPlan = explicitParagraphOrLineSplitPlan(for: trimmedText) {
+                return .explicitSplit(paragraphPlan)
+            }
+        } else if let explicitPlan = explicitBoundarySplitPlan(for: trimmedText) {
             return .explicitSplit(explicitPlan)
         }
 
@@ -210,7 +218,22 @@ public enum Stage0StructureGate {
         options: [.caseInsensitive]
     )
     private static let englishBulletCueRegex = try? NSRegularExpression(
-        pattern: #"\b(?:bullet\s+point|next\s+bullet|next\s+item)\b"#,
+        pattern: #"\b(?:(?:next\s+)?bullet\s+point|next\s+bullet|next\s+item)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let openingBulletDirectiveRegex: NSRegularExpression? = {
+        let filler = #"(?:(?:uh|um|okay|ok|so|well|please)[,\s]+)*"#
+        let leadIn = #"(?:(?:let(?:'|’)?s|please)\s+)?"#
+        let bulletNoun = #"(?:bullet(?:ed)?\s+(?:points?|list)|bullets)"#
+        let verbForm = #"(?:make|insert|add|create|start|use)\s+(?:(?:this|these)\s+(?:into\s+)?)?(?:a\s+|some\s+)?"# + bulletNoun
+        let transformForm = #"(?:format|turn)\s+(?:(?:this|these)\s+)?(?:as|into)\s+(?:a\s+)?"# + bulletNoun
+        let bareForm = #"bullet(?:ed)?\s+(?:points|list)\s*(?:[.!?:;,\-]+|$)"#
+        let pattern = #"^"# + filler + leadIn
+            + #"(?:(?:"# + verbForm + #"|"# + transformForm + #")(?:\s*[.!?:;,\-]+|\s+|$)|"# + bareForm + #")"#
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+    private static let englishListDirectiveRegex = try? NSRegularExpression(
+        pattern: #"\b(?:bullet(?:ed)?\s+(?:points?|list)|numbered\s+list)\b"#,
         options: [.caseInsensitive]
     )
     private static let persianParagraphRegex = try? NSRegularExpression(
@@ -399,6 +422,45 @@ public enum Stage0StructureGate {
         return StructuredUtterancePlan(kind: .paragraphs, lead: nil, items: cleanedSegments, tail: nil)
     }
 
+    private static func containsBulletOrListCue(_ text: String) -> Bool {
+        let fullNSRange = NSRange(text.startIndex..., in: text)
+
+        if let regex = englishBulletCueRegex {
+            for match in regex.matches(in: text, range: fullNSRange) {
+                guard let range = Range(match.range, in: text) else { continue }
+                if !isLiteralLineNPFrame(
+                    in: text,
+                    matchRange: range,
+                    blockedPrev: englishBulletCueBlockedPrevWords,
+                    blockedNext: englishBulletCueBlockedNextWords
+                ) {
+                    return true
+                }
+            }
+        }
+
+        if let regex = openingBulletDirectiveRegex,
+           regex.firstMatch(in: text, range: fullNSRange) != nil {
+            return true
+        }
+
+        if let regex = englishListDirectiveRegex {
+            for match in regex.matches(in: text, range: fullNSRange) {
+                guard let range = Range(match.range, in: text) else { continue }
+                if !isLiteralLineNPFrame(
+                    in: text,
+                    matchRange: range,
+                    blockedPrev: englishBulletCueBlockedPrevWords,
+                    blockedNext: englishBulletCueBlockedNextWords
+                ) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     private static func explicitBulletSplitPlan(for text: String) -> StructuredUtterancePlan? {
         guard let regex = englishBulletCueRegex else { return nil }
         let fullNSRange = NSRange(text.startIndex..., in: text)
@@ -416,10 +478,22 @@ public enum Stage0StructureGate {
             }
         }
 
-        guard cueRanges.count >= 2 else { return nil }
+        guard !cueRanges.isEmpty else { return nil }
 
-        let lead = cleanBulletLead(String(text[text.startIndex..<cueRanges[0].lowerBound]))
+        let rawPrefix = String(text[text.startIndex..<cueRanges[0].lowerBound])
+        var lead: String?
         var items: [String] = []
+
+        if let directiveRemainder = stripOpeningBulletDirective(from: rawPrefix) {
+            lead = nil
+            if !directiveRemainder.isEmpty {
+                items.append(directiveRemainder)
+            }
+        } else {
+            guard cueRanges.count >= 2 else { return nil }
+            lead = cleanBulletLead(rawPrefix)
+        }
+
         for idx in cueRanges.indices {
             let itemStart = cueRanges[idx].upperBound
             let itemEnd = idx + 1 < cueRanges.count ? cueRanges[idx + 1].lowerBound : text.endIndex
@@ -437,6 +511,27 @@ public enum Stage0StructureGate {
 
         guard items.count >= 2 else { return nil }
         return StructuredUtterancePlan(kind: .bullet, lead: lead, items: items, tail: nil)
+    }
+
+    /// If `prefix` begins with an opening bullet directive (e.g. `"Uh make bullet points."`),
+    /// returns the cleaned remainder (which may be empty if the prefix was directive-only,
+    /// or a real first item). Returns `nil` when `prefix` does not start with a directive.
+    private static func stripOpeningBulletDirective(from prefix: String) -> String? {
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let regex = openingBulletDirectiveRegex else {
+            return nil
+        }
+        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let match = regex.firstMatch(in: trimmed, range: nsRange),
+              let matchRange = Range(match.range, in: trimmed)
+        else {
+            return nil
+        }
+        var remainder = String(trimmed[matchRange.upperBound...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        remainder = stripLeadingBoundaryPunctuation(remainder)
+        remainder = stripTrailingBoundaryPunctuation(remainder)
+        return remainder.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func extendingOverTrailingSentencePunctuation(
@@ -896,6 +991,7 @@ public enum StructureLosslessGuard {
                 || isExplicitCueSpokenNumber(at: idx, in: rawTokens)
                 || isAnchoredNoCue(at: idx, in: rawTokens, cueDigitIndices: cueDigitIndices)
                 || isAnchoredRealParagraphCue(at: idx, in: rawTokens)
+                || isAnchoredBulletDirectiveVerb(at: idx, in: rawTokens)
             guard !isCue else { continue }
             nonCueTotal += 1
             if !matchedRawIndices.contains(idx) {
@@ -1004,6 +1100,95 @@ public enum StructureLosslessGuard {
         }
         let nextToken = tokens[index + 1]
         return nextToken.normalized == "paragraph" && nextToken.hasTrailingCuePunctuation
+    }
+
+    private static let bulletDirectiveVerbs: Set<String> = [
+        "insert", "add", "create", "start", "use",
+    ]
+    private static let bulletDirectiveTargets: Set<String> = [
+        "bullet", "bullets", "bulleted",
+    ]
+
+    private static func isAnchoredBulletDirectiveVerb(
+        at index: Int,
+        in tokens: [StructureTextTokenizer.Token]
+    ) -> Bool {
+        guard bulletDirectiveVerbs.contains(tokens[index].normalized),
+              index + 1 < tokens.count
+        else {
+            return false
+        }
+        let next = tokens[index + 1].normalized
+        if bulletDirectiveTargets.contains(next) {
+            return true
+        }
+        if next == "a" || next == "some",
+           index + 2 < tokens.count,
+           bulletDirectiveTargets.contains(tokens[index + 2].normalized) {
+            return true
+        }
+        return false
+    }
+}
+
+/// Frozen L0 deterministic whole-sentence spoken punctuation rule (0 ms CPU-only).
+///
+/// Matches ONLY an entire standalone Parakeet sentence preceded by sentence-ending
+/// punctuation (`[.!?]` + whitespace) and terminated by `.` (followed by whitespace
+/// or end-of-string):
+/// - `Exclamation point.` / `Exclamation mark.` -> replaces preceding `.` with `!`
+/// - `Question mark.` -> replaces preceding `.` with `?`
+/// - `Period.` -> keeps preceding punctuation and removes the standalone cue sentence
+///
+/// Skips `"terminal"` scenario and never fires on literal mid-sentence phrases.
+public enum StandaloneSpokenPunctuation {
+    private static let standaloneCueRegex = try? NSRegularExpression(
+        pattern: #"([.!?])\s+(exclamation\s+(?:point|mark)|question\s+mark|period)\.(?=\s|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func apply(to text: String, scenario: String) -> String {
+        let normalizedScenario = scenario
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard normalizedScenario != "terminal", !text.isEmpty, let regex = standaloneCueRegex else {
+            return text
+        }
+
+        var current = text
+        while true {
+            let fullRange = NSRange(current.startIndex..., in: current)
+            let matches = regex.matches(in: current, range: fullRange)
+            guard !matches.isEmpty else { break }
+
+            var updated = current
+            for match in matches.reversed() {
+                guard let wholeRange = Range(match.range, in: updated),
+                      let punctRange = Range(match.range(at: 1), in: updated),
+                      let cueRange = Range(match.range(at: 2), in: updated)
+                else {
+                    continue
+                }
+                let precedingPunct = String(updated[punctRange])
+                let cueLower = updated[cueRange].lowercased()
+                let replacementPunct: String
+                if cueLower.hasPrefix("exclamation") {
+                    replacementPunct = (precedingPunct == ".") ? "!" : precedingPunct
+                } else if cueLower.hasPrefix("question") {
+                    replacementPunct = (precedingPunct == ".") ? "?" : precedingPunct
+                } else {
+                    replacementPunct = precedingPunct
+                }
+                updated.replaceSubrange(wholeRange, with: replacementPunct)
+            }
+
+            if updated == current {
+                break
+            }
+            current = updated
+        }
+
+        return current
     }
 }
 
