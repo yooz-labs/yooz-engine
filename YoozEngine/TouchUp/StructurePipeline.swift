@@ -1208,11 +1208,17 @@ enum StructureTextTokenizer {
     ) -> BoundaryBeforeContext {
         var cursor = index
         var sawOpenParen = false
+        var sawNewline = false
         while cursor > text.startIndex {
             let prev = text.index(before: cursor)
             let ch = text[prev]
             if ch == "(" {
                 sawOpenParen = true
+                cursor = prev
+                continue
+            }
+            if ch.isNewline {
+                sawNewline = true
                 cursor = prev
                 continue
             }
@@ -1228,7 +1234,7 @@ enum StructureTextTokenizer {
                 )
             }
             return BoundaryBeforeContext(
-                startsClause: false,
+                startsClause: sawNewline,
                 startsSentence: false,
                 hasOpenParen: sawOpenParen
             )

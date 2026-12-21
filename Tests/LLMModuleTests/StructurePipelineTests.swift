@@ -483,6 +483,27 @@ final class StructurePipelineTests: XCTestCase {
             .skip
         )
 
+        // Newline and CRLF-separated "Real paragraph." must pass both Stage-0 and StructureLosslessGuard.
+        for separator in ["\n", "\r\n"] {
+            let sample = "First sentence.\(separator)Real paragraph. Second sentence."
+            let expectedPlan = StructuredUtterancePlan(
+                kind: .paragraphs,
+                lead: nil,
+                items: ["First sentence.", "Second sentence."],
+                tail: nil
+            )
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .smart,
+                    isPushToTalk: true
+                ),
+                .explicitSplit(expectedPlan)
+            )
+            XCTAssertTrue(StructureLosslessGuard.verify(raw: sample, plan: expectedPlan))
+        }
+
         // Paragraph split takes precedence when both paragraph and bullet cues exist
         let mixed = "Intro text. New paragraph. Bullet point check CI. Bullet point merge PR."
         let mixedDecision = Stage0StructureGate.decide(
