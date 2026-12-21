@@ -198,11 +198,19 @@ public enum Stage0StructureGate {
     // MARK: - Explicit deterministic splitting
 
     private static let englishParagraphRegex = try? NSRegularExpression(
-        pattern: #"\bnew\s+paragraph\b"#,
+        pattern: #"\b(?:new|next)\s+paragraph\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let englishSentenceBoundedParagraphRegex = try? NSRegularExpression(
+        pattern: #"(?<=[.!?])\s+((?:real\s+)?paragraph[.!?,:;-])(?=\s+\S)"#,
         options: [.caseInsensitive]
     )
     private static let englishLineRegex = try? NSRegularExpression(
-        pattern: #"\bnew\s+line\b"#,
+        pattern: #"\b(?:new|next)\s+line\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let englishBulletCueRegex = try? NSRegularExpression(
+        pattern: #"\b(?:bullet\s+point|next\s+bullet|next\s+item)\b"#,
         options: [.caseInsensitive]
     )
     private static let persianParagraphRegex = try? NSRegularExpression(
@@ -222,10 +230,22 @@ public enum Stage0StructureGate {
         options: []
     )
 
+    private static let englishParagraphBlockedPrevWords: Set<String> = [
+        "a", "an", "the", "this", "that", "my", "your", "his", "her", "its",
+        "our", "their", "each", "every", "one", "first", "second", "third",
+        "last", "in", "from", "for", "of", "to", "read", "write", "add", "edit",
+        "delete", "see",
+    ]
+
+    private static let englishParagraphBlockedNextWords: Set<String> = [
+        "of", "about", "in", "on", "is", "was", "has", "had",
+        "explains", "describes", "shows", "starts", "ends", "contains",
+    ]
+
     private static let englishNewLineBlockedPrevWords: Set<String> = [
         "a", "an", "the", "this", "that", "each", "every", "one", "another",
         "some", "any", "no", "my", "your", "his", "her", "its", "our", "their",
-        "with", "on", "at", "from", "for", "as", "into", "onto", "like", "such",
+        "with", "on", "at", "from", "for", "to", "as", "into", "onto", "like", "such",
         "next", "first", "second", "third", "last", "same", "whole", "entire",
         "single", "brand",
     ]
@@ -234,6 +254,22 @@ public enum Stage0StructureGate {
         "of", "item", "items", "number", "numbers", "character", "characters",
         "char", "chars", "break", "breaks", "feed", "feeds", "ending", "endings",
         "separator", "separators", "is", "was", "are", "were", "has", "had",
+    ]
+
+    private static let englishBulletCueBlockedPrevWords: Set<String> = [
+        "a", "an", "the", "this", "that", "my", "your", "his", "her", "its",
+        "our", "their", "each", "every", "one", "another", "some", "any", "no",
+        "good", "great", "valid", "strong", "main", "key", "important",
+        "first", "second", "third", "last", "single", "extra",
+        "in", "on", "at", "from", "for", "of", "to", "with", "as", "into", "about",
+        "read", "see", "check", "review", "verify", "bring", "leave",
+        "write", "add", "edit", "delete",
+    ]
+
+    private static let englishBulletCueBlockedNextWords: Set<String> = [
+        "is", "was", "are", "were", "has", "had", "will", "would", "can",
+        "could", "should", "about", "of", "in", "on", "for", "at", "from", "to",
+        "that", "which",
     ]
 
     private static let persianLineBlockedPrevWords: Set<String> = [
@@ -253,14 +289,42 @@ public enum Stage0StructureGate {
     ]
 
     private static func explicitBoundarySplitPlan(for text: String) -> StructuredUtterancePlan? {
+        if let paragraphPlan = explicitParagraphOrLineSplitPlan(for: text) {
+            return paragraphPlan
+        }
+        return explicitBulletSplitPlan(for: text)
+    }
+
+    private static func explicitParagraphOrLineSplitPlan(for text: String) -> StructuredUtterancePlan? {
         var cueRanges: [Range<String.Index>] = []
         let fullNSRange = NSRange(text.startIndex..., in: text)
 
-        for regex in [englishParagraphRegex, persianParagraphRegex, arabicParagraphRegex] {
-            guard let regex else { continue }
-            let captureIdx = regex.numberOfCaptureGroups >= 1 ? 1 : 0
+        if let regex = englishParagraphRegex {
             for match in regex.matches(in: text, range: fullNSRange) {
-                if let range = Range(match.range(at: captureIdx), in: text) {
+                guard let range = Range(match.range, in: text) else { continue }
+                if !isLiteralLineNPFrame(
+                    in: text,
+                    matchRange: range,
+                    blockedPrev: englishParagraphBlockedPrevWords,
+                    blockedNext: englishParagraphBlockedNextWords
+                ) {
+                    cueRanges.append(extendingOverTrailingSentencePunctuation(range, in: text))
+                }
+            }
+        }
+
+        if let regex = englishSentenceBoundedParagraphRegex {
+            for match in regex.matches(in: text, range: fullNSRange) {
+                if let range = Range(match.range(at: 1), in: text) {
+                    cueRanges.append(range)
+                }
+            }
+        }
+
+        for regex in [persianParagraphRegex, arabicParagraphRegex] {
+            guard let regex else { continue }
+            for match in regex.matches(in: text, range: fullNSRange) {
+                if let range = Range(match.range(at: 1), in: text) {
                     cueRanges.append(range)
                 }
             }
@@ -275,7 +339,7 @@ public enum Stage0StructureGate {
                     blockedPrev: englishNewLineBlockedPrevWords,
                     blockedNext: englishNewLineBlockedNextWords
                 ) {
-                    cueRanges.append(range)
+                    cueRanges.append(extendingOverTrailingSentencePunctuation(range, in: text))
                 }
             }
         }
@@ -333,6 +397,78 @@ public enum Stage0StructureGate {
 
         guard cleanedSegments.count >= 2 else { return nil }
         return StructuredUtterancePlan(kind: .paragraphs, lead: nil, items: cleanedSegments, tail: nil)
+    }
+
+    private static func explicitBulletSplitPlan(for text: String) -> StructuredUtterancePlan? {
+        guard let regex = englishBulletCueRegex else { return nil }
+        let fullNSRange = NSRange(text.startIndex..., in: text)
+        var cueRanges: [Range<String.Index>] = []
+
+        for match in regex.matches(in: text, range: fullNSRange) {
+            guard let range = Range(match.range, in: text) else { continue }
+            if !isLiteralLineNPFrame(
+                in: text,
+                matchRange: range,
+                blockedPrev: englishBulletCueBlockedPrevWords,
+                blockedNext: englishBulletCueBlockedNextWords
+            ) {
+                cueRanges.append(extendingOverTrailingSentencePunctuation(range, in: text))
+            }
+        }
+
+        guard cueRanges.count >= 2 else { return nil }
+
+        let lead = cleanBulletLead(String(text[text.startIndex..<cueRanges[0].lowerBound]))
+        var items: [String] = []
+        for idx in cueRanges.indices {
+            let itemStart = cueRanges[idx].upperBound
+            let itemEnd = idx + 1 < cueRanges.count ? cueRanges[idx + 1].lowerBound : text.endIndex
+            var segment = String(text[itemStart..<itemEnd])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            segment = stripLeadingBoundaryPunctuation(segment)
+            if idx + 1 < cueRanges.count {
+                segment = stripTrailingBoundaryPunctuation(segment)
+            }
+            let finalTrimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !finalTrimmed.isEmpty {
+                items.append(finalTrimmed)
+            }
+        }
+
+        guard items.count >= 2 else { return nil }
+        return StructuredUtterancePlan(kind: .bullet, lead: lead, items: items, tail: nil)
+    }
+
+    private static func extendingOverTrailingSentencePunctuation(
+        _ range: Range<String.Index>,
+        in text: String
+    ) -> Range<String.Index> {
+        let sentenceEndPunctuation: Set<Character> = [".", "!", "?"]
+        guard range.upperBound < text.endIndex,
+              sentenceEndPunctuation.contains(text[range.upperBound])
+        else {
+            return range
+        }
+        let afterPunct = text.index(after: range.upperBound)
+        if afterPunct == text.endIndex || text[afterPunct].isWhitespace || text[afterPunct].isNewline {
+            return range.lowerBound..<afterPunct
+        }
+        return range
+    }
+
+    private static func cleanBulletLead(_ s: String) -> String? {
+        var idx = s.endIndex
+        let stripChars: Set<Character> = [",", ";", "-", "،", "؛"]
+        while idx > s.startIndex {
+            let prev = s.index(before: idx)
+            if stripChars.contains(s[prev]) || s[prev].isWhitespace || s[prev].isNewline {
+                idx = prev
+            } else {
+                break
+            }
+        }
+        let trimmed = String(s[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func isLiteralLineNPFrame(
@@ -427,6 +563,7 @@ public enum Stage0StructureGate {
         "firstly", "secondly", "thirdly",
         "things", "steps", "points", "items", "priorities", "agenda", "options",
         "bullet", "bullets", "bulleted", "numbered", "list",
+        "paragraph", "paragraphs",
         "period", "colon",
     ]
 
@@ -458,11 +595,50 @@ public enum Stage0StructureGate {
         "train", "trains", "proof", "hole", "holes",
     ]
 
+    private static let nonTriggerPrevForBulletPoint: Set<String> = [
+        "a", "an", "the", "this", "that", "one", "another", "some", "any", "no",
+        "good", "great", "valid", "strong", "main", "key", "important",
+        "single", "extra", "every", "each",
+        "my", "your", "his", "her", "its", "our", "their",
+    ]
+
+    private static let nonTriggerPrevForParagraph: Set<String> = [
+        "a", "an", "the", "this", "that", "my", "your", "his", "her", "its",
+        "our", "their", "each", "every", "one", "first", "second", "third",
+        "last", "real", "short", "long", "whole", "entire", "single",
+        "following", "previous", "above", "below", "opening", "closing",
+        "final", "next", "new",
+    ]
+
+    private static let nonTriggerNextForParagraph: Set<String> = [
+        "of", "about", "in", "on", "is", "was", "are", "were", "has", "had",
+        "explains", "describes", "shows", "starts", "ends", "contains",
+    ]
+
+    private static let persianParagraphTrigger = StructureTextTokenizer.normalizeToken("پاراگراف")
+    private static let arabicParagraphTrigger = StructureTextTokenizer.normalizeToken("فقرة")
+
+    private static let nonTriggerPrevForPersianParagraph: Set<String> = Set([
+        "یک", "این", "آن", "هر",
+    ].map(StructureTextTokenizer.normalizeToken))
+
+    private static let nonTriggerNextForPersianParagraph: Set<String> = Set([
+        "درباره", "از", "را",
+    ].map(StructureTextTokenizer.normalizeToken))
+
+    private static let nonTriggerPrevForArabicParagraph: Set<String> = Set([
+        "هذه", "تلك", "كل", "اكتب", "أكتب",
+    ].map(StructureTextTokenizer.normalizeToken))
+
+    private static let nonTriggerNextForArabicParagraph: Set<String> = Set([
+        "عن", "من", "في",
+    ].map(StructureTextTokenizer.normalizeToken))
+
     private static let arabicPersianSmartWordTriggers: Set<String> = Set([
         "اول", "دوم", "سوم", "چهارم",
-        "نکته", "نکات", "بولت", "موارد", "لیست",
+        "نکته", "نکات", "بولت", "موارد", "لیست", "پاراگراف",
         "أولاً", "اولا", "ثانياً", "ثانيا", "ثالثاً", "ثالثا",
-        "ثلاث", "ثلاثة", "نقاط", "نقطة", "بنود", "قائمة",
+        "ثلاث", "ثلاثة", "نقاط", "نقطة", "بنود", "قائمة", "فقرة",
     ].map(StructureTextTokenizer.normalizeToken))
 
     private static let sequentialEnumerationWords: Set<String> = Set([
@@ -532,15 +708,38 @@ public enum Stage0StructureGate {
                 if word == "period", let prev, nonTriggerPrevForPeriod.contains(prev) {
                     continue
                 }
-                if word == "bullet", let next, nonTriggerNextForBullet.contains(next) {
-                    continue
+                if word == "bullet" {
+                    if let next, nonTriggerNextForBullet.contains(next) { continue }
+                    if next == "point", let prev, nonTriggerPrevForBulletPoint.contains(prev) { continue }
+                }
+                if word == "paragraph" || word == "paragraphs" {
+                    if let prev, nonTriggerPrevForParagraph.contains(prev) { continue }
+                    if let next, nonTriggerNextForParagraph.contains(next) { continue }
                 }
                 return true
             }
 
-            if arabicPersianSmartWordTriggers.contains(word)
-                || arabicPersianSmartWordTriggers.contains(token.lowercasedRaw)
-                || (word.hasPrefix("و") && arabicPersianSmartWordTriggers.contains(String(word.dropFirst()))) {
+            let matchedArabicPersianWord: String?
+            if arabicPersianSmartWordTriggers.contains(word) {
+                matchedArabicPersianWord = word
+            } else if arabicPersianSmartWordTriggers.contains(token.lowercasedRaw) {
+                matchedArabicPersianWord = token.lowercasedRaw
+            } else if word.hasPrefix("و"),
+                      arabicPersianSmartWordTriggers.contains(String(word.dropFirst())) {
+                matchedArabicPersianWord = String(word.dropFirst())
+            } else {
+                matchedArabicPersianWord = nil
+            }
+
+            if let matchedWord = matchedArabicPersianWord {
+                if matchedWord == persianParagraphTrigger {
+                    if let prev, nonTriggerPrevForPersianParagraph.contains(prev) { continue }
+                    if let next, nonTriggerNextForPersianParagraph.contains(next) { continue }
+                }
+                if matchedWord == arabicParagraphTrigger {
+                    if let prev, nonTriggerPrevForArabicParagraph.contains(prev) { continue }
+                    if let next, nonTriggerNextForArabicParagraph.contains(next) { continue }
+                }
                 return true
             }
 
@@ -696,6 +895,7 @@ public enum StructureLosslessGuard {
                 || cueDigitIndices.contains(idx)
                 || isExplicitCueSpokenNumber(at: idx, in: rawTokens)
                 || isAnchoredNoCue(at: idx, in: rawTokens, cueDigitIndices: cueDigitIndices)
+                || isAnchoredRealParagraphCue(at: idx, in: rawTokens)
             guard !isCue else { continue }
             nonCueTotal += 1
             if !matchedRawIndices.contains(idx) {
@@ -789,6 +989,21 @@ public enum StructureLosslessGuard {
             return true
         }
         return cueDigitIndices.contains(index + 1)
+    }
+
+    private static func isAnchoredRealParagraphCue(
+        at index: Int,
+        in tokens: [StructureTextTokenizer.Token]
+    ) -> Bool {
+        let token = tokens[index]
+        guard token.normalized == "real",
+              token.startsAtSentenceBoundary,
+              index + 1 < tokens.count
+        else {
+            return false
+        }
+        let nextToken = tokens[index + 1]
+        return nextToken.normalized == "paragraph" && nextToken.hasTrailingCuePunctuation
     }
 }
 
@@ -916,8 +1131,16 @@ enum StructureTextTokenizer {
         let digitSequences: [String]
         let isPureDigits: Bool
         let hasTrailingListDelimiter: Bool
+        let hasTrailingCuePunctuation: Bool
         let startsAtClauseBoundary: Bool
+        let startsAtSentenceBoundary: Bool
         let hasPrecedingOpeningParen: Bool
+    }
+
+    private struct BoundaryBeforeContext {
+        let startsClause: Bool
+        let startsSentence: Bool
+        let hasOpenParen: Bool
     }
 
     private static let tokenRegex = try? NSRegularExpression(
@@ -926,6 +1149,12 @@ enum StructureTextTokenizer {
     )
     private static let clauseBoundaryChars: Set<Character> = [
         "\n", "\r", ".", "!", "?", ",", ";", ":", "،", "؛",
+    ]
+    private static let sentenceBoundaryChars: Set<Character> = [
+        ".", "!", "?",
+    ]
+    private static let cuePunctuationChars: Set<Character> = [
+        ".", "!", "?", ",", ":", ";", "-",
     ]
 
     static func tokenizeWithContext(_ text: String) -> [Token] {
@@ -946,14 +1175,18 @@ enum StructureTextTokenizer {
             }
 
             var hasDelimiter = false
+            var hasCuePunctuation = false
             if range.upperBound < text.endIndex {
                 let nextChar = text[range.upperBound]
                 if nextChar == "." || nextChar == ")" || nextChar == ":" {
                     hasDelimiter = true
                 }
+                if cuePunctuationChars.contains(nextChar) {
+                    hasCuePunctuation = true
+                }
             }
 
-            let (startsBoundary, hasOpenParen) = inspectBoundaryBefore(range.lowerBound, in: text)
+            let boundary = inspectBoundaryBefore(range.lowerBound, in: text)
 
             return Token(
                 lowercasedRaw: lower,
@@ -961,8 +1194,10 @@ enum StructureTextTokenizer {
                 digitSequences: digits,
                 isPureDigits: isPureDigits,
                 hasTrailingListDelimiter: hasDelimiter,
-                startsAtClauseBoundary: startsBoundary,
-                hasPrecedingOpeningParen: hasOpenParen
+                hasTrailingCuePunctuation: hasCuePunctuation,
+                startsAtClauseBoundary: boundary.startsClause,
+                startsAtSentenceBoundary: boundary.startsSentence,
+                hasPrecedingOpeningParen: boundary.hasOpenParen
             )
         }
     }
@@ -970,9 +1205,10 @@ enum StructureTextTokenizer {
     private static func inspectBoundaryBefore(
         _ index: String.Index,
         in text: String
-    ) -> (startsBoundary: Bool, hasOpenParen: Bool) {
+    ) -> BoundaryBeforeContext {
         var cursor = index
         var sawOpenParen = false
+        var sawNewline = false
         while cursor > text.startIndex {
             let prev = text.index(before: cursor)
             let ch = text[prev]
@@ -981,16 +1217,33 @@ enum StructureTextTokenizer {
                 cursor = prev
                 continue
             }
+            if ch.isNewline {
+                sawNewline = true
+                cursor = prev
+                continue
+            }
             if ch == " " || ch == "\t" {
                 cursor = prev
                 continue
             }
             if clauseBoundaryChars.contains(ch) {
-                return (true, sawOpenParen)
+                return BoundaryBeforeContext(
+                    startsClause: true,
+                    startsSentence: sentenceBoundaryChars.contains(ch),
+                    hasOpenParen: sawOpenParen
+                )
             }
-            return (false, sawOpenParen)
+            return BoundaryBeforeContext(
+                startsClause: sawNewline,
+                startsSentence: false,
+                hasOpenParen: sawOpenParen
+            )
         }
-        return (true, sawOpenParen)
+        return BoundaryBeforeContext(
+            startsClause: true,
+            startsSentence: true,
+            hasOpenParen: sawOpenParen
+        )
     }
 
     static func normalizeToken(_ token: String) -> String {
