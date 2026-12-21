@@ -328,6 +328,22 @@ final class StructurePipelineTests: XCTestCase {
                 "Line one is ready. Next line. Line two starts here.",
                 ["Line one is ready.", "Line two starts here."]
             ),
+            (
+                "First sentence. Paragraph. Paragraph. Second sentence.",
+                ["First sentence.", "Second sentence."]
+            ),
+            (
+                "First sentence. Real paragraph. Real paragraph. Second sentence.",
+                ["First sentence.", "Second sentence."]
+            ),
+            (
+                "First sentence. New paragraph! Second sentence.",
+                ["First sentence.", "Second sentence."]
+            ),
+            (
+                "First section. Next line? Second section.",
+                ["First section.", "Second section."]
+            ),
         ]
 
         for sample in directCases {
@@ -382,6 +398,11 @@ final class StructurePipelineTests: XCTestCase {
                 lead: "Here is the plan.",
                 items: ["Fix the parser.", "Add unit tests."]
             ),
+            BulletCase(
+                raw: "Bullet point! Check CI. Bullet point! Merge PR.",
+                lead: nil,
+                items: ["Check CI.", "Merge PR."]
+            ),
         ]
 
         for sample in cases {
@@ -412,6 +433,50 @@ final class StructurePipelineTests: XCTestCase {
             Stage0StructureGate.decide(
                 text: "Bullet point check CI and merge PR.",
                 scenario: "email",
+                mode: .explicit,
+                isPushToTalk: true
+            ),
+            .skip
+        )
+
+        // 2+ bullet markers in literal-NP prose must NOT split in explicit mode
+        let literalMultiBulletCases = [
+            "Read next bullet carefully. Check next bullet twice.",
+            "Bring next item to the table, and leave next item to Sam.",
+            "She made a good bullet point and another bullet point.",
+        ]
+        for sample in literalMultiBulletCases {
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: sample,
+                    scenario: "prose",
+                    mode: .explicit,
+                    isPushToTalk: true
+                ),
+                .skip,
+                "Literal NP prose with 2+ bullet phrases must stay .skip: \(sample)"
+            )
+        }
+
+        // Preserve ".txt" when dot is not followed by whitespace/EOS (e.g. "new line.txt")
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "First part, new line.txt is updated.",
+                scenario: "code_editor",
+                mode: .explicit,
+                isPushToTalk: true
+            ),
+            .explicitSplit(StructuredUtterancePlan(
+                kind: .paragraphs,
+                lead: nil,
+                items: ["First part", ".txt is updated."],
+                tail: nil
+            ))
+        )
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Create a new line.txt file in the repo.",
+                scenario: "code_editor",
                 mode: .explicit,
                 isPushToTalk: true
             ),
@@ -480,7 +545,10 @@ final class StructurePipelineTests: XCTestCase {
             "Add a new line of code.",
             "Take a look at the next line.",
             "She made a good bullet point in the meeting.",
+            "She made a good bullet point and another bullet point.",
             "The next item is already on the schedule for tomorrow.",
+            "یک پاراگراف درباره گربه ها بنویس",
+            "اكتب فقرة عن القطط من فضلك",
         ]
 
         for sample in literalNPCases {
@@ -506,7 +574,8 @@ final class StructurePipelineTests: XCTestCase {
             )
         }
 
-        // Anchored "real" cue guard must still reject dropping content word "real" outside "Real paragraph."
+        // Anchored "real" cue guard must still reject dropping content word "real" outside
+        // a sentence-bounded "Real paragraph." cue frame
         XCTAssertFalse(
             StructureLosslessGuard.verify(
                 raw: "first there is a real problem second fix it",
@@ -515,7 +584,37 @@ final class StructurePipelineTests: XCTestCase {
                     items: ["there is a problem", "fix it"]
                 )
             ),
-            "Dropping content word 'real' outside clause-initial 'real paragraph' must be rejected"
+            "Dropping content word 'real' outside sentence-bounded 'Real paragraph.' must be rejected"
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "first write a real paragraph of text second review it",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["write a paragraph of text", "review it"]
+                )
+            ),
+            "Dropping 'real' inside 'a real paragraph of text' must be rejected"
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "Real paragraph count is three. Next sentence is short.",
+                plan: StructuredUtterancePlan(
+                    kind: .paragraphs,
+                    items: ["paragraph count is three.", "Next sentence is short."]
+                )
+            ),
+            "Dropping 'real' in 'Real paragraph count is three' (no cue punctuation after paragraph) must be rejected"
+        )
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "Wait, real paragraph. Quality matters here.",
+                plan: StructuredUtterancePlan(
+                    kind: .paragraphs,
+                    items: ["Wait,", "Quality matters here."]
+                )
+            ),
+            "Dropping 'real' after comma (not sentence boundary) must be rejected"
         )
     }
 
