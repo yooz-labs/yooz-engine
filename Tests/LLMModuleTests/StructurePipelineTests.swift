@@ -1627,5 +1627,446 @@ final class StructurePipelineTests: XCTestCase {
         XCTAssertEqual(stage1CountAfterReplacements, stage1CountBeforeReplacements)
         XCTAssertEqual(withReplacements.structureKind, "prose")
         XCTAssertEqual(withReplacements.stage1Used, false)
+
+        // 11. Build 88: Quality 4B Smart PTT routes 707EBDE5 to Stage-1 (not Stage-0 bullet regex)
+        //     and falls back to .prose if Stage-1 is rejected by lossless guard.
+        let dogfood707 =
+            "Uh make bullet points. We should be able to be self-sufficient. " +
+            "Next bullet point, we need reliable local models. " +
+            "Next bullet point, ship fast and iterate."
+        let stage1CountBefore707 = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        await qualityStub.setStage1(
+            response: #"{"kind":"bullet","lead":null,"items":["#
+                + #""We should be able to be self-sufficient.","#
+                + #""we need reliable local models.","#
+                + #""ship fast and iterate."],"tail":null}"#
+        )
+        let quality707 = await engine.processWithActiveModel(
+            text: dogfood707,
+            mode: .full,
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        let stage1CountAfter707 = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        XCTAssertEqual(stage1CountAfter707, stage1CountBefore707 + 1)
+        XCTAssertEqual(quality707.structureKind, "bullet")
+        XCTAssertEqual(quality707.structureItemCount, 3)
+        XCTAssertEqual(quality707.stage1Used, true)
+        XCTAssertFalse(quality707.text.lowercased().contains("make bullet points"))
+
+        // If Stage-1 hallucinates / fails guard, Quality 4B falls back to .prose (never Stage-0 bullet regex)
+        await qualityStub.setStage1(
+            response: #"{"kind":"bullet","items":["hallucinated alpha","hallucinated beta"]}"#
+        )
+        let quality707GuardFallback = await engine.processWithActiveModel(
+            text: dogfood707,
+            mode: .full,
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertEqual(quality707GuardFallback.structureKind, "prose")
+        XCTAssertEqual(quality707GuardFallback.stage1Used, true)
+        XCTAssertEqual(quality707GuardFallback.text, dogfood707)
+
+        // 12. Build 88: 6F6D5D0F frozen L0 spoken punctuation runs before Stage-2A on BOTH Quality 4B and Light 0.8B
+        let dogfood6F6 =
+            "We need to move forward faster. Exclamation point. " +
+            "After this step. It is up to us to make money out of our products. Period."
+        let expected6F6 =
+            "We need to move forward faster! " +
+            "After this step. It is up to us to make money out of our products."
+
+        let stage1CountBefore6F6 = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        let quality6F6 = await engine.processWithActiveModel(
+            text: dogfood6F6,
+            mode: .full,
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        let stage1CountAfter6F6 = await qualityStub.generateCalls
+            .filter { $0.adapterId == "nava-structure" }
+            .count
+        XCTAssertEqual(stage1CountAfter6F6, stage1CountBefore6F6, "6F6D5D0F should skip Stage-1 after L0 punct strips Period.")
+        XCTAssertEqual(quality6F6.text, expected6F6)
+        XCTAssertEqual(quality6F6.structureKind, "prose")
+
+        // Terminal scenario and structureMode == "off" skip L0 spoken punctuation
+        let terminal6F6 = await engine.processWithActiveModel(
+            text: dogfood6F6,
+            mode: .full,
+            contextScenario: "terminal",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertEqual(terminal6F6.text, dogfood6F6)
+
+        let off6F6 = await engine.processWithActiveModel(
+            text: dogfood6F6,
+            mode: .full,
+            contextScenario: "prose",
+            structureMode: "off",
+            isPushToTalk: true,
+            enableLegacySpokenPunctuation: false
+        )
+        XCTAssertEqual(off6F6.text, dogfood6F6)
+
+        // Non-empty replacements also bypass L0 spoken punctuation
+        let withReplacements6F6 = await engine.processWithActiveModel(
+            text: "We need to move faster. Exclamation point.",
+            mode: .full,
+            replacements: [(original: "foster", replacement: "faster")],
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertTrue(withReplacements6F6.text.hasSuffix(". Exclamation point."))
+        XCTAssertFalse(withReplacements6F6.text.contains("!"))
+
+        // Light 0.8B: L0 spoken punctuation runs on 6F6D5D0F, and Stage-0 bullet opener fix runs on 707EBDE5
+        _ = try await engine.setActiveModel(.yoozLight, preload: true)
+        let light6F6 = await engine.processWithActiveModel(
+            text: dogfood6F6,
+            mode: .standard,
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertEqual(light6F6.text, expected6F6)
+
+        let light707 = await engine.processWithActiveModel(
+            text: dogfood707,
+            mode: .standard,
+            contextScenario: "prose",
+            structureMode: "smart",
+            isPushToTalk: true
+        )
+        XCTAssertEqual(light707.structureKind, "bullet")
+        XCTAssertEqual(light707.structureItemCount, 3)
+        XCTAssertEqual(light707.stage1Used, false)
+        XCTAssertEqual(
+            light707.text,
+            "- We should be able to be self-sufficient.\n- we need reliable local models.\n- ship fast and iterate."
+        )
+    }
+
+    // MARK: - Build 88 Dogfood Replay & Frozen L0 Spoken Punctuation
+
+    func testBuild88DogfoodReplayAllFiveCases() {
+        // 1. AA9D6B22: Smart PTT + Quality 4B routes mixed/bullet list to Stage-1
+        let dogfoodAA9D6B22 =
+            "First we need to verify the routing. New paragraph. " +
+            "Bullet point check the logs. Next bullet point, run the tests."
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfoodAA9D6B22,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .runStage1Model,
+            "AA9D6B22: Smart PTT + Quality 4B must route mixed paragraph+bullet utterance to Stage-1"
+        )
+
+        // 2. 613E5A1B: Standalone "Paragraph." stays Stage-0 .explicitSplit even with hasNavaStructure: true
+        let dogfood613E5A1B =
+            "We're gonna start with uh one plan and then we will go for the next phase. Paragraph. " +
+            "The plan is to have a notes app."
+        let expected613 = StructuredUtterancePlan(
+            kind: .paragraphs,
+            lead: nil,
+            items: [
+                "We're gonna start with uh one plan and then we will go for the next phase.",
+                "The plan is to have a notes app.",
+            ],
+            tail: nil
+        )
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfood613E5A1B,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .explicitSplit(expected613)
+        )
+        XCTAssertTrue(StructureLosslessGuard.verify(raw: dogfood613E5A1B, plan: expected613))
+
+        // 3. B6F8FE3D: Parakeet near-miss "Real paragraph." stays Stage-0 .explicitSplit with hasNavaStructure: true
+        let dogfoodB6F8FE3D =
+            "At its peak I had four cloud subscriptions. Real paragraph. " +
+            "Then however it is I find it hypocritical and sad."
+        let expectedB6F = StructuredUtterancePlan(
+            kind: .paragraphs,
+            lead: nil,
+            items: [
+                "At its peak I had four cloud subscriptions.",
+                "Then however it is I find it hypocritical and sad.",
+            ],
+            tail: nil
+        )
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfoodB6F8FE3D,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .explicitSplit(expectedB6F)
+        )
+        XCTAssertTrue(StructureLosslessGuard.verify(raw: dogfoodB6F8FE3D, plan: expectedB6F))
+
+        // 4. 707EBDE5: Opening bullet directive + "Next bullet point" cues
+        let dogfood707EBDE5 =
+            "Uh make bullet points. We should be able to be self-sufficient. " +
+            "Next bullet point, we need reliable local models. " +
+            "Next bullet point, ship fast and iterate."
+        let expected707 = StructuredUtterancePlan(
+            kind: .bullet,
+            lead: nil,
+            items: [
+                "We should be able to be self-sufficient.",
+                "we need reliable local models.",
+                "ship fast and iterate.",
+            ],
+            tail: nil
+        )
+        // Smart + PTT + Quality 4B -> Stage-1 (never intercepted by Stage-0 bullet regex)
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfood707EBDE5,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .runStage1Model
+        )
+        // Explicit mode -> Stage-0 .explicitSplit with 3 items and lead: nil
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfood707EBDE5,
+                scenario: "prose",
+                mode: .explicit,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .explicitSplit(expected707)
+        )
+        // Light 0.8B (hasNavaStructure: false) -> Stage-0 .explicitSplit with 3 items and lead: nil
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: dogfood707EBDE5,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: false
+            ),
+            .explicitSplit(expected707)
+        )
+        XCTAssertTrue(StructureLosslessGuard.verify(raw: dogfood707EBDE5, plan: expected707))
+
+        // Additional opener-directive variants for Explicit Only / Light 0.8B
+        let openerVariants: [(raw: String, items: [String])] = [
+            (
+                "Make bullet points: check CI. Next bullet point, merge PR.",
+                ["check CI.", "merge PR."]
+            ),
+            (
+                "Please make bullet points. Check CI. Next bullet point, merge PR.",
+                ["Check CI.", "merge PR."]
+            ),
+            (
+                "Insert bullet points. Fix the parser. Next bullet point, add tests.",
+                ["Fix the parser.", "add tests."]
+            ),
+            (
+                "Make a bullet list. Buy milk. Next bullet, call Bob.",
+                ["Buy milk.", "call Bob."]
+            ),
+            (
+                "Make bullet points: bullet point check CI. Bullet point merge PR.",
+                ["check CI.", "merge PR."]
+            ),
+        ]
+        for variant in openerVariants {
+            let expected = StructuredUtterancePlan(kind: .bullet, lead: nil, items: variant.items, tail: nil)
+            XCTAssertEqual(
+                Stage0StructureGate.decide(
+                    text: variant.raw,
+                    scenario: "email",
+                    mode: .explicit,
+                    isPushToTalk: false,
+                    hasNavaStructure: false
+                ),
+                .explicitSplit(expected),
+                "Expected opener directive stripped with lead: nil for: \(variant.raw)"
+            )
+            XCTAssertTrue(
+                StructureLosslessGuard.verify(raw: variant.raw, plan: expected),
+                "Lossless guard must pass for opener variant: \(variant.raw)"
+            )
+        }
+
+        // Mixed paragraph + singular "Next item" routes straight to Stage-1 in Smart+4B (never .skip)
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Summary goes here. New paragraph. Next item, ship the fix.",
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .runStage1Model
+        )
+
+        // Mid-clause "Add bullets to the slide deck." must NOT strip "Add bullets " as an opening directive
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: "Add bullets to the slide deck. Next bullet point, keep them short.",
+                scenario: "prose",
+                mode: .explicit,
+                isPushToTalk: true,
+                hasNavaStructure: false
+            ),
+            .skip
+        )
+
+        // Mid-sentence verb drop must FAIL StructureLosslessGuard.verify
+        XCTAssertFalse(
+            StructureLosslessGuard.verify(
+                raw: "First we must use bullet trains. Second never add bullets here.",
+                plan: StructuredUtterancePlan(
+                    kind: .bullet,
+                    items: ["we must bullet trains.", "never bullets here."]
+                )
+            ),
+            "Dropping mid-sentence 'use'/'add' before 'bullet'/'bullets' must fail lossless guard"
+        )
+
+        // 5. 6F6D5D0F: Standalone spoken punctuation rule
+        let dogfood6F6D5D0F =
+            "We need to move forward faster. Exclamation point. " +
+            "After this step. It is up to us to make money out of our products. Period."
+        let expected6F6 =
+            "We need to move forward faster! " +
+            "After this step. It is up to us to make money out of our products."
+        let applied6F6 = StandaloneSpokenPunctuation.apply(to: dogfood6F6D5D0F, scenario: "prose")
+        XCTAssertEqual(applied6F6, expected6F6)
+        XCTAssertEqual(
+            Stage0StructureGate.decide(
+                text: applied6F6,
+                scenario: "prose",
+                mode: .smart,
+                isPushToTalk: true,
+                hasNavaStructure: true
+            ),
+            .skip,
+            "After L0 punctuation strips standalone Period., 6F6D5D0F should skip Stage-1"
+        )
+    }
+
+    func testStandaloneSpokenPunctuationPositiveAndHardNegatives() {
+        // Positive cases
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "We shipped it. Exclamation mark. Ready for users.",
+                scenario: "prose"
+            ),
+            "We shipped it! Ready for users."
+        )
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "We shipped it! Exclamation point. Ready for users.",
+                scenario: "prose"
+            ),
+            "We shipped it! Ready for users."
+        )
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "Did the build pass. Question mark. Let me know.",
+                scenario: "email"
+            ),
+            "Did the build pass? Let me know."
+        )
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "Did the build pass? Question mark.",
+                scenario: "email"
+            ),
+            "Did the build pass?"
+        )
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "Ship it today. exclamation point. Done. period.",
+                scenario: "prose"
+            ),
+            "Ship it today! Done."
+        )
+        XCTAssertEqual(
+            StandaloneSpokenPunctuation.apply(
+                to: "Final answer. Period. Period.",
+                scenario: "prose"
+            ),
+            "Final answer."
+        )
+
+        // >= 20 literal hard-negative sentences: MUST remain 100% unchanged
+        let hardNegatives: [(text: String, scenario: String)] = [
+            ("There is a grace period of thirty days before billing starts.", "prose"),
+            ("The time period for the audit is two weeks.", "prose"),
+            ("During the pay period we tracked every hour.", "prose"),
+            ("Your trial period ends on Friday.", "prose"),
+            ("We have a waiting period before deployment.", "prose"),
+            ("This is a period of growth for the entire team.", "prose"),
+            ("Please add an exclamation point to the headline.", "prose"),
+            ("Remove the question mark from the subtitle.", "prose"),
+            ("Can you add a question mark at the end of that sentence?", "prose"),
+            ("There is a question mark on the screen right now.", "prose"),
+            ("This is a real exclamation mark.", "prose"),
+            ("Use an exclamation mark here instead of a comma.", "prose"),
+            ("Exclamation point. That is how it starts.", "prose"),
+            ("Question mark. That is the literal symbol name.", "prose"),
+            ("Period. At the very beginning of the utterance.", "prose"),
+            ("She ended the sentence with a period.", "prose"),
+            ("The grace period. It starts next Monday.", "prose"),
+            ("The time period. It covers Q1 through Q3.", "prose"),
+            ("The renaissance period. It changed European art.", "prose"),
+            ("Check period.txt before merging the PR.", "code_editor"),
+            ("We need to move faster, exclamation point. Next step.", "prose"),
+            ("He asked about a question mark in the UI.", "prose"),
+            ("There is no exclamation point in the string.", "code_editor"),
+            ("Wait... Exclamation point.", "prose"),
+            ("First sentence.\n\nExclamation point.", "prose"),
+            ("First sentence.\r\n\r\nQuestion mark.", "prose"),
+            (
+                "We need to move forward faster. Exclamation point. Done. Period.",
+                "terminal"
+            ),
+            (
+                "We need to move forward faster. Exclamation point. Done. Period.",
+                "  TERMINAL  "
+            ),
+        ]
+
+        XCTAssertGreaterThanOrEqual(hardNegatives.count, 20)
+        for sample in hardNegatives {
+            XCTAssertEqual(
+                StandaloneSpokenPunctuation.apply(to: sample.text, scenario: sample.scenario),
+                sample.text,
+                "Hard-negative must remain 100% unchanged (\(sample.scenario)): \(sample.text)"
+            )
+        }
     }
 }
