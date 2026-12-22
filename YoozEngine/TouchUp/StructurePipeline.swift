@@ -101,7 +101,7 @@ public enum StructurePipeline {
     /// strings to `nil`, and rejects non-prose plans with fewer than two
     /// non-empty items.
     public static func parseStructuredPlan(_ raw: String) -> StructuredUtterancePlan? {
-        let stripped = stripOptionalCodeFence(raw)
+        let stripped = stripMarkdownFence(raw, requireClosingAtEnd: true)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard stripped.hasPrefix("{"), stripped.hasSuffix("}"),
               let data = stripped.data(using: .utf8),
@@ -135,22 +135,6 @@ public enum StructurePipeline {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private static func stripOptionalCodeFence(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("```"),
-              trimmed.hasSuffix("```"),
-              let firstNewline = trimmed.firstIndex(of: "\n")
-        else {
-            return text
-        }
-        let afterOpen = trimmed.index(after: firstNewline)
-        let beforeClose = trimmed.index(trimmed.endIndex, offsetBy: -3)
-        guard beforeClose > afterOpen else {
-            return text
-        }
-        return String(trimmed[afterOpen..<beforeClose])
     }
 }
 

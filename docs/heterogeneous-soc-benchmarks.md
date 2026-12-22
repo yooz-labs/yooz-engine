@@ -82,7 +82,7 @@ Measured on `Device(gpu, 0)` across `GenerateParameters.prefillStepSize` ∈ `{2
 
 ## 3. `<= 1h` Qwen3.5-0.8B Core ML `MLState` Desk & Minimal Op-Lowering Check
 
-**Script:** [scripts/spike_ane_light_08b.py](../scripts/spike_ane_light_08b.py) (`coremltools==9.0`, `torch==2.7.0`, `safetensors==0.8.0`, Python `3.12.16`, runtime `2.463 s`, strictly within the `3600 s` cap with zero custom MIL surgery loops).
+**Script:** `scripts/spike_ane_light_08b.py` (archived at `43366d8`; `coremltools==9.0`, `torch==2.7.0`, `safetensors==0.8.0`, Python `3.12.16`, runtime `2.463 s`, strictly within the `3600 s` cap with zero custom MIL surgery loops).
 
 ### 3.1 `Yooz-Light-v3-Qwen3.5-0.8B` Architecture & Weight Inspection
 

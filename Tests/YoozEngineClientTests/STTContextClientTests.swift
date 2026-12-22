@@ -39,13 +39,13 @@ final class STTContextClientTests: XCTestCase {
         XCTAssertThrowsError(
             try binder.bind(STTContext(hotwords: ["ZombieHotword"], domainHint: "secret", sessionGeneration: 1))
         ) { error in
-            guard case YoozEngineError.serverError(let status, let code, let message) = error else {
+            guard let bindError = error as? STTStreamContextBindError else {
                 return XCTFail("Expected 409 stale_session_generation, got \(error)")
             }
-            XCTAssertEqual(status, 409)
-            XCTAssertEqual(code, "stale_session_generation")
-            XCTAssertFalse(message.contains("ZombieHotword"))
-            XCTAssertFalse(message.contains("secret"))
+            XCTAssertEqual(bindError.statusCode, 409)
+            XCTAssertEqual(bindError.code, "stale_session_generation")
+            XCTAssertFalse(bindError.message.contains("ZombieHotword"))
+            XCTAssertFalse(bindError.message.contains("secret"))
         }
         XCTAssertNil(binder.boundContext, "Rejected stale bind must leave cleared context nil")
 
@@ -63,13 +63,13 @@ final class STTContextClientTests: XCTestCase {
             STTContext(hotwords: ["UnversionedHotword"], sessionGeneration: nil),
         ] {
             XCTAssertThrowsError(try binder.bind(rejected)) { error in
-                guard case YoozEngineError.serverError(let status, let code, let message) = error else {
+                guard let bindError = error as? STTStreamContextBindError else {
                     return XCTFail("Expected 409 stale_session_generation, got \(error)")
                 }
-                XCTAssertEqual(status, 409)
-                XCTAssertEqual(code, "stale_session_generation")
+                XCTAssertEqual(bindError.statusCode, 409)
+                XCTAssertEqual(bindError.code, "stale_session_generation")
                 for word in rejected.hotwords ?? [] {
-                    XCTAssertFalse(message.contains(word))
+                    XCTAssertFalse(bindError.message.contains(word))
                 }
             }
             XCTAssertEqual(binder.boundContext, gen2, "Rejected bind must not overwrite active session context")
@@ -669,7 +669,15 @@ private final class ContextAwareCannedSession: STTStreamSession, @unchecked Send
 
     func resetSession(context: STTContext?) async throws {
         try lock.withLock {
-            try binder.bind(context)
+            do {
+                try binder.bind(context)
+            } catch let bindError as STTStreamContextBindError {
+                throw YoozEngineError.serverError(
+                    statusCode: bindError.statusCode,
+                    code: bindError.code,
+                    message: bindError.message
+                )
+            }
             channel.advanceRecording()
         }
     }

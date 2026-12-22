@@ -4,6 +4,11 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import Foundation
+import os
+
+private let waitQueryLogger = Logger(
+    subsystem: "live.yooz.engine", category: "load-endpoints"
+)
 
 // The typed endpoint table (engine#225 Phase B).
 //
@@ -76,6 +81,12 @@ public struct WireRequest: Sendable {
         self.pathParameters = pathParameters
         self.query = query
     }
+
+    /// Whether the request carries a truthy `?wait` query flag (`?wait`,
+    /// `?wait=true`, `?wait=1`, `?wait=yes`, case-insensitive).
+    public var waitQueryFlag: Bool {
+        EndpointTable.parseWaitQuery(query)
+    }
 }
 
 /// Wire-level response from a table handler: an HTTP status plus a JSON body
@@ -98,6 +109,18 @@ public struct WireResponse: Sendable {
     }
 
     public static let noContent = WireResponse(status: 204)
+
+    /// HTTP 501 response for routes whose backing module is not bundled in the
+    /// active build variant (`ModuleNotBundledResponse`).
+    public static func moduleNotBundled(_ module: String) throws -> WireResponse {
+        try json(
+            ModuleNotBundledResponse(
+                module: module,
+                buildVariant: BuildVariant.current.rawValue
+            ),
+            status: 501
+        )
+    }
 }
 
 /// Typed wire error thrown by table handlers. The loopback adapter renders
@@ -187,6 +210,48 @@ public struct EndpointTable: Sendable {
         } catch {
             fatalError("endpoint table construction failed: \(error)")
         }
+    }
+
+    /// Build 501 `module_not_bundled` endpoints for specs whose backing module
+    /// is omitted from the current build variant (e.g. Lite / LLM-only).
+    public static func moduleNotBundledEndpoints(
+        _ specs: [EndpointSpec],
+        module: String
+    ) -> [Endpoint] {
+        specs.map { spec in
+            Endpoint(spec) { _ in
+                try WireResponse.moduleNotBundled(module)
+            }
+        }
+    }
+
+    /// Parse the `?wait` query parameter honored by load endpoints
+    /// (`/v1/stt/load`, `/v1/llm/preload`). Accepts bare `wait`, `true`, `1`,
+    /// or `yes` (case-insensitive) as true; `false`, `0`, `no`, or empty as
+    /// false; logs a warning and returns false for unrecognized values.
+    public static func parseWaitQuery(_ query: String?) -> Bool {
+        guard let query, !query.isEmpty else { return false }
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard kv.first == "wait" else { continue }
+            if kv.count == 1 { return true }
+            let value = String(kv[1]).lowercased()
+            switch value {
+            case "true", "1", "yes":
+                return true
+            case "false", "0", "no", "":
+                return false
+            default:
+                waitQueryLogger.warning(
+                    """
+                    Unrecognized ?wait query value: "\(value, privacy: .public)". Treating as ?wait=false (fire-and-forget); \
+                    use 'true'/'1'/'yes' for blocking semantics.
+                    """
+                )
+                return false
+            }
+        }
+        return false
     }
 
     /// - Throws: `DuplicateEndpointError` when two endpoints share a

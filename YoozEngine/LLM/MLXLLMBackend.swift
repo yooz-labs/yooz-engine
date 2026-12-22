@@ -382,68 +382,30 @@ actor MLXLLMBackend: LLMBackend {
         hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory,
         validator: ([URL]) -> URL?
     ) -> URL? {
-        guard let repoDirName = ModelCacheDescriptor.hubRepoDirName(forHuggingFaceID: id) else {
-            return nil
-        }
-        let repoRoot = hubCacheDirectory.appendingPathComponent(repoDirName)
-        let snapshotsRoot = repoRoot.appendingPathComponent("snapshots")
-        let refsMain = repoRoot.appendingPathComponent("refs").appendingPathComponent("main")
-        var candidates: [URL] = []
-        if let mainHash = try? String(contentsOf: refsMain, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !mainHash.isEmpty {
-            candidates.append(snapshotsRoot.appendingPathComponent(mainHash))
-        }
-        if let entries = try? FileManager.default.contentsOfDirectory(
-            at: snapshotsRoot, includingPropertiesForKeys: nil
-        ) {
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !candidates.contains(entry) {
-                candidates.append(entry)
-            }
-        }
-        return validator(candidates)
+        HubSnapshotProbe.cachedSnapshotDirectory(
+            forHuggingFaceID: id,
+            hubCacheDirectory: hubCacheDirectory,
+            validator: validator
+        )
     }
 
-    static func isAdapterBundled(_ entry: LLMAdapterCatalogEntry) -> Bool {
-        var candidates: [URL] = [
-            EngineConfig.modelsDirectory.appendingPathComponent("adapters").appendingPathComponent(entry.id),
-            EngineConfig.modelsDirectory.appendingPathComponent(entry.id),
-        ]
-        if let resourcePath = Bundle.main.resourcePath {
-            let resourceDir = URL(fileURLWithPath: resourcePath)
-            candidates.append(
-                resourceDir.appendingPathComponent("Models/adapters").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent("adapters").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent("Models").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent(entry.id)
-            )
-        }
-        candidates += hostAppResourceCandidates(forNestedServiceAt: Bundle.main.bundleURL, id: entry.id)
-        return firstAdapterDirectory(in: candidates) != nil
-    }
-
-    static func cachedAdapterDirectory(
+    private static func adapterCandidateDirectories(
         for entry: LLMAdapterCatalogEntry,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> URL? {
+        environment: [String: String]? = nil
+    ) -> [URL] {
         var candidates: [URL] = []
-        let overrideEnvKey: String? = switch entry.id {
-        case "nava-touchup": EngineConfig.navaTouchUpAdapterDirEnvVar
-        case "nava-structure": EngineConfig.navaStructureAdapterDirEnvVar
-        default: nil
-        }
-        if let overrideEnvKey,
-           let rawOverride = environment[overrideEnvKey]?
-               .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawOverride.isEmpty {
-            candidates.append(URL(fileURLWithPath: (rawOverride as NSString).expandingTildeInPath))
+        if let environment {
+            let overrideEnvKey: String? = switch entry.id {
+            case "nava-touchup": EngineConfig.navaTouchUpAdapterDirEnvVar
+            case "nava-structure": EngineConfig.navaStructureAdapterDirEnvVar
+            default: nil
+            }
+            if let overrideEnvKey,
+               let rawOverride = environment[overrideEnvKey]?
+                   .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawOverride.isEmpty {
+                candidates.append(URL(fileURLWithPath: (rawOverride as NSString).expandingTildeInPath))
+            }
         }
         candidates.append(
             EngineConfig.modelsDirectory.appendingPathComponent("adapters").appendingPathComponent(entry.id)
@@ -467,6 +429,19 @@ actor MLXLLMBackend: LLMBackend {
             )
         }
         candidates += hostAppResourceCandidates(forNestedServiceAt: Bundle.main.bundleURL, id: entry.id)
+        return candidates
+    }
+
+    static func isAdapterBundled(_ entry: LLMAdapterCatalogEntry) -> Bool {
+        firstAdapterDirectory(in: adapterCandidateDirectories(for: entry)) != nil
+    }
+
+    static func cachedAdapterDirectory(
+        for entry: LLMAdapterCatalogEntry,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) -> URL? {
+        let candidates = adapterCandidateDirectories(for: entry, environment: environment)
         if let direct = firstAdapterDirectory(in: candidates) {
             return direct
         }
@@ -881,28 +856,11 @@ actor MLXLLMBackend: LLMBackend {
         if let sharedPlan = resolvedQualitySharedPlan {
             let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
             try Task.checkCancellation()
-            try loraRegistry.registerAdapter(
-                id: "nava-touchup",
-                directory: touchUpDir,
-                foldScale: true
-            )
-            try await loadedContainer.perform { context in
-                try self.loraRegistry.bindAll(to: context.model)
-                try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-            }
+            var structureDir: URL?
             if let structureSource = sharedPlan.structure {
                 do {
-                    let structureDir = try await Self.resolveAdapterDirectory(structureSource)
+                    structureDir = try await Self.resolveAdapterDirectory(structureSource)
                     try Task.checkCancellation()
-                    try loraRegistry.registerAdapter(
-                        id: "nava-structure",
-                        directory: structureDir,
-                        foldScale: true
-                    )
-                    try await loadedContainer.perform { context in
-                        try self.loraRegistry.bindAll(to: context.model)
-                        try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                    }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -910,6 +868,15 @@ actor MLXLLMBackend: LLMBackend {
                         "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
                     )
                 }
+            }
+            let resolvedStructureDir = structureDir
+            try await loadedContainer.perform { context in
+                try Self.bindSharedQualityAdapters(
+                    registry: self.loraRegistry,
+                    to: context.model,
+                    touchUpDir: touchUpDir,
+                    structureDir: resolvedStructureDir
+                )
             }
         } else if modelType == .yoozQuality {
             for id in loraRegistry.registeredAdapterIDs {
@@ -922,6 +889,57 @@ actor MLXLLMBackend: LLMBackend {
         }
 
         return loadedContainer
+    }
+
+    /// Register `nava-touchup` and optional `nava-structure`, bind all adapters
+    /// in a single `bindAll` pass, and activate `nava-touchup`. If binding fails
+    /// when optional `nava-structure` was registered, `LoRAAdapterRegistry.bindAll`
+    /// rolls back ALL pending registrations (including `nava-touchup`), so the
+    /// fallback unregisters `nava-structure`, re-registers `nava-touchup`, and
+    /// retries binding + activation with `nava-touchup` alone.
+    static func bindSharedQualityAdapters(
+        registry: LoRAAdapterRegistry,
+        to model: LanguageModel,
+        touchUpDir: URL,
+        structureDir: URL?
+    ) throws {
+        try registry.registerAdapter(
+            id: "nava-touchup",
+            directory: touchUpDir,
+            foldScale: true
+        )
+        var registeredStructure = false
+        if let structureDir {
+            do {
+                try registry.registerAdapter(
+                    id: "nava-structure",
+                    directory: structureDir,
+                    foldScale: true
+                )
+                registeredStructure = true
+            } catch {
+                logger.warning(
+                    "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
+                )
+            }
+        }
+        do {
+            try registry.bindAll(to: model)
+            try registry.activate(adapterId: "nava-touchup", on: model)
+        } catch {
+            guard registeredStructure else { throw error }
+            logger.warning(
+                "Optional nava-structure adapter failed to bind (continuing with nava-touchup only): \(error.localizedDescription)"
+            )
+            _ = try? registry.unregisterAdapter(id: "nava-structure")
+            try registry.registerAdapter(
+                id: "nava-touchup",
+                directory: touchUpDir,
+                foldScale: true
+            )
+            try registry.bindAll(to: model)
+            try registry.activate(adapterId: "nava-touchup", on: model)
+        }
     }
     #endif
 
@@ -2058,12 +2076,5 @@ extension MLXLLMBackend: SessionResettable {
             promptKVCache.removeUnverified()
         }
         #endif
-    }
-}
-
-private extension Duration {
-    var millisecondsDouble: Double {
-        Double(components.seconds) * 1000.0
-            + Double(components.attoseconds) / 1_000_000_000_000_000.0
     }
 }

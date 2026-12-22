@@ -871,6 +871,58 @@ final class LoRAAdapterAndHotKVLRUUnitTests: XCTestCase {
         }
     }
 
+    func testBindSharedQualityAdaptersRollsBackBadOptionalStructureAndPreservesTouchUp() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let onesA = MLXArray.ones([4, 2], dtype: .bfloat16)
+            let onesB = MLXArray.ones([2, 4], dtype: .bfloat16)
+            let twosB = MLXArray.full([2, 4], values: MLXArray(Float(2.0)).asType(.bfloat16))
+
+            let validTouchUpDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.0.proj_a": (onesA, onesB),
+                "layers.1.proj_b": (onesA, onesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: validTouchUpDir) }
+
+            let validStructureDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.1.proj_b": (onesA, twosB),
+            ])
+            defer { try? FileManager.default.removeItem(at: validStructureDir) }
+
+            let badShapeStructureDir = try writeRealCPUSafetensorsAdapterDir(weights: [
+                "layers.1.proj_b": (MLXArray.ones([9, 2], dtype: .bfloat16), onesB),
+            ])
+            defer { try? FileManager.default.removeItem(at: badShapeStructureDir) }
+
+            // 1. Optional nava-structure fails bindAll -> bindAll's pendingRollback wipes both
+            //    pending adapters; fallback re-registers nava-touchup and activates it cleanly.
+            let fallbackModel = TinyLoRAModel()
+            let fallbackRegistry = LoRAAdapterRegistry()
+            try MLXLLMBackend.bindSharedQualityAdapters(
+                registry: fallbackRegistry,
+                to: fallbackModel,
+                touchUpDir: validTouchUpDir,
+                structureDir: badShapeStructureDir
+            )
+            XCTAssertEqual(fallbackRegistry.registeredAdapterIDs, ["nava-touchup"])
+            XCTAssertEqual(fallbackRegistry.currentActiveAdapterID, "nava-touchup")
+
+            // 2. Both valid -> single bindAll binds both and activates nava-touchup.
+            let happyModel = TinyLoRAModel()
+            let happyRegistry = LoRAAdapterRegistry()
+            try MLXLLMBackend.bindSharedQualityAdapters(
+                registry: happyRegistry,
+                to: happyModel,
+                touchUpDir: validTouchUpDir,
+                structureDir: validStructureDir
+            )
+            XCTAssertEqual(
+                Set(happyRegistry.registeredAdapterIDs),
+                Set(["nava-touchup", "nava-structure"])
+            )
+            XCTAssertEqual(happyRegistry.currentActiveAdapterID, "nava-touchup")
+        }
+    }
+
     func testRealNavaTouchUpAdapterManifestOnDiskIfPresent() throws {
         let adapterDir = URL(fileURLWithPath: "/Volumes/S1/yooz/research/issue-24/results/finetune/kd-quality/adapters")
         let safetensorsPath = adapterDir.appendingPathComponent("adapters.safetensors").path

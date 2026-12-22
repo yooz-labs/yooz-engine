@@ -98,25 +98,48 @@ public enum TouchUpProcessor {
         "number_5": (["number five"], "\n5. "),
     ]
 
+    /// Precompiled regex tables for `detectCommands` and `applyCommands` so
+    /// voice-command matching never recompiles ~40 `NSRegularExpression`
+    /// instances per utterance.
+    private static let compiledDetectRegexes: [String: [NSRegularExpression]] = {
+        var table: [String: [NSRegularExpression]] = [:]
+        for (cmdId, cmdInfo) in voiceCommands {
+            table[cmdId] = cmdInfo.patterns.compactMap { pattern in
+                let escaped = NSRegularExpression.escapedPattern(for: pattern)
+                return try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: .caseInsensitive)
+            }
+        }
+        return table
+    }()
+
+    private static let compiledApplyRegexes: [String: (regexes: [NSRegularExpression], replacement: String)] = {
+        var table: [String: (regexes: [NSRegularExpression], replacement: String)] = [:]
+        for (cmdId, cmdInfo) in voiceCommands {
+            let regexes = cmdInfo.patterns.compactMap { pattern in
+                let escaped = NSRegularExpression.escapedPattern(for: pattern)
+                return try? NSRegularExpression(pattern: "\\s*\\b\(escaped)\\b\\s*", options: .caseInsensitive)
+            }
+            table[cmdId] = (regexes: regexes, replacement: cmdInfo.replacement)
+        }
+        return table
+    }()
+
+    private static let horizontalWhitespaceRegex = try? NSRegularExpression(pattern: "[ \\t]+", options: [])
+    private static let leadingSpaceAfterNewlineRegex = try? NSRegularExpression(pattern: "\n +", options: [])
+    private static let trailingSpaceBeforeNewlineRegex = try? NSRegularExpression(pattern: " +\n", options: [])
+    private static let sentenceCapitalizationRegex = try? NSRegularExpression(
+        pattern: "([.!?]\\s+)([a-z])", options: []
+    )
+
     /// Detect which voice commands are present in text.
     static func detectCommands(in text: String) -> [String] {
         var found: [String] = []
         let textLower = text.lowercased()
+        let fullRange = NSRange(textLower.startIndex..., in: textLower)
 
-        for (cmdId, cmdInfo) in voiceCommands {
-            for pattern in cmdInfo.patterns {
-                let escapedPattern = NSRegularExpression.escapedPattern(for: pattern)
-                let regex = try? NSRegularExpression(
-                    pattern: "\\b\(escapedPattern)\\b",
-                    options: .caseInsensitive
-                )
-                if let regex,
-                   regex.firstMatch(in: textLower, range: NSRange(textLower.startIndex..., in: textLower)) != nil
-                {
-                    found.append(cmdId)
-                    break
-                }
-            }
+        for (cmdId, regexes) in compiledDetectRegexes
+        where regexes.contains(where: { $0.firstMatch(in: textLower, range: fullRange) != nil }) {
+            found.append(cmdId)
         }
 
         return found
@@ -128,38 +151,43 @@ public enum TouchUpProcessor {
         let commandsToApply = commands ?? Array(voiceCommands.keys)
 
         for cmdId in commandsToApply {
-            guard let cmdInfo = voiceCommands[cmdId] else { continue }
+            guard let compiled = compiledApplyRegexes[cmdId] else { continue }
 
-            for pattern in cmdInfo.patterns {
-                let escapedPattern = NSRegularExpression.escapedPattern(for: pattern)
-                if let regex = try? NSRegularExpression(
-                    pattern: "\\s*\\b\(escapedPattern)\\b\\s*",
-                    options: .caseInsensitive
-                ) {
-                    result = regex.stringByReplacingMatches(
-                        in: result,
-                        range: NSRange(result.startIndex..., in: result),
-                        withTemplate: cmdInfo.replacement
-                    )
-                }
+            for regex in compiled.regexes {
+                result = regex.stringByReplacingMatches(
+                    in: result,
+                    range: NSRange(result.startIndex..., in: result),
+                    withTemplate: compiled.replacement
+                )
             }
         }
 
         // Clean up whitespace
-        result = result.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
-        result = result.replacingOccurrences(of: "\n +", with: "\n", options: .regularExpression)
-        result = result.replacingOccurrences(of: " +\n", with: "\n", options: .regularExpression)
+        if let regex = horizontalWhitespaceRegex {
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result), withTemplate: " "
+            )
+        }
+        if let regex = leadingSpaceAfterNewlineRegex {
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "\n"
+            )
+        }
+        if let regex = trailingSpaceBeforeNewlineRegex {
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "\n"
+            )
+        }
         result = result.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Capitalize after sentence-ending punctuation
-        if let regex = try? NSRegularExpression(pattern: "([.!?]\\s+)([a-z])", options: []) {
+        if let regex = sentenceCapitalizationRegex {
             var mutableResult = result
             let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
             // Process in reverse to avoid index shifting
             for match in matches.reversed() {
                 if let range = Range(match.range(at: 2), in: mutableResult),
-                   let fullRange = Range(match.range, in: mutableResult)
-                {
+                   let fullRange = Range(match.range, in: mutableResult) {
                     let char = String(mutableResult[range]).uppercased()
                     let punctuation = String(mutableResult[Range(match.range(at: 1), in: mutableResult)!])
                     mutableResult.replaceSubrange(fullRange, with: punctuation + char)
@@ -310,17 +338,15 @@ public enum TouchUpProcessor {
 
                 // Apply revert decisions
                 var finalText = resultText
-                for (replacement, keep) in zip(replacements, keepDecisions) {
-                    if !keep {
-                        // Revert this replacement
-                        finalText = finalText.replacingOccurrences(
-                            of: replacement.replacement,
-                            with: replacement.original,
-                            options: [],
-                            range: finalText.range(of: replacement.replacement)
-                        )
-                        logger.debug("Reverted: '\(replacement.replacement)' -> '\(replacement.original)'")
-                    }
+                for (replacement, keep) in zip(replacements, keepDecisions) where !keep {
+                    // Revert this replacement
+                    finalText = finalText.replacingOccurrences(
+                        of: replacement.replacement,
+                        with: replacement.original,
+                        options: [],
+                        range: finalText.range(of: replacement.replacement)
+                    )
+                    logger.debug("Reverted: '\(replacement.replacement)' -> '\(replacement.original)'")
                 }
 
                 let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000

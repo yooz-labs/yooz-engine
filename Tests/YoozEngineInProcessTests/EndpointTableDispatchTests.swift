@@ -7,6 +7,7 @@ import EngineCore
 import XCTest
 import YoozEngineClient
 @testable import LLMModule
+@testable import STTModule
 @testable import YoozEngineInProcess
 
 /// Behavioral pins for table-dispatched routes through `InProcessTransport`
@@ -258,5 +259,69 @@ final class EndpointTableDispatchTests: XCTestCase {
 
         let endBody = try await transport.post("/v1/session/end", body: Data())
         XCTAssertTrue(endBody.isEmpty, "204-equivalent must surface as empty Data")
+    }
+
+    // MARK: - STT Apple-only languages & mapSTTError fallback codes
+
+    func testSTTLoadAppleSTTAllowsAppleOnlyLanguages() async throws {
+        // Ensure apple_stt is registered in ModuleRegistry.
+        let transport = try await makeTransport()
+        _ = transport
+
+        let previousBackend = YoozSTTEngine.shared.currentBackend
+        await YoozSTTEngine.shared.setBackend(.appleSTT)
+        defer {
+            Task { await YoozSTTEngine.shared.setBackend(previousBackend) }
+        }
+
+        actor LoadedLanguagesRecorder {
+            private(set) var languages: [String] = []
+            func record(_ code: String) { languages.append(code) }
+        }
+        let recorder = LoadedLanguagesRecorder()
+
+        let mockAppleBridge = AppleSTTBridge(
+            status: {
+                let last = await recorder.languages.last
+                return STTStatus(
+                    loaded: true, language: last, streaming: false,
+                    progress: nil, state: .ready, lastError: nil
+                )
+            },
+            load: { code in
+                await recorder.record(code)
+            },
+            batch: { _, code, _, _ in
+                TranscriptionResult(text: "", finalized: "", draft: "", language: code)
+            }
+        )
+        let table = EndpointTable.trusted(STTEndpoints.endpoints(appleSTT: mockAppleBridge))
+        let match = try XCTUnwrap(table.match(method: .post, path: "/v1/stt/load"))
+
+        for code in ["ja", "zh"] {
+            let body = try JSONEncoder().encode(STTLoadRequest(language: code, allowFetch: false))
+            let response = try await match.endpoint.handler(WireRequest(body: body, query: "wait=true"))
+            XCTAssertEqual(response.status, 200)
+            let status = try JSONDecoder().decode(STTStatus.self, from: response.body)
+            XCTAssertTrue(status.loaded)
+            XCTAssertEqual(status.language, code)
+        }
+        let recorded = await recorder.languages
+        XCTAssertEqual(recorded, ["ja", "zh"])
+    }
+
+    func testMapSTTErrorUsesParakeetVsQwen3FallbackCodes() {
+        struct GenericLoadError: LocalizedError {
+            var errorDescription: String? { "boom" }
+        }
+        let parakeetMapped = STTEndpoints.mapSTTError(GenericLoadError())
+        XCTAssertEqual(parakeetMapped.status, 500)
+        XCTAssertEqual(parakeetMapped.code, "model_load_failed")
+
+        let qwen3Mapped = STTEndpoints.mapSTTError(
+            GenericLoadError(), fallbackCode: "stt_qwen3_failed"
+        )
+        XCTAssertEqual(qwen3Mapped.status, 500)
+        XCTAssertEqual(qwen3Mapped.code, "stt_qwen3_failed")
     }
 }

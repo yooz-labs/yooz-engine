@@ -3,15 +3,16 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
+import LLMModule
 import XCTest
 @testable import YoozEngine
 
-/// Pins the loopback-only legacy decode shim for `POST /v1/llm/generate`
-/// (`LegacyLLMGenerateRequest`, `YoozEngine/Server/APITypes.swift`): the
+/// Pins the legacy decode shim for `POST /v1/llm/generate`
+/// (`LegacyLLMGenerateRequest`, `YoozEngine/LLM/LLMEndpoints.swift`): the
 /// snake_case `system_prompt` spelling some pre-SDK callers post must keep
 /// decoding after #225 moved the canonical `LLMGenerateRequest` (camelCase
-/// only) into `YoozEngineWire`. Mirrors `LegacySTTSetBackendRequest`'s
-/// pattern of keeping transport-specific compat out of the shared DTO.
+/// only) into `YoozEngineWire`. Shared across both transports via
+/// `EndpointTable`, mirroring `LegacySTTSetBackendRequest`.
 final class LegacyLLMGenerateRequestTests: XCTestCase {
     func testDecodesCanonicalCamelCase() throws {
         let json = #"{"prompt":"hi","model":"yooz-light-v3","systemPrompt":"be terse"}"#

@@ -123,7 +123,16 @@ final class WebSocketSTTStreamSession: STTStreamSession, @unchecked Sendable {
     private func performReset(context: STTContext?) async throws {
         let id = UUID()
         var candidate = lock.withLock { binder }
-        let sanitized = try candidate.bind(context)
+        let sanitized: STTContext?
+        do {
+            sanitized = try candidate.bind(context)
+        } catch let bindError as STTStreamContextBindError {
+            throw YoozEngineError.serverError(
+                statusCode: bindError.statusCode,
+                code: bindError.code,
+                message: bindError.message
+            )
+        }
         let payload = STTStreamResetRequest(context: sanitized, resetID: id)
         let data = try JSONEncoder().encode(payload)
         guard let text = String(bytes: data, encoding: .utf8) else {
