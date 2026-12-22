@@ -530,8 +530,7 @@ public actor Qwen3ASRModelFetcher {
            let actual = try? FileManager.default.attributesOfItem(
                atPath: dest.path
            )[.size] as? Int64,
-           actual == expected
-        {
+           actual == expected {
             continuation.yield(
                 .fileStarted(path: entry.path, bytes: expected)
             )
@@ -546,8 +545,7 @@ public actor Qwen3ASRModelFetcher {
         if let expected = entry.size,
            let actual = try? FileManager.default.attributesOfItem(
                atPath: dest.path
-           )[.size] as? Int64
-        {
+           )[.size] as? Int64 {
             if actual < expected {
                 offset = actual
             } else if actual > expected {
@@ -585,8 +583,7 @@ public actor Qwen3ASRModelFetcher {
                 }
             }
         } else if FileManager.default.fileExists(atPath: dest.path)
-                  && entry.size == nil
-        {
+                  && entry.size == nil {
             // Unknown size and file exists — re-pull from scratch.
             try? FileManager.default.removeItem(at: dest)
         }
@@ -619,8 +616,7 @@ public actor Qwen3ASRModelFetcher {
            let actual = try? FileManager.default.attributesOfItem(
                atPath: dest.path
            )[.size] as? Int64,
-           actual != expected
-        {
+           actual != expected {
             throw Qwen3ASRError.fetchFailed(
                 .sizeMismatch(
                     path: entry.path,
@@ -707,6 +703,47 @@ public actor Qwen3ASRModelFetcher {
                     actual: actual
                 )
             )
+        }
+    }
+
+    /// Consume `download(into:)` and translate per-file byte events into a
+    /// single monotonic aggregate fraction in `[0, maxFraction]`. Shared across
+    /// `STTDownloadCoordinator` and `STTEndpoints` so Qwen3 download-progress
+    /// math lives in one place.
+    public func downloadWithProgress(
+        into modelDir: URL,
+        publishStep: Double = 0.0,
+        maxFraction: Double = 1.0,
+        onProgress: @Sendable (Double) async -> Void
+    ) async throws {
+        let stream = download(into: modelDir)
+        var totalBytes: Int64 = 0
+        var perFileWritten: [String: Int64] = [:]
+        var lastPublished: Double = -1.0
+
+        for try await event in stream {
+            try Task.checkCancellation()
+            switch event {
+            case .manifestResolved(let total, _):
+                totalBytes = total
+            case .fileStarted(let path, _):
+                if perFileWritten[path] == nil {
+                    perFileWritten[path] = 0
+                }
+            case .fileBytes(let path, let completed, _):
+                perFileWritten[path] = completed
+            case .fileFinished(let path, let bytes):
+                perFileWritten[path] = bytes
+            case .tokenizerPrepStarted, .tokenizerPrepFinished, .done:
+                continue
+            }
+            guard totalBytes > 0 else { continue }
+            let sumBytes = perFileWritten.values.reduce(0, +)
+            let fraction = min(Double(sumBytes) / Double(totalBytes), maxFraction)
+            if lastPublished < 0 || fraction - lastPublished >= publishStep {
+                lastPublished = fraction
+                await onProgress(fraction)
+            }
         }
     }
 }

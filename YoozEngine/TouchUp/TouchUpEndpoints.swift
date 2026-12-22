@@ -16,9 +16,132 @@ import Foundation
 /// had already drifted: the in-process copy propagated raw `setActiveModel`
 /// errors where the loopback mapped them onto the canonical picker wire
 /// codes (AGENTS.md "Wire codes"). Both now speak the loopback's mapping.
+/// Fully-resolved arguments for one `/v1/touchup` call (engine#280 review
+/// item 4), built by `TouchUpEndpoints.resolvedCallArguments(from:)`.
+public struct TouchUpCallArguments: Equatable, Sendable {
+    public let text: String
+    public let mode: TouchUpMode
+    public let workloadClass: MLXWorkloadClass
+    public let contextVocabulary: [String]?
+    public let contextAppName: String?
+    public let contextScenario: String?
+    public let structureMode: String?
+    public let bulletStyle: String?
+    public let isPushToTalk: Bool?
+    public let enableLegacySpokenPunctuation: Bool?
+
+    public init(
+        text: String,
+        mode: TouchUpMode,
+        workloadClass: MLXWorkloadClass,
+        contextVocabulary: [String]?,
+        contextAppName: String?,
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
+    ) {
+        self.text = text
+        self.mode = mode
+        self.workloadClass = workloadClass
+        self.contextVocabulary = contextVocabulary
+        self.contextAppName = contextAppName
+        self.contextScenario = contextScenario
+        self.structureMode = structureMode
+        self.bulletStyle = bulletStyle
+        self.isPushToTalk = isPushToTalk
+        self.enableLegacySpokenPunctuation = enableLegacySpokenPunctuation
+    }
+}
+
+private struct TouchUpWireBody: Decodable {
+    let text: String
+    let mode: String
+    let workloadClass: String?
+    let contextVocabulary: [String]?
+    let contextAppName: String?
+    let contextScenario: String?
+    let structureMode: String?
+    let bulletStyle: String?
+    let isPushToTalk: Bool?
+    let enableLegacySpokenPunctuation: Bool?
+}
+
 public enum TouchUpEndpoints {
+    /// Decode `body` for `POST /v1/touchup` into validated call arguments.
+    public static func resolvedCallArguments(from body: Data) throws -> TouchUpCallArguments {
+        let request: TouchUpWireBody
+        do {
+            request = try JSONDecoder().decode(TouchUpWireBody.self, from: body)
+        } catch {
+            throw WireError.invalidRequest(error)
+        }
+        guard let mode = TouchUpMode(rawValue: request.mode) else {
+            throw WireError(
+                status: 400,
+                code: "invalid_mode",
+                message: "Unknown TouchUp mode '\(request.mode)'"
+            )
+        }
+        let workloadClass: MLXWorkloadClass
+        if let raw = request.workloadClass, !raw.isEmpty {
+            guard let resolved = MLXWorkloadClass(rawValue: raw) else {
+                throw WireError(
+                    status: 400,
+                    code: "invalid_request",
+                    message: "Unknown workloadClass '\(raw)'"
+                )
+            }
+            workloadClass = resolved
+        } else {
+            workloadClass = .background
+        }
+        return TouchUpCallArguments(
+            text: request.text,
+            mode: mode,
+            workloadClass: workloadClass,
+            contextVocabulary: request.contextVocabulary,
+            contextAppName: request.contextAppName,
+            contextScenario: request.contextScenario,
+            structureMode: request.structureMode,
+            bulletStyle: request.bulletStyle,
+            isPushToTalk: request.isPushToTalk,
+            enableLegacySpokenPunctuation: request.enableLegacySpokenPunctuation
+        )
+    }
+
     public static func pickerEndpoints() -> [Endpoint] {
         [
+            // `POST /v1/touchup` — process text through the active TouchUp model.
+            Endpoint(EndpointSpecs.touchUp) { request in
+                guard await ModuleRegistry.shared.isBundled("llm") else {
+                    return try WireResponse.moduleNotBundled("llm")
+                }
+                let arguments = try Self.resolvedCallArguments(from: request.body)
+                let result = await TouchUpEngine.shared.processWithActiveModel(
+                    text: arguments.text,
+                    mode: arguments.mode,
+                    workloadClass: arguments.workloadClass,
+                    contextVocabulary: arguments.contextVocabulary,
+                    contextAppName: arguments.contextAppName,
+                    contextScenario: arguments.contextScenario,
+                    structureMode: arguments.structureMode,
+                    bulletStyle: arguments.bulletStyle,
+                    isPushToTalk: arguments.isPushToTalk,
+                    enableLegacySpokenPunctuation: arguments.enableLegacySpokenPunctuation
+                )
+                return try WireResponse.json(TouchUpResponse(
+                    result: result.text,
+                    mode: arguments.mode,
+                    processingTimeMs: Int(result.latencyMs),
+                    modelUsed: result.modelUsed.rawValue,
+                    warnings: result.fallbackReason.map { [$0] },
+                    structureKind: result.structureKind,
+                    structureItemCount: result.structureItemCount,
+                    stage1Used: result.stage1Used
+                ))
+            },
             // `GET /v1/touchup/models` — canonical picker list. Exactly one
             // row has `isActive == true` (precondition'd in
             // `availableModels()`).

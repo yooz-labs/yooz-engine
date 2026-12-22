@@ -15,8 +15,8 @@ private let logger = Logger(subsystem: "live.yooz.engine", category: "TouchUpEng
 /// for transcription cleanup. It uses up to three backends:
 /// - **Yooz-Light** (KD Qwen3.5-0.8B, `YoozLabs/Yooz-Light-v3-Qwen3.5-0.8B`,
 ///   ~605 MB 6-bit): Fast proofreading, ~300ms latency
-/// - **Yooz-Quality** (KD Qwen3.5-4B, `YoozLabs/Yooz-Quality-v3-Qwen3.5-4B`,
-///   ~3.2 GB 6-bit): Higher quality rewriting, ~1s latency
+/// - **Yooz-Quality** (Qwen3.5-4B shared 4-bit base + dual LoRA adapters
+///   `nava-touchup` & `nava-structure`, ~2.4 GB): Higher quality rewriting, ~1s latency
 /// - **Apple Intelligence** (Foundation Models 3B): macOS 26+, structured generation
 public actor TouchUpEngine {
 
@@ -1919,9 +1919,7 @@ public actor TouchUpEngine {
         let promptSHA256 = prompt.map(EngineConfig.sha256Hex) ?? ""
 
         func elapsed() -> Double {
-            let d = start.duration(to: .now)
-            return Double(d.components.seconds) * 1000.0
-                + Double(d.components.attoseconds) / 1_000_000_000_000_000.0
+            start.duration(to: .now).millisecondsDouble
         }
 
         guard mode != .off,
@@ -2029,31 +2027,12 @@ public actor TouchUpEngine {
         workloadClass: MLXWorkloadClass,
         elapsed: () -> Double
     ) async -> TouchUpPrewarmResponse {
-        if targetType == .yoozQuality {
-            qualityInUseCount += 1
-        }
-        defer {
-            if targetType == .yoozQuality {
-                qualityInUseCount -= 1
-                touchQualityActivity()
-            }
-        }
         do {
-            let adapters = await targetBackend.registeredAdapterIDs
-            let touchUpAdapterId: String? = (targetType == .yoozQuality && adapters.contains("nava-touchup"))
-                ? "nava-touchup"
-                : nil
-            if targetType == .yoozQuality, adapters.contains("nava-structure") {
-                _ = try? await targetBackend.prewarm(
-                    systemPrompt: YoozPrompts.navaStructure,
-                    workloadClass: workloadClass,
-                    adapterId: "nava-structure"
-                )
-            }
-            let outcome = try await targetBackend.prewarm(
-                systemPrompt: prompt,
-                workloadClass: workloadClass,
-                adapterId: touchUpAdapterId
+            let outcome = try await prewarmLoadedBackend(
+                targetBackend,
+                modelType: targetType,
+                prompt: prompt,
+                workloadClass: workloadClass
             )
             return TouchUpPrewarmResponse(
                 status: outcome.wasHit ? .hit : .warmed,
@@ -2096,6 +2075,23 @@ public actor TouchUpEngine {
               await targetBackend.isLoaded else {
             return
         }
+        _ = try? await prewarmLoadedBackend(
+            targetBackend,
+            modelType: modelType,
+            prompt: pending.prompt,
+            workloadClass: pending.workloadClass
+        )
+    }
+
+    /// Prewarm the prefix KV cache on a loaded backend (warming optional
+    /// `nava-structure` before `nava-touchup` on Quality so `nava-touchup`
+    /// remains MRU) while holding `qualityInUseCount` against idle eviction.
+    private func prewarmLoadedBackend(
+        _ targetBackend: any LLMBackend,
+        modelType: LLMModelType,
+        prompt: String,
+        workloadClass: MLXWorkloadClass
+    ) async throws -> MLXPrewarmOutcome {
         if modelType == .yoozQuality {
             qualityInUseCount += 1
         }
@@ -2105,7 +2101,6 @@ public actor TouchUpEngine {
                 touchQualityActivity()
             }
         }
-        guard EngineConfig.isTouchUpPrewarmEnabled() else { return }
         let adapters = await targetBackend.registeredAdapterIDs
         let touchUpAdapterId: String? = (modelType == .yoozQuality && adapters.contains("nava-touchup"))
             ? "nava-touchup"
@@ -2113,15 +2108,49 @@ public actor TouchUpEngine {
         if modelType == .yoozQuality, adapters.contains("nava-structure") {
             _ = try? await targetBackend.prewarm(
                 systemPrompt: YoozPrompts.navaStructure,
-                workloadClass: pending.workloadClass,
+                workloadClass: workloadClass,
                 adapterId: "nava-structure"
             )
         }
-        _ = try? await targetBackend.prewarm(
-            systemPrompt: pending.prompt,
-            workloadClass: pending.workloadClass,
+        return try await targetBackend.prewarm(
+            systemPrompt: prompt,
+            workloadClass: workloadClass,
             adapterId: touchUpAdapterId
         )
+    }
+
+    /// Adapter ids currently bound on a loaded `yooz-quality-v3` backend.
+    /// Used by `ModelManagementEndpoints` to guard against deleting an
+    /// actively bound LoRA adapter from disk.
+    func activeBoundQualityAdapterIDs() async -> Set<String> {
+        guard let qualityBackend = backends[.yoozQuality],
+              await qualityBackend.isLoaded else {
+            return []
+        }
+        return Set(await qualityBackend.registeredAdapterIDs)
+    }
+
+    /// Whether `yooz-quality-v3` is the active TouchUp selection and relies on
+    /// the shared `yooz-instruct-4b` base model (either already loaded with
+    /// shared-base adapters, or configured to load via `.sharedBase(...)`).
+    func isSharedBaseActiveForQuality(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
+    ) async -> Bool {
+        guard await activeModel == .yoozQuality else {
+            return false
+        }
+        if let qualityBackend = backends[.yoozQuality],
+           await qualityBackend.isLoaded {
+            return !(await qualityBackend.registeredAdapterIDs).isEmpty
+        }
+        if case .sharedBase = MLXLLMBackend.resolveQualityLoadPlan(
+            environment: environment,
+            hubCacheDirectory: hubCacheDirectory
+        ) {
+            return true
+        }
+        return false
     }
 
     /// Process text through the currently active model. Used by the

@@ -6,7 +6,6 @@ import Foundation
 #if canImport(GrammarModule)
 import GrammarModule
 #endif
-import HuggingFace
 import Hummingbird
 import HummingbirdWebSocket
 #if canImport(InfiniteModule)
@@ -35,9 +34,6 @@ import VADModule
 import YoozEngineWire
 
 private let cadenceLogger = os.Logger(subsystem: "live.yooz.engine", category: "stt-cadence")
-private let loadEndpointLogger = os.Logger(
-    subsystem: "live.yooz.engine", category: "load-endpoints"
-)
 
 /// Request context used by the HTTP router. The only material difference
 /// from `BasicRequestContext` is the body-size limit: Hummingbird 2's
@@ -678,610 +674,178 @@ final class APIServer: ObservableObject {
         )
     }
 
-    /// Parse the `?wait=true` query param honored by the fire-and-
-    /// forget load endpoints (engine#125). Treats `true` / `1` / `yes`
-    /// (case-insensitive) as true; recognized false-y values
-    /// (`false` / `0` / `no`) are explicitly false; everything else
-    /// (including the param's absence and an unrecognized value)
-    /// also returns false but logs a warning so an operator typo
-    /// like `?wait=lol` doesn't silently degrade to async without
-    /// signal. Older whisper builds that need the pre-#125 blocking
-    /// behavior pass `?wait=true`.
-    ///
-    /// Accepts the raw query string rather than Hummingbird's
-    /// `FlatDictionary` directly to keep this helper free of the
-    /// HummingbirdCore type dependency at the helper signature.
-    private nonisolated func parseWaitQuery(_ query: String?) -> Bool {
-        guard let query, !query.isEmpty else { return false }
-        for pair in query.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            guard kv.count == 2, kv[0] == "wait" else { continue }
-            let value = String(kv[1]).lowercased()
-            switch value {
-            case "true", "1", "yes":
-                return true
-            case "false", "0", "no", "":
-                return false
-            default:
-                loadEndpointLogger.warning(
-                    """
-                    Unrecognized ?wait query value: "\(value, privacy: .public)". Treating as ?wait=false (fire-and-forget); \
-                    use 'true'/'1'/'yes' for blocking semantics.
-                    """
-                )
-                return false
-            }
-        }
-        return false
-    }
+    // MARK: - Variant-aware EndpointTable builders
 
-    /// STT download/cancel table entries (engine#291), gated on the STT
-    /// module being linked: the Lite variant ships without it, and the
-    /// endpoint table must not reference symbols that aren't there.
-    ///
-    /// Deliberately OUTSIDE the `#if canImport(STTModule)` region below. It
-    /// used to live inside it, which meant the whole function disappeared on a
-    /// variant without STT — so its own `#else return []` branch, the entire
-    /// point of the helper, was unreachable dead code and the endpoint-table
-    /// call site failed to compile with `cannot find 'sttDownloadEndpoints' in
-    /// scope`. A gate-inside-a-gate reads as belt-and-braces and is in fact the
-    /// opposite: the inner one only runs when the outer one already passed.
-    private func sttDownloadEndpoints() -> [Endpoint] {
-        #if canImport(STTModule)
-        return STTDownloadEndpoints.endpoints()
+    private func llmTableEndpoints() -> [Endpoint] {
+        #if canImport(LLMModule)
+        var endpoints: [Endpoint] = LLMEndpoints.endpoints()
+        endpoints += TouchUpEndpoints.pickerEndpoints()
+        endpoints += ModelManagementEndpoints.endpoints(
+            activeSTTRepoDirName: { Self.activeSTTRepoDirName() }
+        )
+        endpoints += EngineStateEndpoints.endpoints()
+        return endpoints
         #else
-        return []
+        return EndpointTable.moduleNotBundledEndpoints([
+            EndpointSpecs.llmGenerate,
+            EndpointSpecs.llmModels,
+            EndpointSpecs.llmStatus,
+            EndpointSpecs.llmSetModel,
+            EndpointSpecs.llmPreload,
+            EndpointSpecs.llmUnload,
+            EndpointSpecs.llmClearCache,
+            EndpointSpecs.touchUp,
+            EndpointSpecs.touchUpModels,
+            EndpointSpecs.touchUpSetModel,
+            EndpointSpecs.touchUpDownload,
+            EndpointSpecs.touchUpCancelDownload,
+            EndpointSpecs.touchUpPrewarm,
+            EndpointSpecs.modelsInventory,
+            EndpointSpecs.modelsDelete,
+            EndpointSpecs.modelsCleanup,
+            EndpointSpecs.engineState,
+        ], module: "llm")
         #endif
     }
 
-    #if canImport(STTModule)
-    /// Dispatch a Qwen3-ASR batch or aligned route through `YoozSTTEngine` and map backend errors to HTTP.
-    private nonisolated func handleQwen3BatchRoute(
-        engine: YoozSTTEngine,
-        request: BatchSTTRequest,
-        language: STTLanguage,
-        context: STTContext?,
-        aligned: Bool
-    ) async throws -> Response {
-        let result: ParakeetResult
-        do {
-            result = try await engine.batchTranscribeQwen3Throwing(
-                samples: request.samples,
-                language: language,
-                context: context,
-                biasingIntent: request.biasingIntent
-            )
-        } catch let asrError as Qwen3ASRError {
-            return mapQwen3BatchError(asrError)
-        } catch {
-            return errorResponse(
-                status: .internalServerError,
-                message: error.localizedDescription,
-                code: aligned ? "stt_aligned_failed" : "stt_batch_failed"
-            )
+    private func grammarTableEndpoints() -> [Endpoint] {
+        #if canImport(GrammarModule)
+        return GrammarEndpoints.endpoints()
+        #else
+        return EndpointTable.moduleNotBundledEndpoints(
+            [EndpointSpecs.grammarCheck], module: "grammar"
+        )
+        #endif
+    }
+
+    private func vadTableEndpoints() -> [Endpoint] {
+        #if canImport(VADModule)
+        return VADEndpoints.endpoints()
+        #else
+        return EndpointTable.moduleNotBundledEndpoints(
+            [EndpointSpecs.vadDetect], module: "vad"
+        )
+        #endif
+    }
+
+    private func sttTableEndpoints() -> [Endpoint] {
+        #if canImport(STTModule)
+        let appleBridge: AppleSTTBridge?
+        #if canImport(AppleSTTModule)
+        appleBridge = AppleSTTBridge(
+            status: { try await AppleSTTEndpoints.status() },
+            load: { try await AppleSTTEndpoints.load(languageCode: $0) },
+            batch: { samples, languageCode, aligned, context in
+                try await AppleSTTEndpoints.batch(
+                    samples: samples,
+                    languageCode: languageCode,
+                    aligned: aligned,
+                    context: context
+                )
+            }
+        )
+        #else
+        appleBridge = nil
+        #endif
+
+        var endpoints = STTEndpoints.endpoints(
+            appleSTT: appleBridge,
+            onBackendChanged: { [weak self] backend in
+                await MainActor.run {
+                    switch backend {
+                    case .parakeet, .qwen3ASRPreview:
+                        self?.currentSTTEngine = .parakeet
+                    case .fastConformer:
+                        self?.currentSTTEngine = .fastConformer
+                    case .appleSTT:
+                        self?.currentSTTEngine = .appleSTT
+                    }
+                    self?.sttStreamCancel?()
+                }
+            }
+        )
+        endpoints += STTDownloadEndpoints.endpoints()
+        return endpoints
+        #elseif canImport(AppleSTTModule)
+        var endpoints = AppleSTTEndpoints.liteEndpoints(
+            onBackendSelected: { [weak self] in
+                await MainActor.run {
+                    self?.currentSTTEngine = .appleSTT
+                    self?.sttStreamCancel?()
+                }
+            }
+        )
+        endpoints += EndpointTable.moduleNotBundledEndpoints(
+            [EndpointSpecs.sttDownload, EndpointSpecs.sttCancelDownload],
+            module: "stt"
+        )
+        return endpoints
+        #else
+        return EndpointTable.moduleNotBundledEndpoints([
+            EndpointSpecs.sttEngine,
+            EndpointSpecs.sttSetEngine,
+            EndpointSpecs.sttLanguages,
+            EndpointSpecs.sttStatus,
+            EndpointSpecs.sttLoad,
+            EndpointSpecs.sttBatch,
+            EndpointSpecs.sttDownload,
+            EndpointSpecs.sttCancelDownload,
+        ], module: "stt")
+        #endif
+    }
+
+    private nonisolated func healthWireResponse() async throws -> WireResponse {
+        let detail = await ModuleEagerLoader.shared.snapshot()
+        #if canImport(LLMModule)
+        let llmLoaded = await TouchUpEngine.shared.isLightModelLoaded
+        let touchupReady = await TouchUpEngine.shared.isPreloaded
+        #else
+        let llmLoaded = false
+        let touchupReady = false
+        #endif
+        #if canImport(GrammarModule)
+        let grammarAvailable = GrammarEngine.shared.isAvailable
+        #else
+        let grammarAvailable = false
+        #endif
+        #if canImport(VADModule)
+        let vadLoaded = await VADEngine.shared.isLoaded
+        #else
+        let vadLoaded = false
+        #endif
+        #if canImport(STTModule)
+        let sttLoaded = YoozSTTEngine.shared.isRunning
+        #elseif canImport(AppleSTTModule)
+        let sttLoaded = await AppleSTTEngine.shared.isLoaded
+        #else
+        let sttLoaded = false
+        #endif
+        #if canImport(InfiniteModule)
+        let infiniteLoaded = await InfiniteEngine.shared.isLoaded
+        #else
+        let infiniteLoaded = false
+        #endif
+
+        func isReady(_ id: ModuleID, fallback: Bool) -> Bool {
+            if detail[id.rawValue]?.state == .ready { return true }
+            return fallback
         }
-        return try jsonResponse(YoozEngineWire.TranscriptionResult(
-            text: result.text,
-            finalized: result.finalized,
-            draft: result.draft,
-            language: language.rawValue,
-            tokens: aligned ? [] : nil
+
+        return try WireResponse.json(HealthResponse(
+            status: "ok",
+            version: EngineConfig.version,
+            modules: EngineModules(
+                stt: isReady(.stt, fallback: sttLoaded),
+                llm: isReady(.llm, fallback: llmLoaded),
+                touchup: isReady(.touchup, fallback: touchupReady),
+                grammar: isReady(.grammar, fallback: grammarAvailable),
+                vad: isReady(.vad, fallback: vadLoaded),
+                tts: isReady(.tts, fallback: false),
+                infinite: infiniteLoaded,
+                detail: detail
+            )
         ))
     }
-
-    /// Map a Qwen3-ASR backend error to the right HTTP error
-    /// response. Mirrors the parakeet/fast_conformer error mapping
-    /// so clients get a consistent shape across backends.
-    ///
-    /// `FetchFailure` payloads are demuxed into distinct HTTP codes
-    /// so clients can branch on root cause: 401 for auth, 404 for
-    /// repo missing, 502 for transient transport, 422 for local
-    /// integrity violations (size/checksum mismatch), 500 for
-    /// programmer error (`.other`, manifest decode bugs).
-    nonisolated func mapQwen3BatchError(
-        _ error: Qwen3ASRError
-    ) -> Response {
-        switch error {
-        case .invalidInput(let detail):
-            return errorResponse(
-                status: .badRequest,
-                message: detail,
-                code: "invalid_input"
-            )
-        case .invalidConfig(let detail):
-            return errorResponse(
-                status: .internalServerError,
-                message: "Qwen3 config invalid: \(detail)",
-                code: "model_config_invalid"
-            )
-        case .pipelineNotLoaded:
-            return errorResponse(
-                status: .serviceUnavailable,
-                message:
-                    "Qwen3 pipeline is not loaded; call /v1/stt/load "
-                    + "before /v1/stt/batch.",
-                code: "pipeline_not_loaded"
-            )
-        case .fileNotFound, .noAudioTowerWeights:
-            return errorResponse(
-                status: .serviceUnavailable,
-                message: error.description,
-                code: "model_not_loaded"
-            )
-        case .malformedSafetensors,
-             .missingTensor,
-             .shapeMismatch,
-             .dtypeMismatch,
-             .unexpectedTensor:
-            return errorResponse(
-                status: .internalServerError,
-                message: error.description,
-                code: "model_load_failed"
-            )
-        case .fetchFailed(let failure):
-            return mapFetchFailure(failure, message: error.description)
-        case .tokenizerValidationFailed(let detail):
-            return errorResponse(
-                status: .internalServerError,
-                message: detail,
-                code: "tokenizer_validation_failed"
-            )
-        }
-    }
-
-    /// Demux a structured `FetchFailure` payload into its HTTP code.
-    /// Shared between `/v1/stt/batch` and `/v1/stt/load` so clients
-    /// see a single mapping regardless of which endpoint surfaced
-    /// the failure.
-    nonisolated func mapFetchFailure(
-        _ failure: FetchFailure,
-        message: String? = nil
-    ) -> Response {
-        let body = message ?? failure.description
-        switch failure {
-        case .httpStatus(let code, _):
-            switch code {
-            case 401:
-                return errorResponse(
-                    status: .unauthorized,
-                    message: body,
-                    code: "model_fetch_unauthorized"
-                )
-            case 404:
-                return errorResponse(
-                    status: .notFound,
-                    message: body,
-                    code: "model_fetch_not_found"
-                )
-            case 500..<600:
-                return errorResponse(
-                    status: .badGateway,
-                    message: body,
-                    code: "model_fetch_upstream_5xx"
-                )
-            default:
-                return errorResponse(
-                    status: .badGateway,
-                    message: body,
-                    code: "model_fetch_failed"
-                )
-            }
-        case .checksumMismatch, .sizeMismatch:
-            // Local integrity violation. Not a transient gateway
-            // problem; retrying the same gateway will likely
-            // surface the same bytes. Surface as 422 with a
-            // dedicated code so retry policy doesn't spin.
-            return errorResponse(
-                status: .unprocessableContent,
-                message: body,
-                code: "model_corruption_detected"
-            )
-        case .rangeIgnored:
-            return errorResponse(
-                status: .conflict,
-                message: body,
-                code: "model_fetch_resume_failed"
-            )
-        case .manifestDecode:
-            return errorResponse(
-                status: .badGateway,
-                message: body,
-                code: "model_manifest_invalid"
-            )
-        case .other:
-            // Internal contract violation (typo'd repo URL, etc.) —
-            // not a gateway problem. 500 so it surfaces as a server
-            // bug rather than an upstream blame.
-            return errorResponse(
-                status: .internalServerError,
-                message: body,
-                code: "model_fetch_internal_error"
-            )
-        case .transport:
-            return errorResponse(
-                status: .badGateway,
-                message: body,
-                code: "model_fetch_failed"
-            )
-        }
-    }
-
-    #if canImport(STTModule)
-    /// Run the actual STT load pipeline for the active backend.
-    /// Extracted so both the synchronous (`?wait=true`) and the
-    /// background-Task (`?wait=false`, the new fire-and-forget
-    /// default in engine#125) paths can share one implementation
-    /// without duplicating the qwen3 fetcher logic.
-    ///
-    /// For qwen3 backends: materializes the model dir on disk
-    /// (downloading from HF if necessary, gated by `allowFetch`)
-    /// and runs tokenizer prep before handing off to
-    /// `sttEngine.start(language:allowFetch:)`. Throws
-    /// `Qwen3ASRError` / `FetchFailure` / generic Error — the
-    /// caller maps to HTTP per the existing error-mapper helpers.
-    /// For parakeet / fast_conformer: delegates straight to
-    /// `sttEngine.start(...)` which handles the HF snapshot
-    /// resolution itself.
-    nonisolated func runSTTLoad(
-        language: STTLanguage,
-        allowFetch: Bool
-    ) async throws {
-        let engine = YoozSTTEngine.shared
-        if await engine.currentBackend == .qwen3ASRPreview {
-            let modelDir = Qwen3ASRModelFetcher.defaultModelDir
-            let fetcher = Qwen3ASRModelFetcher.shared
-            let ready = await fetcher.isModelDirReady(modelDir)
-            if !ready {
-                if !allowFetch {
-                    // Match the pre-#125 wire shape: 404 with
-                    // `model_not_found` code via the YoozSTTError
-                    // demux in `mapSTTLoadError`.
-                    throw YoozSTTError.modelNotFound(
-                        "Qwen3-ASR model not on disk and "
-                        + "allow_fetch=false; bring the model "
-                        + "directory into place first."
-                    )
-                }
-                // Reset published progress at the start of a fresh
-                // fetch so a stale 1.0 from a prior run (or a
-                // previously-loaded backend) does not mislead the
-                // /v1/stt/status banner (engine#144).
-                await engine.setDownloadProgress(0)
-                let stream = await fetcher.download(into: modelDir)
-                var totalBytes: Int64 = 0
-                var perFileWritten: [String: Int64] = [:]
-                // Throttle MainActor publishes — `downloadFile` emits
-                // one progress event per 64 KB chunk, so a 2.5 GB
-                // pull would schedule ~40k hops if we republished on
-                // every event. Only push when the fraction has
-                // advanced by ≥ 0.5% (or on the terminal 1.0 pin
-                // below) so the banner animates smoothly without
-                // flooding the MainActor or SwiftUI subscribers.
-                var lastPublished: Double = 0
-                let publishStep: Double = 0.005
-                for try await event in stream {
-                    // Translate the fetcher's per-file events into a
-                    // single rolling fraction so the consumer banner
-                    // has something to render (engine#144). Tokenizer
-                    // prep events are intentionally ignored — they
-                    // fire after every byte has landed and the banner
-                    // is already pinned near 1.0.
-                    switch event {
-                    case .manifestResolved(let total, _):
-                        totalBytes = total
-                    case .fileStarted(let path, _):
-                        if perFileWritten[path] == nil {
-                            perFileWritten[path] = 0
-                        }
-                    case .fileBytes(let path, let completed, _):
-                        perFileWritten[path] = completed
-                    case .fileFinished(let path, let bytes):
-                        perFileWritten[path] = bytes
-                    case .tokenizerPrepStarted,
-                         .tokenizerPrepFinished,
-                         .done:
-                        break
-                    }
-                    if totalBytes > 0 {
-                        let sumBytes = perFileWritten.values.reduce(0, +)
-                        let fraction = min(
-                            Double(sumBytes) / Double(totalBytes),
-                            1.0
-                        )
-                        if fraction - lastPublished >= publishStep {
-                            lastPublished = fraction
-                            await engine.setDownloadProgress(fraction)
-                        }
-                    }
-                }
-                // Pin to 1.0 once the stream completes — engine.start
-                // below will succeed (engine#145 filter collapses
-                // progress to nil once `loaded == true`) or throw
-                // (the engine#125 enqueueLoad catch path resets
-                // downloadProgress alongside loadState).
-                await engine.setDownloadProgress(1.0)
-            } else {
-                // Idempotent tokenizer prep — covers operator pre-
-                // staged dirs that skipped the integrity sentinel.
-                try await Qwen3ASRTokenizerPrep.prepare(modelDir: modelDir)
-            }
-        }
-        try await engine.start(language: language, allowFetch: allowFetch)
-    }
-    #endif
-
-    /// Demux a `/v1/stt/load` failure into a structured wire response.
-    /// Mirrors `mapFetchFailure`'s code surface so a Parakeet/HF-cache
-    /// failure looks identical on the wire to a Qwen3 fetch failure
-    /// of the same root cause. Codes are stable contract — adding a
-    /// new one is fine, renaming an existing one is a breaking change.
-    nonisolated func mapSTTLoadError(_ error: any Error) -> Response {
-        // Cooperative cancellation. 499 (client-closed-request) is a
-        // de-facto convention for "the awaiter went away"; falling
-        // back to 503 would conflate it with server unavailability.
-        if error is CancellationError {
-            return errorResponse(
-                status: .init(code: 499, reasonPhrase: "Client Closed Request"),
-                message: "Load cancelled",
-                code: "cancelled"
-            )
-        }
-
-        // No HF mirror wired for this language family. 501 is the
-        // right code: the request was well-formed and the language
-        // is recognised, but the server has no implementation path
-        // for it on this build.
-        if let download = error as? STTHFDownloadError {
-            switch download {
-            case .unsupportedLanguage(let language):
-                return errorResponse(
-                    status: .notImplemented,
-                    message: download.errorDescription ?? "Language unmirrored: \(language.rawValue)",
-                    code: "language_unmirrored"
-                )
-            }
-        }
-
-        // Offline-mode cache miss (`HubClient.downloadSnapshot` with
-        // `localFilesOnly: true` and no cached snapshot). Distinct
-        // from a generic "not found" — the client retries with
-        // `allow_fetch=true` to recover.
-        if let cacheError = error as? HubCacheError {
-            switch cacheError {
-            case .cachedPathResolutionFailed:
-                return errorResponse(
-                    status: .notFound,
-                    message: cacheError.errorDescription ?? "STT model not in HF cache; retry with allow_fetch=true.",
-                    code: "model_not_cached"
-                )
-            default:
-                return errorResponse(
-                    status: .internalServerError,
-                    message: cacheError.errorDescription ?? "HF cache error",
-                    code: "model_cache_error"
-                )
-            }
-        }
-
-        // HTTP-layer failures from the HF download. Demux on status
-        // code so callers can distinguish auth-required from gone
-        // from upstream-5xx; the codes match `mapFetchFailure` so
-        // the Qwen3 and Parakeet paths look the same on the wire.
-        if let httpError = error as? HTTPClientError {
-            switch httpError {
-            case .responseError(let response, let detail):
-                let body = "\(detail) (HTTP \(response.statusCode) for \(response.url?.absoluteString ?? "unknown"))"
-                switch response.statusCode {
-                case 401:
-                    return errorResponse(
-                        status: .unauthorized,
-                        message: body,
-                        code: "model_fetch_unauthorized"
-                    )
-                case 404:
-                    return errorResponse(
-                        status: .notFound,
-                        message: body,
-                        code: "model_fetch_not_found"
-                    )
-                case 500..<600:
-                    return errorResponse(
-                        status: .badGateway,
-                        message: body,
-                        code: "model_fetch_upstream_5xx"
-                    )
-                default:
-                    return errorResponse(
-                        status: .badGateway,
-                        message: body,
-                        code: "model_fetch_failed"
-                    )
-                }
-            case .requestError(let detail), .unexpectedError(let detail):
-                return errorResponse(
-                    status: .badGateway,
-                    message: detail,
-                    code: "model_fetch_failed"
-                )
-            case .decodingError(let response, let detail):
-                return errorResponse(
-                    status: .badGateway,
-                    message: "\(detail) (HTTP \(response.statusCode))",
-                    code: "model_fetch_failed"
-                )
-            }
-        }
-
-        // Network-layer failures (offline, DNS, timeout) — caller
-        // should retry; not a server bug.
-        if let urlError = error as? URLError {
-            return errorResponse(
-                status: .badGateway,
-                message: urlError.localizedDescription,
-                code: "model_fetch_network_error"
-            )
-        }
-
-        // Engine-side validation. `languageNotSupported` is a 400
-        // (the client sent a code we don't implement); any other
-        // YoozSTTError surfaces as a generic load failure.
-        if let sttError = error as? YoozSTTError {
-            switch sttError {
-            case .languageNotSupported:
-                return errorResponse(
-                    status: .badRequest,
-                    message: sttError.errorDescription ?? "Language not supported",
-                    code: "language_not_supported"
-                )
-            case .modelNotFound(let message):
-                return errorResponse(
-                    status: .notFound,
-                    message: message,
-                    code: "model_not_found"
-                )
-            default:
-                return errorResponse(
-                    status: .internalServerError,
-                    message: sttError.errorDescription ?? "Load failed",
-                    code: "load_failed"
-                )
-            }
-        }
-
-        return errorResponse(
-            status: .internalServerError,
-            message: error.localizedDescription,
-            code: "load_failed"
-        )
-    }
-
-    /// Build the canonical picker row for an STT backend. Mirrors
-    /// `TouchUpEngine.row(for:loadState:)` so the two pickers
-    /// produce identical wire shapes (modulo the STT-specific
-    /// capability extensions).
-    ///
-    /// `activeLoaded` must be the result of
-    /// `await sttEngine.isCurrentBackendLoaded()` resolved on the
-    /// caller's side — `nonisolated` helpers can't reach the
-    /// MainActor-bound `sttEngine` property. The active row reports
-    /// `.loaded` when that flag is true, `.available` otherwise;
-    /// non-active rows always report `.available` (lazy loading).
-    nonisolated func sttBackendInfo(
-        for backend: STTBackendID,
-        active: STTBackendID,
-        activeLoaded: Bool,
-        downloadedIds: Set<String> = [],
-        downloadFractions: [String: Double] = [:]
-    ) -> STTBackendInfo {
-        let isActive = backend == active
-        // `.cached` for a backend whose weights are on disk but which is not
-        // the loaded active one (engine#291). Before this, every non-active
-        // row reported `.available`, so a consumer could not tell "already
-        // downloaded" from "needs a multi-GB fetch" and would offer Download
-        // for models the user already has.
-        let loadState: ModelLoadState
-        if isActive, activeLoaded {
-            loadState = .loaded
-        } else if downloadedIds.contains(backend.rawValue) {
-            loadState = .cached
-        } else {
-            loadState = .available
-        }
-        return STTBackendInfo(
-            id: backend.rawValue,
-            displayName: backend.displayName,
-            description: backend.pickerDescription,
-            tier: backend.pickerTier,
-            sizeBytes: backend.estimatedDownloadMB
-                .map { Int64($0) * 1_048_576 },
-            loadState: loadState,
-            isActive: isActive,
-            downloadProgress: downloadFractions[backend.rawValue],
-            supportsBatch: backend.supportsBatch,
-            supportsStreaming: backend.supportsStreaming,
-            supportedLanguages: backend.supportedLanguages.map(\.rawValue)
-        )
-    }
-
-    #endif
-
-    /// Build the canonical picker row for a server-level STT engine selector.
-    /// Used by Lite, where `STTModule` is intentionally absent but Apple STT
-    /// still needs the same `/v1/stt/engine` response shape.
-    nonisolated func sttEngineInfo(
-        for backend: STTEngineCode,
-        active: STTEngineCode,
-        activeLoaded: Bool
-    ) -> STTBackendInfo {
-        let isActive = backend == active
-        let loadState: ModelLoadState =
-            (isActive && activeLoaded) ? .loaded : .available
-
-        let displayName: String
-        let description: String
-        let tier: ModelTier
-        let sizeBytes: Int64?
-        let supportsBatch: Bool
-        let supportsStreaming: Bool
-        let supportedLanguages: [String]
-
-        switch backend {
-        case .parakeet:
-            displayName = "Parakeet (Recommended)"
-            description = "Multilingual Latin / European"
-            tier = .quality
-            sizeBytes = nil
-            supportsBatch = true
-            supportsStreaming = true
-            supportedLanguages = ["en"]
-        case .fastConformer:
-            displayName = "FastConformer (Arabic / Persian / Hebrew)"
-            description = "Optimised for Arabic / Persian / Hebrew"
-            tier = .quality
-            sizeBytes = nil
-            supportsBatch = true
-            supportsStreaming = true
-            supportedLanguages = ["ar", "fa", "he"]
-        case .appleSTT:
-            displayName = "Apple Speech (On-device)"
-            description = "On-device, no download"
-            tier = .premium
-            sizeBytes = nil
-            supportsBatch = true
-            supportsStreaming = false
-            #if canImport(AppleSTTModule)
-            supportedLanguages = AppleSTTLanguage.allCases.map(\.rawValue)
-            #else
-            supportedLanguages = ["en"]
-            #endif
-        }
-
-        return STTBackendInfo(
-            id: backend.rawValue,
-            displayName: displayName,
-            description: description,
-            tier: tier,
-            sizeBytes: sizeBytes,
-            loadState: loadState,
-            isActive: isActive,
-            supportsBatch: supportsBatch,
-            supportsStreaming: supportsStreaming,
-            supportedLanguages: supportedLanguages
-        )
-    }
-
-    #if canImport(STTModule)
-    private nonisolated func parseLanguage(_ code: String?) throws -> STTLanguage {
-        let languageCode = code ?? "en"
-        guard let language = STTLanguage.fromCode(languageCode) else {
-            throw STTRequestError.invalidLanguage(languageCode)
-        }
-        guard language.isImplemented else {
-            throw STTRequestError.notImplemented(language.displayName)
-        }
-        return language
-    }
-    #endif
 
     // MARK: - HTTP Router
 
@@ -1310,442 +874,22 @@ final class APIServer: ObservableObject {
     // lists in sync by hand until that lands.
     private func buildRouter() -> Router<YoozEngineRequestContext> {
         let router = Router(context: YoozEngineRequestContext.self)
-        #if canImport(STTModule)
-        let sttEngine = YoozSTTEngine.shared
-        #endif
 
-        // Health
-        router.get("/v1/health") { _, _ in
-            // Pull the variant-aware readiness map from the eager
-            // loader. The map is the source of truth for the new
-            // `loading` / `error` / `unavailable` states; the legacy
-            // bool fields stay for SDK back-compat (true iff the
-            // module reports `.ready`).
-            //
-            // We also OR in the engines' current "is loaded" flags
-            // so a thin client that called `/v1/stt/load` or
-            // `/v1/llm/generate` and bypassed the eager loader still
-            // sees `true` here. The eager loader only writes its
-            // own state; it does not poll the engines after kickoff.
-            let detail = await ModuleEagerLoader.shared.snapshot()
-            let llmLoaded = await TouchUpEngine.shared.isLightModelLoaded
-            let touchupReady = await TouchUpEngine.shared.isPreloaded
-            #if canImport(GrammarModule)
-            let grammarAvailable = GrammarEngine.shared.isAvailable
-            #else
-            let grammarAvailable = false
-            #endif
-            #if canImport(VADModule)
-            let vadLoaded = await VADEngine.shared.isLoaded
-            #else
-            let vadLoaded = false
-            #endif
-            #if canImport(STTModule)
-            let sttLoaded = YoozSTTEngine.shared.isRunning
-            #elseif canImport(AppleSTTModule)
-            let sttLoaded = await AppleSTTEngine.shared.isLoaded
-            #else
-            let sttLoaded = false
-            #endif
-
-            #if canImport(InfiniteModule)
-            let infiniteLoaded = await InfiniteEngine.shared.isLoaded
-            #else
-            let infiniteLoaded = false
-            #endif
-
-            func isReady(_ id: ModuleID, fallback: Bool) -> Bool {
-                if detail[id.rawValue]?.state == .ready { return true }
-                return fallback
-            }
-
-            return HealthResponse(
-                status: "ok",
-                version: EngineConfig.version,
-                modules: EngineModules(
-                    stt: isReady(.stt, fallback: sttLoaded),
-                    llm: isReady(.llm, fallback: llmLoaded),
-                    touchup: isReady(.touchup, fallback: touchupReady),
-                    grammar: isReady(
-                        .grammar,
-                        fallback: grammarAvailable
-                    ),
-                    vad: isReady(.vad, fallback: vadLoaded),
-                    tts: isReady(.tts, fallback: false),
-                    infinite: infiniteLoaded,
-                    detail: detail
-                )
-            )
-        }
-
-        // Modules manifest: full per-module health + build variant.
-        // Uses a local sorted-keys encoder so `detail` dictionaries (and all
-        // JSON field names) come out in stable order for deterministic client
-        // consumption. `/v1/health` stays unchanged.
-        router.get("/v1/modules") { _, _ in
-            let modules = await ModuleRegistry.shared.all()
-            let response = await ModulesResponse.build(
-                from: modules,
-                engineVersion: EngineConfig.version,
-                buildVariant: BuildVariant.current.rawValue
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            let data = try encoder.encode(response)
-            return Response(
-                status: .ok,
-                headers: [.contentType: "application/json"],
-                body: .init(byteBuffer: ByteBuffer(data: data))
-            )
-        }
-
-        // Converted route families (engine#225 Phase B): session,
-        // TouchUp picker, and model management dispatch through the typed
-        // endpoint table — the same handler closures `InProcessTransport`
-        // binds (`SessionEndpoints`, `TouchUpEndpoints`,
-        // `ModelManagementEndpoints`), registered on the Hummingbird router
-        // by the generic adapter in `register(_:on:)`. Route identity comes
-        // from `EndpointSpecs`; the hand-written registrations these replace
-        // are gone, so a converted route cannot drift between transports.
-        // Accumulated with explicitly-typed `+=` steps rather than one `+`
-        // chain. The chained form made the Swift type-checker give up
-        // ("unable to type-check this expression in reasonable time"), and its
-        // second, misleading symptom was `cannot find 'sttDownloadEndpoints' in
-        // scope` — a downstream artifact of abandoning the whole expression,
-        // not a real symbol problem. It reproduced only on variants that omit
-        // a module (`YoozEngineLite`), because the `#if`-gated member makes the
-        // expression's shape differ per variant, so the merge gate's
-        // build-all-variants rule was failing on a formatting property of one
-        // expression. Keeping the type annotated and each step separate makes
-        // it cheap to check and stops the cost growing as variants are added.
-        var trustedEndpoints: [Endpoint] = SessionEndpoints.endpoints()
-        trustedEndpoints += TouchUpEndpoints.pickerEndpoints()
-        trustedEndpoints += ModelManagementEndpoints.endpoints(
-            activeSTTRepoDirName: { Self.activeSTTRepoDirName() }
-        )
-        trustedEndpoints += EngineStateEndpoints.endpoints()
-        trustedEndpoints += sttDownloadEndpoints()
+        // All non-Infinite REST routes dispatch through the shared typed
+        // `EndpointTable` (engine#225 Phase B), accumulated with explicit `+=`
+        // steps so Swift type-checking stays fast across every build variant.
+        var trustedEndpoints: [Endpoint] = [
+            ModulesEndpoints.healthEndpoint { [self] _ in
+                try await self.healthWireResponse()
+            },
+            ModulesEndpoints.modulesEndpoint(),
+        ]
+        trustedEndpoints += SessionEndpoints.endpoints()
+        trustedEndpoints += llmTableEndpoints()
+        trustedEndpoints += grammarTableEndpoints()
+        trustedEndpoints += vadTableEndpoints()
+        trustedEndpoints += sttTableEndpoints()
         register(EndpointTable.trusted(trustedEndpoints), on: router)
-
-        // LLM: Generate
-        router.post("/v1/llm/generate") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let body: LegacyLLMGenerateRequest
-            do {
-                body = try await request.decode(as: LegacyLLMGenerateRequest.self, context: context)
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-
-            // Resolve model type from name (default to light)
-            let modelType: LLMModelType
-            if let modelName = body.model {
-                guard let resolved = LLMModelType(rawValue: modelName) else {
-                    return errorResponse(
-                        status: .badRequest,
-                        message: "Unknown model: \(modelName). Available: \(LLMModelType.allCases.map(\.rawValue).joined(separator: ", "))",
-                        code: "invalid_model"
-                    )
-                }
-                modelType = resolved
-            } else {
-                modelType = .yoozLight
-            }
-
-            let startTime = CFAbsoluteTimeGetCurrent()
-            do {
-                let result = try await TouchUpEngine.shared.generate(
-                    prompt: body.prompt,
-                    systemPrompt: body.systemPrompt ?? "",
-                    modelType: modelType,
-                    workloadClass: body.workloadClass ?? .background
-                )
-                let timeMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
-                return try jsonResponse(LLMGenerateResponse(
-                    text: result,
-                    model: modelType.rawValue,
-                    tokensGenerated: nil,
-                    processingTimeMs: timeMs
-                ))
-            } catch is CancellationError {
-                // The request's Task was cancelled (client disconnect, or
-                // cancelled while queued at the GPU admission gate,
-                // engine#228). Rethrow instead of mapping to
-                // `generation_failed`: there is no client waiting for the
-                // 500, and mislabeling cancellations as generation failures
-                // corrupts the error-rate signal used to catch real
-                // regressions.
-                throw CancellationError()
-            } catch {
-                return errorResponse(
-                    status: .internalServerError,
-                    message: error.localizedDescription,
-                    code: "generation_failed"
-                )
-            }
-        }
-
-        // LLM: List + manage models (catalogue + preferred model +
-        // per-model preload / unload). Added for whisper's AI tab
-        // dropdown; see `.context/llm_sdk_handoff.md`. All routes guard
-        // on the `llm` module registry entry so slim variants return a
-        // uniform 501 instead of 404.
-
-        router.get("/v1/llm/models") { [self] _, _ -> Response in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let response = await Self.buildLLMModelsResponse()
-            return try jsonResponse(response)
-        }
-
-        // Status + HF download progress for the picker's active LLM
-        // tier. Mirrors `/v1/stt/status` so the consumer-side progress
-        // banner can poll either endpoint with the same shape.
-        //
-        // `progress` is nil when:
-        // - the active tier is already loaded (no download to track), or
-        // - the active tier is Apple Intelligence (no HF download), or
-        // - the backend has not yet been instantiated and no progress
-        //   has been observed.
-        // Otherwise `progress` is the live fraction the
-        // `loadModelContainer` callback last reported (including 1.0
-        // when the snapshot has finished streaming but `isLoaded`
-        // hasn't flipped yet — consumers treat that as "almost done").
-        router.get("/v1/llm/status") { [self] _, _ -> Response in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let engine = TouchUpEngine.shared
-            // `activeModel` is what the picker (`POST /v1/touchup/model`)
-            // mutates; `preferredModel` only tracks `POST /v1/llm/model`.
-            // Reading the active selection ensures the banner follows
-            // the user's pick across picker swaps.
-            let active = await engine.activeModel
-            let loaded: Bool
-            let progress: Double?
-            // engine#125: also surface the per-tier lifecycle state +
-            // last-load error for the active picker selection. The
-            // `loadStateValue` is only meaningful for tiers that ride
-            // through `enqueueLoad`; Foundation Models has no fetcher
-            // path so it stays at the inferred `loaded` boolean.
-            let loadStateValue: LoadState?
-            let lastError: String?
-            switch active {
-            case .yoozLight:
-                loaded = await engine.isLightModelLoaded
-                if loaded {
-                    progress = nil
-                } else {
-                    let fraction = await engine.downloadProgress(for: .yoozLight) ?? 0
-                    progress = fraction > 0 ? fraction : nil
-                }
-                loadStateValue = await engine.loadState(for: .yoozLight)
-                lastError = await engine.lastLoadError(for: .yoozLight)
-            case .yoozQuality:
-                loaded = await engine.isQualityModelLoaded
-                if loaded {
-                    progress = nil
-                } else {
-                    let fraction = await engine.downloadProgress(for: .yoozQuality) ?? 0
-                    progress = fraction > 0 ? fraction : nil
-                }
-                loadStateValue = await engine.loadState(for: .yoozQuality)
-                lastError = await engine.lastLoadError(for: .yoozQuality)
-            case .foundationModels:
-                loaded = await engine.isFoundationModelsLoaded
-                progress = nil
-                loadStateValue = loaded ? .ready : .idle
-                lastError = nil
-            }
-            let payload = LLMStatus(
-                loaded: loaded,
-                modelId: active.rawValue,
-                progress: progress,
-                state: loadStateValue,
-                lastError: lastError
-            )
-            return try jsonResponse(payload)
-        }
-
-        router.post("/v1/llm/model") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let body: LLMModelSelection
-            do {
-                body = try await request.decode(
-                    as: LLMModelSelection.self,
-                    context: context
-                )
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            guard let modelType = LLMModelType(rawValue: body.model) else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Unknown model: \(body.model). Available: \(LLMModelType.allCases.map(\.rawValue).joined(separator: ", "))",
-                    code: "invalid_model"
-                )
-            }
-            await TouchUpEngine.shared.setPreferredModel(modelType)
-            // Mirror GET's shape so whisper can reuse the decoder; the
-            // `current` field reflects the new selection.
-            let response = await Self.buildLLMModelsResponse()
-            return try jsonResponse(response)
-        }
-
-        router.post("/v1/llm/preload") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let body: LLMModelSelection
-            do {
-                body = try await request.decode(
-                    as: LLMModelSelection.self,
-                    context: context
-                )
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            guard let modelType = LLMModelType(rawValue: body.model) else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Unknown model: \(body.model)",
-                    code: "invalid_model"
-                )
-            }
-
-            // engine#125: default to fire-and-forget. Caller polls
-            // `/v1/llm/status` for completion. `?wait=true` opts
-            // into the pre-#125 blocking behavior for back-compat
-            // with whisper builds that haven't migrated to the
-            // polling-aware SDK yet.
-            let wait = parseWaitQuery(request.uri.query)
-            let engine = TouchUpEngine.shared
-            let task = await engine.enqueueLoad(modelType)
-
-            if wait {
-                // Back-compat path: await the load and return the
-                // legacy 200 + loaded info entry.
-                do {
-                    try await task.value
-                } catch {
-                    return errorResponse(
-                        status: .internalServerError,
-                        message: error.localizedDescription,
-                        code: "preload_failed"
-                    )
-                }
-                return try jsonResponse(
-                    Self.infoEntry(for: modelType, loaded: true)
-                )
-            }
-
-            // Fire-and-forget: return 202 with the picker entry in
-            // its current (loading) state. Consumers poll
-            // `/v1/llm/status` to observe the .ready / .failed
-            // transition. We do NOT await the task — the route
-            // returns while it runs in the background.
-            return try jsonResponse(
-                Self.infoEntry(for: modelType, loaded: false),
-                status: .accepted
-            )
-        }
-
-        router.post("/v1/llm/unload") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let body: LLMModelSelection
-            do {
-                body = try await request.decode(
-                    as: LLMModelSelection.self,
-                    context: context
-                )
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            guard let modelType = LLMModelType(rawValue: body.model) else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Unknown model: \(body.model)",
-                    code: "invalid_model"
-                )
-            }
-            await TouchUpEngine.shared.unload(modelType)
-            return try jsonResponse(Self.infoEntry(for: modelType, loaded: false))
-        }
-
-        router.post("/v1/llm/clear-cache") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            // `model` is optional here, unlike every other `/v1/llm/*`
-            // body (engine#299) — omitting it clears every loaded tier.
-            // `request.decode` fails on a genuinely empty body (zero
-            // bytes is not valid JSON, even though `{}` decodes fine to
-            // `model: nil`), so the empty-body case is collected and
-            // special-cased to the same "no model" request `{}` already
-            // produces, rather than being rejected as `invalid_request`.
-            let buffer: ByteBuffer
-            do {
-                buffer = try await request.body.collect(upTo: context.maxUploadSize)
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            let body: LLMClearCacheRequest
-            if buffer.readableBytes == 0 {
-                body = LLMClearCacheRequest(model: nil)
-            } else {
-                do {
-                    body = try JSONDecoder().decode(LLMClearCacheRequest.self, from: Data(buffer: buffer))
-                } catch {
-                    return errorResponse(
-                        status: .badRequest,
-                        message: "Invalid request body: \(error.localizedDescription)",
-                        code: "invalid_request"
-                    )
-                }
-            }
-            let modelType: LLMModelType?
-            if let modelID = body.model {
-                guard let resolved = LLMModelType(rawValue: modelID) else {
-                    return errorResponse(
-                        status: .badRequest,
-                        message: "Unknown model: \(modelID). Available: \(LLMModelType.allCases.map(\.rawValue).joined(separator: ", "))",
-                        code: "invalid_model"
-                    )
-                }
-                modelType = resolved
-            } else {
-                modelType = nil
-            }
-            let cleared = await TouchUpEngine.shared.clearCache(modelType)
-            return try jsonResponse(LLMClearCacheResponse(cleared: cleared.map(\.rawValue)))
-        }
 
         #if canImport(InfiniteModule)
         // Infinite: List available long-context models/modes.
@@ -2030,799 +1174,6 @@ final class APIServer: ObservableObject {
         }
         #endif
 
-        // TouchUp: Process text
-        router.post("/v1/touchup") { [self] request, context in
-            // TouchUp lives in LLMModule; gate by the LLM registry entry.
-            guard await ModuleRegistry.shared.isBundled("llm") else {
-                return moduleNotBundled("llm")
-            }
-            let body: TouchUpRequest
-            do {
-                body = try await request.decode(as: TouchUpRequest.self, context: context)
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-
-            if body.mode == .off {
-                // Off mode: regex-only processing (no LLM)
-                let result = await TouchUpEngine.shared.processRegexOnly(text: body.text)
-                return try jsonResponse(TouchUpResponse(
-                    result: result.text,
-                    mode: .off,
-                    processingTimeMs: Int(result.latencyMs),
-                    modelUsed: result.modelUsed.rawValue,
-                    warnings: nil
-                ))
-            }
-
-            // Route through the picker-aware path so the model the
-            // user picked via `POST /v1/touchup/model` is honored.
-            // For callers that never set a model, this is identical
-            // to the legacy `process(...)` path (default
-            // `activeModel == .yoozLight`).
-            let result = await TouchUpEngine.shared.processWithActiveModel(
-                text: body.text,
-                mode: body.mode,
-                workloadClass: body.workloadClass ?? .background,
-                contextVocabulary: body.contextVocabulary,
-                contextAppName: body.contextAppName,
-                contextScenario: body.contextScenario,
-                structureMode: body.structureMode,
-                bulletStyle: body.bulletStyle,
-                isPushToTalk: body.isPushToTalk,
-                enableLegacySpokenPunctuation: body.enableLegacySpokenPunctuation
-            )
-
-            var warnings: [String]?
-            if let reason = result.fallbackReason {
-                warnings = [reason]
-            }
-
-            return try jsonResponse(TouchUpResponse(
-                result: result.text,
-                mode: body.mode,
-                processingTimeMs: Int(result.latencyMs),
-                modelUsed: result.modelUsed.rawValue,
-                warnings: warnings,
-                structureKind: result.structureKind,
-                structureItemCount: result.structureItemCount,
-                stage1Used: result.stage1Used
-            ))
-        }
-
-        // TouchUp picker routes (`GET /v1/touchup/models`,
-        // `POST /v1/touchup/model`) are table-registered above
-        // (`TouchUpEndpoints`, engine#225 Phase B).
-
-        // Grammar: Check text
-        router.post("/v1/grammar/check") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("grammar") else {
-                return moduleNotBundled("grammar")
-            }
-            let body: GrammarCheckRequest
-            do {
-                body = try await request.decode(as: GrammarCheckRequest.self, context: context)
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-
-            #if canImport(GrammarModule)
-            guard GrammarEngine.shared.isAvailable else {
-                return errorResponse(
-                    status: .serviceUnavailable,
-                    message: "Grammar rules not loaded",
-                    code: "grammar_not_available"
-                )
-            }
-
-            let usePOS = body.usePOS ?? true
-            let result = await GrammarEngine.shared.check(
-                text: body.text,
-                categories: body.categories,
-                usePOS: usePOS
-            )
-            return try jsonResponse(GrammarCheckResponse(
-                result: result.result,
-                correctionsApplied: result.correctionsApplied,
-                ruleCount: GrammarEngine.shared.ruleCount
-            ))
-            #else
-            // Unreachable: the registry guard above returns before we get
-            // here in a variant that omits GrammarModule. Kept for
-            // exhaustive compilation in the slim variant (see the
-            // equivalent `/v1/vad/detect` comment).
-            return moduleNotBundled("grammar")
-            #endif
-        }
-
-        // VAD: Detect speech segments
-        //
-        // The route itself is always registered so that in slim variants
-        // (e.g. whisper, which embeds its own local VAD) clients get a
-        // uniform HTTP 501 `module_not_bundled` response from A4 / #28
-        // rather than Hummingbird's default 404. `VADRequest`/`VADResponse`
-        // live in `YoozEngineWire` (always linked), but `VADEngine` only
-        // exists when `VADModule` is linked, so the handler body needs the
-        // `#if canImport(VADModule)` gate around the engine call sites.
-        router.post("/v1/vad/detect") { [self] request, context in
-            guard await ModuleRegistry.shared.isBundled("vad") else {
-                return moduleNotBundled("vad")
-            }
-            #if canImport(VADModule)
-            let body: VADRequest
-            do {
-                body = try await request.decode(as: VADRequest.self, context: context)
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-
-            guard await VADEngine.shared.isLoaded else {
-                return errorResponse(
-                    status: .serviceUnavailable,
-                    message: "VAD model not loaded",
-                    code: "vad_not_loaded"
-                )
-            }
-
-            guard body.samples.count >= VADEngine.windowSize else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Samples too short; need at least \(VADEngine.windowSize) (32ms at 16kHz)",
-                    code: "samples_too_short"
-                )
-            }
-
-            do {
-                let shouldReset = body.reset ?? true
-                let segments = try await VADEngine.shared.detect(
-                    samples: body.samples,
-                    resetState: shouldReset
-                )
-                let responseSegments = segments.map { seg in
-                    SpeechSegment(startMs: seg.startMs, endMs: seg.endMs, probability: seg.probability)
-                }
-                return try jsonResponse(VADResponse(segments: responseSegments))
-            } catch {
-                return errorResponse(
-                    status: .internalServerError,
-                    message: error.localizedDescription,
-                    code: "vad_detection_failed"
-                )
-            }
-            #else
-            // Unreachable: the registry guard above returns before we get
-            // here in a variant that omits VADModule. Kept for exhaustive
-            // compilation in the slim variant.
-            return moduleNotBundled("vad")
-            #endif
-        }
-
-        // STT: Backend picker (canonical pattern, second adopter
-        // of #97). Same `models / activeId` shape as
-        // `/v1/touchup/models` so consumer apps can template a
-        // single ModelPickerStore<T> across pickers. STT-specific
-        // capability flags ride along as optional extensions. The
-        // legacy `STTEngineServerResponse` (current/available/
-        // hasBuiltInVAD) shape is intentionally dropped here — the
-        // capability bits live on `STTBackendInfo` so the SDK does
-        // not need a parallel codepath per shape.
-        router.get("/v1/stt/engine") { [self] _, _ in
-            #if canImport(STTModule)
-            let active = sttEngine.currentBackend
-            let activeLoaded = await sttEngine.isCurrentBackendLoaded()
-            let downloadedIds = await STTDownloadCoordinator.shared
-                .downloadedBackendIds(language: sttEngine.currentLanguage)
-            let fractions = await STTDownloadCoordinator.shared.inFlightFractions()
-            let backends = STTBackendID.allCases.map { backend in
-                self.sttBackendInfo(
-                    for: backend,
-                    active: active,
-                    activeLoaded: activeLoaded,
-                    downloadedIds: downloadedIds,
-                    downloadFractions: fractions
-                )
-            }
-            return STTBackendsResponse(
-                backends: backends,
-                activeId: active.rawValue
-            )
-            #elseif canImport(AppleSTTModule)
-            let active = await MainActor.run { currentSTTEngine }
-            let activeLoaded = await AppleSTTEngine.shared.isLoaded
-            let backends = APIServer.availableSTTEngines().map { backend in
-                self.sttEngineInfo(
-                    for: backend,
-                    active: active,
-                    activeLoaded: activeLoaded
-                )
-            }
-            return STTBackendsResponse(
-                backends: backends,
-                activeId: active.rawValue
-            )
-            #else
-            return moduleNotBundled("stt")
-            #endif
-        }
-
-        router.post("/v1/stt/engine") { [self] request, context in
-            #if canImport(STTModule)
-            let body: LegacySTTSetBackendRequest
-            do {
-                body = try await request.decode(
-                    as: LegacySTTSetBackendRequest.self, context: context
-                )
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-
-            // Accept canonical `id` first; fall back to legacy
-            // `engine` so a one-week-old SDK that posts
-            // `{ "engine": "parakeet" }` still works through one
-            // release. New clients post
-            // `{ "id": "parakeet", "preload": true }`.
-            //
-            // Reject conflicting values up-front — silently
-            // dropping `engine` when the client posts both
-            // `{"id":"parakeet","engine":"apple_stt"}` would
-            // mid-migration eat half a build script's intent
-            // with no diagnostic. 400 makes the bug observable.
-            if let id = body.id, let legacy = body.engine, id != legacy {
-                return errorResponse(
-                    status: .badRequest,
-                    message:
-                        "Both 'id' and legacy 'engine' set with conflicting values "
-                        + "('\(id)' vs '\(legacy)'); use 'id' only.",
-                    code: "invalid_request"
-                )
-            }
-            let rawId = body.id ?? body.engine
-            guard let resolvedId = rawId else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Missing 'id' (or legacy 'engine') field",
-                    code: "invalid_request"
-                )
-            }
-            guard let backend = STTBackendID(rawValue: resolvedId) else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Unknown engine '\(resolvedId)'. Available: "
-                        + STTBackendID.allCases.map(\.rawValue).joined(separator: ", "),
-                    code: "invalid_model"
-                )
-            }
-
-            await sttEngine.setBackend(backend)
-            await MainActor.run {
-                switch backend {
-                case .parakeet, .qwen3ASRPreview:
-                    currentSTTEngine = .parakeet
-                case .fastConformer:
-                    currentSTTEngine = .fastConformer
-                case .appleSTT:
-                    currentSTTEngine = .appleSTT
-                }
-                sttStreamCancel?()
-            }
-            // Note: `preload` is accepted on the wire for shape
-            // parity with `/v1/touchup/model`, but actual STT
-            // model loading happens lazily on the first
-            // `/v1/stt/load` or `/v1/stt/batch` call. Eager
-            // preload on backend switch is a future enhancement
-            // that requires routing the call through the
-            // current language — punt for now, document via the
-            // `preload` field's no-op behavior.
-            let activeLoaded = await sttEngine.isCurrentBackendLoaded()
-            let info = sttBackendInfo(
-                for: sttEngine.currentBackend,
-                active: sttEngine.currentBackend,
-                activeLoaded: activeLoaded
-            )
-            return try jsonResponse(info)
-            #elseif canImport(AppleSTTModule)
-            let body: LegacySTTSetBackendRequest
-            do {
-                body = try await request.decode(
-                    as: LegacySTTSetBackendRequest.self, context: context
-                )
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            if let id = body.id, let legacy = body.engine, id != legacy {
-                return errorResponse(
-                    status: .badRequest,
-                    message:
-                        "Both 'id' and legacy 'engine' set with conflicting values "
-                        + "('\(id)' vs '\(legacy)'); use 'id' only.",
-                    code: "invalid_request"
-                )
-            }
-            let rawId = body.id ?? body.engine
-            guard let resolvedId = rawId else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Missing 'id' (or legacy 'engine') field",
-                    code: "invalid_request"
-                )
-            }
-            guard resolvedId == STTEngineCode.appleSTT.rawValue else {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Unknown engine '\(resolvedId)'. Available: apple_stt",
-                    code: "invalid_model"
-                )
-            }
-            await MainActor.run {
-                currentSTTEngine = .appleSTT
-                sttStreamCancel?()
-            }
-            let activeLoaded = await AppleSTTEngine.shared.isLoaded
-            let info = sttEngineInfo(
-                for: .appleSTT,
-                active: .appleSTT,
-                activeLoaded: activeLoaded
-            )
-            return try jsonResponse(info)
-            #else
-            return moduleNotBundled("stt")
-            #endif
-        }
-
-        // STT: Available languages
-        router.get("/v1/stt/languages") { [self] _, _ -> Response in
-            #if canImport(STTModule)
-            let sttBundled = await ModuleRegistry.shared.isBundled("stt")
-            let appleBundled = await ModuleRegistry.shared.isBundled("apple_stt")
-            guard sttBundled || appleBundled else {
-                return moduleNotBundled("stt")
-            }
-            let payload = STTLanguagesResponse(languages: STTLanguage.allCases.map { lang in
-                STTLanguageInfo(
-                    code: lang.rawValue,
-                    name: lang.displayName,
-                    implemented: lang.isImplemented,
-                    family: lang.modelFamily.rawValue
-                )
-            })
-            return try jsonResponse(payload)
-            #elseif canImport(AppleSTTModule)
-            // Lite variant: surface the Apple STT language list without
-            // pulling STTModule's STTLanguage type.
-            guard await ModuleRegistry.shared.isBundled("apple_stt") else {
-                return moduleNotBundled("apple_stt")
-            }
-            let payload = STTLanguagesResponse(languages: AppleSTTLanguage.allCases.map { lang in
-                STTLanguageInfo(
-                    code: lang.rawValue,
-                    name: lang.rawValue.uppercased(),
-                    implemented: AppleSTTBackend.isAvailable(localeIdentifier: lang.bcp47),
-                    family: "apple"
-                )
-            })
-            return try jsonResponse(payload)
-            #else
-            return moduleNotBundled("stt")
-            #endif
-        }
-
-        // STT: Status — variant-aware dispatch between MLX and
-        // Apple STT engines. Main's unified `isCurrentBackendLoaded()`
-        // doesn't apply on the modular tree because AppleSTTEngine is
-        // a separate actor from YoozSTTEngine.
-        router.get("/v1/stt/status") { [self] _, _ -> Response in
-            let active = await MainActor.run { currentSTTEngine }
-            switch active {
-            case .parakeet, .fastConformer:
-                #if canImport(STTModule)
-                guard await ModuleRegistry.shared.isBundled("stt") else {
-                    return moduleNotBundled("stt")
-                }
-                let engine = YoozSTTEngine.shared
-                let running = engine.isRunning
-                // Mirror the `/v1/llm/status` filter (engine#143): nil
-                // when the model is loaded (banner hides) and nil when
-                // the residual fraction is 0 (cold engine, no download
-                // ever started). `engine.downloadProgress` is sticky —
-                // it ticks 0 -> 1.0 during the HF pull and is reset
-                // to 0 only at the start of the next `start()` or on
-                // `stop()`.
-                let progress: Double?
-                if running {
-                    progress = nil
-                } else {
-                    let fraction = engine.downloadProgress
-                    progress = fraction > 0 ? fraction : nil
-                }
-                // engine#125: also surface the lifecycle state +
-                // last error so consumers can distinguish
-                // "downloading" from "idle, no load started" from
-                // "previous load failed."
-                let stateValue = await MainActor.run { engine.loadState }
-                let errorValue = await MainActor.run { engine.lastLoadError }
-                let payload = STTStatus(
-                    loaded: running,
-                    language: running ? engine.currentLanguage.rawValue : nil,
-                    streaming: engine.isStreaming,
-                    progress: progress,
-                    state: stateValue,
-                    lastError: errorValue,
-                    encoderBackend: running ? engine.activeEncoderBackendLabel : nil
-                )
-                return try jsonResponse(payload)
-                #else
-                return moduleNotBundled("stt")
-                #endif
-            case .appleSTT:
-                #if canImport(AppleSTTModule)
-                guard await ModuleRegistry.shared.isBundled("apple_stt") else {
-                    return moduleNotBundled("apple_stt")
-                }
-                let engine = AppleSTTEngine.shared
-                let loaded = await engine.isLoaded
-                let lang = await engine.currentLanguage
-                let streaming = await engine.isStreaming
-                let payload = STTStatus(
-                    loaded: loaded,
-                    language: loaded ? lang.rawValue : nil,
-                    streaming: streaming,
-                    progress: nil,
-                    state: loaded ? .ready : .idle,
-                    lastError: nil
-                )
-                return try jsonResponse(payload)
-                #else
-                return moduleNotBundled("apple_stt")
-                #endif
-            }
-        }
-
-        // STT: Load model (MLX path) — kept for back-compat with whisper
-        // clients that call `STTClient.loadModel` ahead of the first batch.
-        // Lite variants (no MLX) return 501 for this route; use
-        // `POST /v1/stt/engine` to select Apple STT and the Apple backend
-        // will load on the first batch request.
-        router.post("/v1/stt/load") { [self] request, context in
-            #if canImport(STTModule)
-            guard await ModuleRegistry.shared.isBundled("stt") else {
-                return moduleNotBundled("stt")
-            }
-            let body = try await request.decode(as: STTLoadRequest.self, context: context)
-            let language: STTLanguage
-            do {
-                language = try parseLanguage(body.language)
-            } catch let error as STTRequestError {
-                return errorResponse(
-                    status: .badRequest,
-                    message: error.message,
-                    code: error.code
-                )
-            }
-            let allowFetch = body.allowFetch ?? true
-
-            // engine#125: default to fire-and-forget. Caller polls
-            // `/v1/stt/status` for completion. `?wait=true` opts
-            // into the pre-#125 blocking behavior for back-compat
-            // with whisper builds that haven't migrated to the
-            // polling-aware SDK yet.
-            let wait = parseWaitQuery(request.uri.query)
-
-            // Enqueue the load on a background Task and let
-            // YoozSTTEngine track the in-flight state. Both the
-            // qwen3 fetcher drain and the engine.start() call run
-            // inside the body so the state machine spans the entire
-            // load pipeline (not just the parakeet ParakeetModel
-            // init).
-            let task = await sttEngine.enqueueLoad(language: language) {
-                try await self.runSTTLoad(
-                    language: language,
-                    allowFetch: allowFetch
-                )
-            }
-
-            if wait {
-                // Back-compat path: await the load and return the
-                // legacy 200 + STTStatus(loaded: true).
-                // loaded == true so progress must be nil per the
-                // /v1/stt/status contract (engine#145) — otherwise
-                // consumers that read the load response directly
-                // would render "Downloading... 100%" on a loaded
-                // engine.
-                do {
-                    try await task.value
-                } catch let asrError as Qwen3ASRError {
-                    return mapQwen3BatchError(asrError)
-                } catch let fetchFailure as FetchFailure {
-                    return mapFetchFailure(fetchFailure)
-                } catch {
-                    return mapSTTLoadError(error)
-                }
-                return try jsonResponse(STTStatus(
-                    loaded: true,
-                    language: language.rawValue,
-                    streaming: false,
-                    progress: nil,
-                    state: .ready,
-                    lastError: nil,
-                    encoderBackend: sttEngine.activeEncoderBackendLabel
-                ))
-            }
-
-            // Fire-and-forget: return 202 immediately with the
-            // current (loading) state. Consumers poll
-            // `/v1/stt/status` to observe the .ready / .failed
-            // transition.
-            return try jsonResponse(
-                STTStatus(
-                    loaded: false,
-                    language: language.rawValue,
-                    streaming: false,
-                    progress: nil,
-                    state: .loading,
-                    lastError: nil
-                ),
-                status: .accepted
-            )
-            #else
-            return moduleNotBundled("stt")
-            #endif
-        }
-
-        // STT: Batch transcribe — routes to the currently selected engine.
-        router.post("/v1/stt/batch") { [self] request, context in
-            let body: BatchSTTRequest
-            do {
-                let buffer = try await request.body.collect(upTo: context.maxUploadSize)
-                body = try BatchSTTRequest.decodeWire(Data(buffer: buffer))
-            } catch {
-                return errorResponse(
-                    status: .badRequest,
-                    message: "Invalid request body: \(error.localizedDescription)",
-                    code: "invalid_request"
-                )
-            }
-            // Read active engine AFTER body upload finishes so an engine switch
-            // mid-upload cannot race the atomic `expectedBackend` guard.
-            let active = await MainActor.run { currentSTTEngine }
-            if let expectedBackend = body.expectedBackend {
-                let actualBackend: String
-                switch active {
-                case .appleSTT:
-                    actualBackend = STTEngineCode.appleSTT.rawValue
-                case .parakeet, .fastConformer:
-                    #if canImport(STTModule)
-                    actualBackend = YoozSTTEngine.shared.currentBackend.rawValue
-                    #else
-                    actualBackend = active.rawValue
-                    #endif
-                }
-                if expectedBackend != actualBackend {
-                    return errorResponse(
-                        status: .conflict,
-                        message: "Expected STT backend '\(expectedBackend)' but active backend is '\(actualBackend)'",
-                        code: "backend_mismatch"
-                    )
-                }
-            }
-            let batchContext = body.context?.validated()
-
-            switch active {
-            case .parakeet, .fastConformer:
-                #if canImport(STTModule)
-                guard await ModuleRegistry.shared.isBundled("stt") else {
-                    return moduleNotBundled("stt")
-                }
-                let language: STTLanguage
-                do {
-                    language = try parseLanguage(body.language)
-                } catch let error as STTRequestError {
-                    return errorResponse(
-                        status: .badRequest,
-                        message: error.message,
-                        code: error.code
-                    )
-                }
-                let engine = YoozSTTEngine.shared
-                do {
-                    try await engine.start(language: language)
-                } catch {
-                    return errorResponse(
-                        status: .internalServerError,
-                        message: error.localizedDescription,
-                        code: "model_load_failed"
-                    )
-                }
-                let mode = AudioMode(rawValue: body.mode) ?? .normal
-                let wantsAligned = body.aligned ?? false
-                if wantsAligned {
-                    // qwen3 doesn't emit token-level timestamps —
-                    // fall through to the plain transcribe path and
-                    // return empty `tokens` rather than throwing
-                    // `stt_not_loaded`. Callers that rely on
-                    // alignment (whisper ChunkProcessor's chunk-
-                    // boundary dedup) degrade gracefully to the
-                    // un-aligned path on qwen3.
-                    if engine.currentBackend == .qwen3ASRPreview {
-                        return try await handleQwen3BatchRoute(
-                            engine: engine,
-                            request: body,
-                            language: language,
-                            context: batchContext,
-                            aligned: true
-                        )
-                    }
-                    // Parakeet already computes aligned tokens internally for
-                    // the finalized/draft split; `batchTranscribeAligned`
-                    // surfaces them. We still derive the full text from the
-                    // token stream so the top-level `text` field stays
-                    // consistent with the alignment.
-                    let aligned: STTModule.TranscriptionResult
-                    do {
-                        aligned = try await engine.batchTranscribeAligned(
-                            samples: body.samples,
-                            mode: mode,
-                            language: language,
-                            context: batchContext,
-                            biasingIntent: body.biasingIntent
-                        )
-                    } catch YoozSTTError.notReady {
-                        // Distinguishable from silent-input 200s: callers
-                        // get an explicit 503 when the model never came up.
-                        return errorResponse(
-                            status: .serviceUnavailable,
-                            message: "STT model is not loaded; call /v1/stt/load first",
-                            code: "stt_not_loaded"
-                        )
-                    } catch {
-                        return errorResponse(
-                            status: .internalServerError,
-                            message: error.localizedDescription,
-                            code: "stt_aligned_failed"
-                        )
-                    }
-                    let wireTokens = aligned.tokens.map { tok in
-                        AlignedToken(
-                            text: tok.text,
-                            start: tok.start,
-                            end: tok.end
-                        )
-                    }
-                    let fullText = aligned.text
-                    return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                        text: fullText,
-                        finalized: fullText,
-                        draft: "",
-                        language: language.rawValue,
-                        tokens: wireTokens
-                    ))
-                }
-                // Dispatch on the engine's active backend. The
-                // legacy `batchTranscribe` path is Parakeet-only;
-                // for qwen3 we route through
-                // `batchTranscribeQwen3Throwing` which dispatches
-                // to the `Qwen3ASRBackend` actor. Without this
-                // dispatch, /v1/stt/batch with a qwen3-active
-                // engine silently returned `.empty` because the
-                // Parakeet `createBatchTranscriber` was nil after a
-                // qwen3 load — the user saw "ASR not working" on
-                // every qwen3 recording even though the model was
-                // loaded and reported state=.ready.
-                if engine.currentBackend == .qwen3ASRPreview {
-                    return try await handleQwen3BatchRoute(
-                        engine: engine,
-                        request: body,
-                        language: language,
-                        context: batchContext,
-                        aligned: false
-                    )
-                }
-                let result: ParakeetResult
-                do {
-                    result = try await engine.batchTranscribeText(
-                        samples: body.samples,
-                        mode: mode,
-                        language: language,
-                        context: batchContext,
-                        biasingIntent: body.biasingIntent
-                    )
-                } catch YoozSTTError.notReady {
-                    return errorResponse(
-                        status: .serviceUnavailable,
-                        message: "STT model is not loaded for the requested language",
-                        code: "stt_not_loaded"
-                    )
-                }
-                return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                    text: result.text,
-                    finalized: result.finalized,
-                    draft: result.draft,
-                    language: language.rawValue
-                ))
-                #else
-                return moduleNotBundled("stt")
-                #endif
-            case .appleSTT:
-                #if canImport(AppleSTTModule)
-                guard await ModuleRegistry.shared.isBundled("apple_stt") else {
-                    return moduleNotBundled("apple_stt")
-                }
-                let languageCode = body.language
-                guard let language = AppleSTTLanguage.from(rawCode: languageCode) else {
-                    return errorResponse(
-                        status: .badRequest,
-                        message: "Unknown language for Apple STT: \(languageCode)",
-                        code: "invalid_language"
-                    )
-                }
-                let engine = AppleSTTEngine.shared
-                do {
-                    try await engine.start(language: language)
-                } catch {
-                    return errorResponse(
-                        status: .internalServerError,
-                        message: error.localizedDescription,
-                        code: "apple_stt_start_failed"
-                    )
-                }
-                let wantsAligned = body.aligned ?? false
-                do {
-                    if wantsAligned {
-                        let aligned = try await engine.batchTranscribeAligned(samples: body.samples, context: batchContext)
-                        let wireTokens = aligned.tokens.map { tok in
-                            AlignedToken(
-                                text: tok.text,
-                                start: tok.start,
-                                end: tok.end
-                            )
-                        }
-                        return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                            text: aligned.transcription,
-                            finalized: aligned.transcription,
-                            draft: "",
-                            language: language.rawValue,
-                            tokens: wireTokens
-                        ))
-                    }
-                    let text = try await engine.batchTranscribe(samples: body.samples, context: batchContext)
-                    return try jsonResponse(YoozEngineWire.TranscriptionResult(
-                        text: text,
-                        finalized: text,
-                        draft: "",
-                        language: language.rawValue
-                    ))
-                } catch {
-                    return errorResponse(
-                        status: .internalServerError,
-                        message: error.localizedDescription,
-                        code: "apple_stt_failed"
-                    )
-                }
-                #else
-                return moduleNotBundled("apple_stt")
-                #endif
-            }
-        }
-
         return router
     }
 
@@ -2947,7 +1298,7 @@ final class APIServer: ObservableObject {
 
                 var appleConfigured = false
                 var appleBuffer: [Float] = []
-                var appleContextState = WSSTTContextState()
+                var appleContextState = STTStreamContextBinder()
                 appleBuffer.reserveCapacity(16_000 * 30)  // ~30 s typical recording
 
                 sttLogger.info("STT WebSocket client connected (apple_stt)")
@@ -3026,7 +1377,7 @@ final class APIServer: ObservableObject {
                             var nextContextState = appleContextState
                             do {
                                 try nextContextState.bind(startRequest.context)
-                            } catch let bindError as WSSTTContextBindError {
+                            } catch let bindError as STTStreamContextBindError {
                                 await sendError(
                                     bindError.message,
                                     code: .staleSessionGeneration
@@ -3085,7 +1436,7 @@ final class APIServer: ObservableObject {
 
                             do {
                                 try appleContextState.bind(resetRequest.context)
-                            } catch let bindError as WSSTTContextBindError {
+                            } catch let bindError as STTStreamContextBindError {
                                 await sendError(
                                     bindError.message,
                                     code: .staleSessionGeneration,
@@ -3236,7 +1587,7 @@ final class APIServer: ObservableObject {
             var qwen3LanguageHint: String = "English"
             // Per-connection contextual biasing state with monotonic
             // sessionGeneration tracking (ENG-202).
-            var contextState = WSSTTContextState()
+            var contextState = STTStreamContextBinder()
             // Wall clock at session start for the telemetry record
             // emitted on `final`. Set when the qwen3 session is
             // configured (matches "stream start" semantics).
@@ -3388,7 +1739,7 @@ final class APIServer: ObservableObject {
                         var nextContextState = contextState
                         do {
                             try nextContextState.bind(startRequest.context)
-                        } catch let bindError as WSSTTContextBindError {
+                        } catch let bindError as STTStreamContextBindError {
                             await sendError(
                                 bindError.message,
                                 code: .staleSessionGeneration
@@ -3514,7 +1865,7 @@ final class APIServer: ObservableObject {
 
                         do {
                             try contextState.bind(resetRequest.context)
-                        } catch let bindError as WSSTTContextBindError {
+                        } catch let bindError as STTStreamContextBindError {
                             await sendError(
                                 bindError.message,
                                 code: .staleSessionGeneration,
@@ -3847,25 +2198,6 @@ final class APIServer: ObservableObject {
     }
 }
 
-enum STTRequestError: Error {
-    case invalidLanguage(String)
-    case notImplemented(String)
-
-    var message: String {
-        switch self {
-        case .invalidLanguage(let code): return "Unknown language: \(code)"
-        case .notImplemented(let name): return "Language not implemented: \(name)"
-        }
-    }
-
-    var code: String {
-        switch self {
-        case .invalidLanguage: return "invalid_language"
-        case .notImplemented: return "not_implemented"
-        }
-    }
-}
-
 // MARK: - WebSocket cancel box
 
 /// Shared single-flag abort signal for WebSocket STT sessions. Writes come
@@ -3967,39 +2299,15 @@ extension APIServer {
     }
 
     #if canImport(LLMModule)
-    /// Build a single-model entry for the `/v1/llm/*` responses.
-    /// `latencyHintMs` comes from `LLMModelType.latencyHintMs` (the
-    /// registry single source of truth; a private copy here went stale
-    /// across the v2 -> v3 repoint, PR #283 review). Keeps the JSON wire
-    /// shape homogeneous across GET + preload + unload responses.
     nonisolated static func infoEntry(
         for modelType: LLMModelType,
         loaded: Bool
     ) -> YoozEngineWire.LLMModelInfo {
-        YoozEngineWire.LLMModelInfo(
-            id: modelType.rawValue,
-            displayName: modelType.displayName,
-            sizeBytes: modelType.estimatedSize,
-            loaded: loaded,
-            latencyHintMs: modelType.latencyHintMs,
-            purpose: modelType.purpose,
-            // engine#308: the alias the catalogue already accepts on input,
-            // now visible on output so a consumer can match its own config.
-            huggingFaceID: modelType.huggingFaceID
-        )
+        LLMEndpoints.infoEntry(for: modelType, loaded: loaded)
     }
 
-    /// Build the full `GET /v1/llm/models` body: one row per catalogued
-    /// model (engine#303), not a hardcoded light/quality pair — this is the
-    /// "what can I choose from" surface for consumer apps. Async because the
-    /// load state + preferred-model flag live inside the TouchUpEngine actor.
     nonisolated static func buildLLMModelsResponse() async -> LLMModelsResponse {
-        let info = await TouchUpEngine.shared.getModelInfo()
-        let current = await TouchUpEngine.shared.preferredModel.rawValue
-        return LLMModelsResponse(
-            current: current,
-            available: info.map { infoEntry(for: $0.type, loaded: $0.isLoaded) }
-        )
+        await LLMEndpoints.buildModelsResponse()
     }
     #endif
 }

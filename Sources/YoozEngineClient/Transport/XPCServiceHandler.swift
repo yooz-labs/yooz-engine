@@ -557,13 +557,8 @@ public final class XPCServiceListenerDelegate: NSObject, NSXPCListenerDelegate, 
     }
 }
 
-/// Millisecond projection used by the request-forensics logging above
-/// (#280) — `Duration` has no built-in `Double` millisecond accessor.
-/// `public` so `YoozEngineInProcess`'s matching STT-batch forensic logging
-/// (`InProcessTransport.handleBatch`) can share it rather than duplicate it.
+/// Millisecond projection alias preserved for existing forensic logging
+/// callers — delegates to `YoozEngineWire`'s `Duration.millisecondsDouble`.
 public extension Duration {
-    var milliseconds: Double {
-        let (seconds, attoseconds) = components
-        return Double(seconds) * 1_000 + Double(attoseconds) / 1_000_000_000_000_000
-    }
+    var milliseconds: Double { millisecondsDouble }
 }

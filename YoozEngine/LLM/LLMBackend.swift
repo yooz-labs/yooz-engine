@@ -100,8 +100,10 @@ public struct LLMModelType: RawRepresentable, Hashable, Sendable, CaseIterable {
     /// Fast proofread tier. Yooz-Light v3, fused 6-bit on the KD
     /// Qwen3.5-0.8B QAT base (yooz-benchmark#29).
     public static let yoozLight = LLMModelType(rawValue: "yooz-light-v3")!
-    /// High-quality rewrite tier. Yooz-Quality v3, fused 6-bit on the KD
-    /// Qwen3.5-4B QAT base. Replaces the former Qwen3.5-9B fallback.
+    /// High-quality rewrite tier. Yooz-Quality v3 — shared 4-bit Qwen3.5-4B
+    /// base + dual LoRA adapters (`nava-touchup` + `nava-structure`, ~2.4 GB),
+    /// with offline fallback to the legacy fused checkpoint. Replaces the
+    /// former Qwen3.5-9B fallback.
     public static let yoozQuality = LLMModelType(rawValue: "yooz-quality-v3")!
     /// General instruct / classify base — untuned QAT-lean KD, same lineage
     /// as the proofreading tiers but NOT a TouchUp head (`purpose == .general`).

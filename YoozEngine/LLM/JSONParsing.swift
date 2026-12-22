@@ -13,21 +13,12 @@ private let logger = Logger(subsystem: "live.yooz.engine", category: "JSONParsin
 /// Response from proofreading (fast model)
 struct ProofreadResponse: Codable, Sendable {
     let result: String
-
-    init(result: String) {
-        self.result = result
-    }
 }
 
 /// Response from validation + proofreading (quality model)
 struct ValidateResponse: Codable, Sendable {
     let result: String
     let keep: [Bool]
-
-    init(result: String, keep: [Bool]) {
-        self.result = result
-        self.keep = keep
-    }
 }
 
 // MARK: - Parsing Functions
@@ -83,6 +74,7 @@ func parseValidateResponse(
     _ response: String,
     fallback: String,
     numReplacements: Int
+    // swiftlint:disable:next large_tuple
 ) -> (text: String, keepDecisions: [Bool], success: Bool) {
     // Default to reverting all replacements when parsing fails (safer)
     let defaultKeep = Array(repeating: false, count: numReplacements)
@@ -130,24 +122,28 @@ private func isPlaceholderEcho(_ result: String) -> Bool {
 // MARK: - Helper Functions
 
 /// Strip a single leading and trailing markdown code fence (```json ... ```
-/// or ``` ... ```) if both are present. Models occasionally wrap their JSON
-/// output in a fenced block on long inputs (engine #134). Without stripping,
-/// the direct `JSONDecoder` decode path fails because of the backticks, and
-/// `extractJSONCandidates` is forced to scan past fence noise to find the
-/// object. Stripping the fence first keeps the direct-decode path working
-/// on the well-formed case and narrows the surface that the candidate
-/// scanner has to recover from. If no fully-paired fence is found (e.g. an
-/// opening fence with no newline before the body, or only one ``` in the
-/// string) the original input is returned unchanged so downstream parsing
-/// is unaffected.
-private func stripMarkdownFence(_ text: String) -> String {
+/// or ``` ... ```) if both are present.
+///
+/// - Parameters:
+///   - text: Raw model output.
+///   - requireClosingAtEnd: When `true`, the trimmed text must end with ```
+///     (rejecting trailing chatter after the closing fence, as required by
+///     `StructurePipeline.parseStructuredPlan`). When `false`, scans backwards
+///     for the last closing ``` fence.
+func stripMarkdownFence(_ text: String, requireClosingAtEnd: Bool = false) -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.hasPrefix("```") else { return text }
 
     // Find the first newline (separates the opening fence's language tag from
-    // the body) and the last ``` in the string (closing fence).
+    // the body).
     guard let firstNewline = trimmed.firstIndex(of: "\n") else { return text }
     let afterOpen = trimmed.index(after: firstNewline)
+    if requireClosingAtEnd {
+        guard trimmed.hasSuffix("```") else { return text }
+        let beforeClose = trimmed.index(trimmed.endIndex, offsetBy: -3)
+        guard beforeClose > afterOpen else { return text }
+        return String(trimmed[afterOpen..<beforeClose])
+    }
     guard let closeRange = trimmed.range(of: "```", options: .backwards),
           closeRange.lowerBound > afterOpen else {
         return text

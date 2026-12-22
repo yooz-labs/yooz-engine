@@ -359,10 +359,3 @@ final class Qwen3ASRM4ProProfileTests: XCTestCase {
         return Double(info.resident_size) / 1_048_576.0
     }
 }
-
-private extension Duration {
-    var millisecondsDouble: Double {
-        Double(components.seconds) * 1000.0
-            + Double(components.attoseconds) / 1_000_000_000_000_000.0
-    }
-}

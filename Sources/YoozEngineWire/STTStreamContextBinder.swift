@@ -1,15 +1,37 @@
 // STTStreamContextBinder.swift
-// YoozEngineClient
+// YoozEngineWire
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import Foundation
-import YoozEngineWire
+
+/// Typed error raised when an STT stream `"config"` or `"reset"` frame carries
+/// a stale, duplicate, or unversioned `sessionGeneration` on a generation-tracked
+/// stream (engine#320, ENG-202). Never contains raw hotwords or `domainHint`.
+public enum STTStreamContextBindError: Error, LocalizedError, Sendable, Equatable {
+    case staleSessionGeneration(String)
+
+    public var statusCode: Int { 409 }
+    public var code: String { "stale_session_generation" }
+
+    public var message: String {
+        switch self {
+        case .staleSessionGeneration(let detail):
+            return detail
+        }
+    }
+
+    public var errorDescription: String? { message }
+}
 
 /// Tracks per-stream contextual biasing metadata and monotonic
 /// `sessionGeneration` binding so prewarmed streams bind fresh context per
 /// recording and reject stale out-of-order context across recording boundaries
 /// (engine#320, ENG-202).
+///
+/// Single home in `YoozEngineWire` shared by loopback WebSocket streams
+/// (`APIServer`), in-process streams (`InProcessSTTStreamSession`), and SDK
+/// client streams (`WebSocketSTTStreamSession`).
 ///
 /// Privacy: `CustomStringConvertible`, `CustomDebugStringConvertible`, and all
 /// error messages expose counts and generation numbers only — never raw
@@ -36,8 +58,8 @@ public struct STTStreamContextBinder: Sendable, Equatable, CustomStringConvertib
     ///   preserves `lastAcceptedGeneration`.
     /// - `context != nil`: Sanitizes via `validated()`. When a generation has
     ///   already been accepted on this stream, requires `incoming > previous`
-    ///   (rejecting stale, duplicate, or unversioned non-nil contexts with a
-    ///   typed `409 stale_session_generation` error without mutating state).
+    ///   (rejecting stale, duplicate, or unversioned non-nil contexts with
+    ///   `STTStreamContextBindError.staleSessionGeneration` without mutating state).
     @discardableResult
     public mutating func bind(_ context: STTContext?) throws -> STTContext? {
         guard let context else {
@@ -48,18 +70,14 @@ public struct STTStreamContextBinder: Sendable, Equatable, CustomStringConvertib
         let sanitized = context.validated()
         if let incoming = sanitized.sessionGeneration {
             if let previous = lastAcceptedGeneration, incoming <= previous {
-                throw YoozEngineError.serverError(
-                    statusCode: 409,
-                    code: "stale_session_generation",
-                    message: "Rejected stale STT session generation \(incoming) (current: \(previous))"
+                throw STTStreamContextBindError.staleSessionGeneration(
+                    "Rejected stale STT session generation \(incoming) (current: \(previous))"
                 )
             }
             lastAcceptedGeneration = incoming
         } else if let previous = lastAcceptedGeneration {
-            throw YoozEngineError.serverError(
-                statusCode: 409,
-                code: "stale_session_generation",
-                message: "Rejected unversioned STT context on generation-tracked stream (current: \(previous))"
+            throw STTStreamContextBindError.staleSessionGeneration(
+                "Rejected unversioned STT context on generation-tracked stream (current: \(previous))"
             )
         }
 

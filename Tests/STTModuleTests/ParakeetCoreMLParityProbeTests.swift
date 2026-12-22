@@ -246,9 +246,7 @@ final class ParakeetCoreMLParityProbeTests: XCTestCase {
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> Double {
-        let elapsed = ContinuousClock.now - start
-        return Double(elapsed.components.seconds) * 1000.0
-            + Double(elapsed.components.attoseconds) / 1e15
+        start.duration(to: .now).millisecondsDouble
     }
 
     private static func resolveCachedParakeetDir() -> String? {

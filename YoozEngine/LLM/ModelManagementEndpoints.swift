@@ -20,14 +20,24 @@ private let logger = Logger(
 /// module-owned; the one STT-owned input — the active STT model's hub repo
 /// dir name, which the delete route refuses to remove — is injected as a
 /// closure so this file does not depend on `STTModule` (whose linkage varies
-/// by build variant; Lite has none and injects `{ nil }`). Before the table,
-/// both transports carried a full copy of all three handlers plus the
-/// `llmInventoryInputs` assembly; the only behavioral daylight between the
-/// copies was error rendering (the in-process copy rethrew raw delete/cleanup
-/// failures where the loopback wrapped them in `delete_failed` /
-/// `cleanup_failed`) — both now speak the loopback's typed codes.
+/// by build variant; Lite has none and injects `{ nil }`).
 public enum ModelManagementEndpoints {
     public static func endpoints(
+        activeSTTRepoDirName: @escaping @Sendable () -> String?
+    ) -> [Endpoint] {
+        endpoints(
+            engine: .shared,
+            storeFactory: { ModelStore() },
+            activeSTTRepoDirName: activeSTTRepoDirName
+        )
+    }
+
+    /// Testable internal entry point allowing unit tests to inject an isolated
+    /// `TouchUpEngine`, temp-directory `ModelStore`, and custom `activeSTTRepoDirName`
+    /// without touching the singleton or the machine's real Hugging Face cache.
+    static func endpoints(
+        engine: TouchUpEngine,
+        storeFactory: @escaping @Sendable () -> ModelStore,
         activeSTTRepoDirName: @escaping @Sendable () -> String?
     ) -> [Endpoint] {
         [
@@ -37,9 +47,9 @@ public enum ModelManagementEndpoints {
             // (Parakeet, legacy) so nothing consuming disk is hidden. See
             // `ModelStore.inventory`.
             Endpoint(EndpointSpecs.modelsInventory) { _ in
-                let store = ModelStore()
+                let store = storeFactory()
                 let rows = await store.inventory(
-                    llm: llmInventoryInputs(),
+                    llm: llmInventoryInputs(engine: engine),
                     activeSTTRepoDirName: activeSTTRepoDirName()
                 )
                 let models = rows.map {
@@ -52,41 +62,75 @@ public enum ModelManagementEndpoints {
                 }
                 return try WireResponse.json(ManagedModelsResponse(models: models))
             },
-            // `DELETE /v1/models/:id` — remove one model's reclaimable
-            // on-disk copies. Unloads it from memory only after the disk
-            // delete succeeds (a failed delete leaves the model fully
-            // usable, not unloaded-but-present); refuses to delete the
-            // active model (409).
+            // `DELETE /v1/models/:id` — remove one model's (or shared-base
+            // LoRA adapter's) reclaimable on-disk copies. Unloads it from
+            // memory only after the disk delete succeeds (a failed delete
+            // leaves the model fully usable, not unloaded-but-present);
+            // refuses to delete an active model, an active shared base, or
+            // an adapter actively bound on loaded `yooz-quality-v3` (409).
             Endpoint(EndpointSpecs.modelsDelete) { request in
-                // Defensive only: unreachable through either transport —
-                // the table's matcher never dispatches this endpoint
-                // without capturing `:id`, and the loopback adapter
-                // extracts it via the router. Kept as a typed 400 (not a
-                // force-unwrap) so a hypothetical future caller that
-                // hand-builds a WireRequest fails loudly and safely.
                 guard let id = request.pathParameters["id"] else {
                     throw WireError(
                         status: 400, code: "invalid_request",
                         message: "Missing 'id' path parameter"
                     )
                 }
-                let store = ModelStore()
+                let store = storeFactory()
 
                 if let modelType = LLMModelType(rawValue: id) {
-                    let active = await TouchUpEngine.shared.activeModel
-                    if active.rawValue == id {
+                    let active = await engine.activeModel
+                    if active.rawValue == modelType.rawValue {
                         throw WireError(
                             status: 409, code: "model_active",
                             message: "Cannot delete the active model '\(id)'"
                         )
                     }
-                    let descriptor = LLMModelCatalog.cacheDescriptors().first { $0.id == id }
+                    if modelType == .yoozInstruct4B,
+                       await engine.isSharedBaseActiveForQuality() {
+                        throw WireError(
+                            status: 409, code: "model_active",
+                            message: "Cannot delete shared base '\(id)' while "
+                                + "'\(TouchUpModelSelection.yoozQuality.rawValue)' is active in shared-base mode"
+                        )
+                    }
+                    let descriptor = LLMModelCatalog.cacheDescriptors()
+                        .first { $0.id == modelType.rawValue }
                     do {
                         let reclaimed = try await store.deleteModel(
                             hfRepoDirName: descriptor?.hfRepoDirName,
                             modelsDirSubdir: descriptor?.modelsDirSubdir
                         )
-                        await TouchUpEngine.shared.unload(modelType)
+                        await engine.unload(modelType)
+                        return try WireResponse.json(
+                            DeleteModelResult(id: id, reclaimedBytes: reclaimed)
+                        )
+                    } catch {
+                        logger.error(
+                            "DELETE /v1/models/\(id) failed: \(error.localizedDescription)"
+                        )
+                        throw WireError(
+                            status: 500, code: "delete_failed",
+                            message: "Failed to delete '\(id)': \(error.localizedDescription)"
+                        )
+                    }
+                }
+
+                if let adapter = LLMModelCatalog.adapter(id: id) {
+                    let boundAdapters = await engine.activeBoundQualityAdapterIDs()
+                    if boundAdapters.contains(adapter.id) {
+                        throw WireError(
+                            status: 409, code: "model_active",
+                            message: "Cannot delete adapter '\(id)' while it is actively bound on loaded "
+                                + "'\(TouchUpModelSelection.yoozQuality.rawValue)'"
+                        )
+                    }
+                    let descriptor = LLMModelCatalog.cacheDescriptors()
+                        .first { $0.id == adapter.id }
+                    do {
+                        let reclaimed = try await store.deleteModel(
+                            hfRepoDirName: descriptor?.hfRepoDirName,
+                            modelsDirSubdir: descriptor?.modelsDirSubdir
+                        )
                         return try WireResponse.json(
                             DeleteModelResult(id: id, reclaimedBytes: reclaimed)
                         )
@@ -135,7 +179,7 @@ public enum ModelManagementEndpoints {
             // collapse superseded snapshots + drop duplicates a
             // higher-priority copy supersedes. Idempotent.
             Endpoint(EndpointSpecs.modelsCleanup) { _ in
-                let store = ModelStore()
+                let store = storeFactory()
                 do {
                     let report = try await store.cleanupAll(
                         descriptors: LLMModelCatalog.cacheDescriptors()
@@ -158,29 +202,39 @@ public enum ModelManagementEndpoints {
     }
 
     /// LLM rows for the model-management inventory: the cache descriptors
-    /// paired with live display/loaded/active state. Single copy — both
-    /// transports previously duplicated this assembly.
-    ///
-    /// `loaded` comes from `getModelInfo()` (catalogue-wide, engine#303),
-    /// not the TouchUp picker rows: the picker only ever names its three
-    /// selectable entries (yooz-light-v3 / yooz-quality-v3 /
-    /// foundation-models), so a generate-only catalogue model resident via
-    /// `/v1/llm/generate` or `/v1/llm/preload` would otherwise report
-    /// `loaded: false` here even while genuinely occupying memory.
-    /// `displayName` / `isActive` stay picker-sourced — `isActive` is
-    /// specifically "is this the TouchUp picker's active model", which is
-    /// correctly always `false` for a model the picker cannot select.
-    static func llmInventoryInputs() async -> [ModelStore.LLMInventoryInput] {
-        let picker = await TouchUpEngine.shared.availableModels()
-        let info = await TouchUpEngine.shared.getModelInfo()
+    /// paired with live display/loaded/active state. Reflects actively bound
+    /// shared-base adapters and `yooz-instruct-4b` when `yooz-quality-v3` is
+    /// active in shared-base mode so `GET /v1/models` `deletable` flags match
+    /// `DELETE /v1/models/:id`'s 409 guards.
+    static func llmInventoryInputs(
+        engine: TouchUpEngine = .shared
+    ) async -> [ModelStore.LLMInventoryInput] {
+        let picker = await engine.availableModels()
+        let info = await engine.getModelInfo()
+        let boundAdapters = await engine.activeBoundQualityAdapterIDs()
+        let sharedBaseActive = await engine.isSharedBaseActiveForQuality()
+        let qualityLoadedWithSharedBase = await engine.isQualityModelLoaded && !boundAdapters.isEmpty
+
         return LLMModelCatalog.cacheDescriptors().map { descriptor in
+            if LLMModelCatalog.adapter(id: descriptor.id) != nil {
+                let isBound = boundAdapters.contains(descriptor.id)
+                return ModelStore.LLMInventoryInput(
+                    descriptor: descriptor,
+                    displayName: descriptor.id,
+                    loaded: isBound,
+                    isActive: isBound
+                )
+            }
             let row = picker.first { $0.id == descriptor.id }
-            let loaded = info.first { $0.type.rawValue == descriptor.id }?.isLoaded ?? false
+            let catalogLoaded = info.first { $0.type.rawValue == descriptor.id }?.isLoaded ?? false
+            let isSharedBase = descriptor.id == LLMModelType.yoozInstruct4B.rawValue
+            let loaded = catalogLoaded || (isSharedBase && qualityLoadedWithSharedBase)
+            let isActive = (row?.isActive ?? false) || (isSharedBase && sharedBaseActive)
             return ModelStore.LLMInventoryInput(
                 descriptor: descriptor,
                 displayName: row?.displayName ?? descriptor.id,
                 loaded: loaded,
-                isActive: row?.isActive ?? false
+                isActive: isActive
             )
         }
     }

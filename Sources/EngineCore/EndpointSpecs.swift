@@ -20,11 +20,25 @@ import Foundation
 public enum EndpointSpecs {
     // MARK: - Converted (table-dispatched on both transports)
 
+    // Health & module manifest — handlers in `ModulesEndpoints` (EngineCore).
+    public static let health = EndpointSpec(.get, "/v1/health")
+    public static let modules = EndpointSpec(.get, "/v1/modules")
+
     // Session family — handlers in `SessionEndpoints` (EngineCore).
     public static let sessionBegin = EndpointSpec(.post, "/v1/session/begin")
     public static let sessionEnd = EndpointSpec(.post, "/v1/session/end")
 
-    // TouchUp picker family — handlers in `TouchUpEndpoints` (LLMModule).
+    // LLM family — handlers in `LLMEndpoints` (LLMModule).
+    public static let llmGenerate = EndpointSpec(.post, "/v1/llm/generate")
+    public static let llmModels = EndpointSpec(.get, "/v1/llm/models")
+    public static let llmStatus = EndpointSpec(.get, "/v1/llm/status")
+    public static let llmSetModel = EndpointSpec(.post, "/v1/llm/model")
+    public static let llmPreload = EndpointSpec(.post, "/v1/llm/preload")
+    public static let llmUnload = EndpointSpec(.post, "/v1/llm/unload")
+    public static let llmClearCache = EndpointSpec(.post, "/v1/llm/clear-cache")
+
+    // TouchUp family — handlers in `TouchUpEndpoints` (LLMModule).
+    public static let touchUp = EndpointSpec(.post, "/v1/touchup")
     public static let touchUpModels = EndpointSpec(.get, "/v1/touchup/models")
     public static let touchUpSetModel = EndpointSpec(.post, "/v1/touchup/model")
     // Explicit download / cancel, decoupled from the active selection
@@ -34,6 +48,19 @@ public enum EndpointSpecs {
     public static let touchUpCancelDownload = EndpointSpec(.post, "/v1/touchup/download/cancel")
     // TouchUp prefix KV prewarm (ENG-602).
     public static let touchUpPrewarm = EndpointSpec(.post, "/v1/touchup/prewarm")
+
+    // Grammar & VAD families — handlers in `GrammarEndpoints` / `VADEndpoints`.
+    public static let grammarCheck = EndpointSpec(.post, "/v1/grammar/check")
+    public static let vadDetect = EndpointSpec(.post, "/v1/vad/detect")
+
+    // STT family — handlers in `STTEndpoints` / `STTDownloadEndpoints` (STTModule)
+    // and `AppleSTTEndpoints` (AppleSTTModule fallback on Lite).
+    public static let sttEngine = EndpointSpec(.get, "/v1/stt/engine")
+    public static let sttSetEngine = EndpointSpec(.post, "/v1/stt/engine")
+    public static let sttLanguages = EndpointSpec(.get, "/v1/stt/languages")
+    public static let sttStatus = EndpointSpec(.get, "/v1/stt/status")
+    public static let sttLoad = EndpointSpec(.post, "/v1/stt/load")
+    public static let sttBatch = EndpointSpec(.post, "/v1/stt/batch")
     // STT explicit download / cancel (engine#291), the speech-side twin of
     // the touch-up pair above. Table-registered so BOTH transports carry
     // them — a hand-registered APIServer route would be loopback-only and
@@ -58,32 +85,25 @@ public enum EndpointSpecs {
     /// `InProcessTransport`'s table) must cover exactly this set —
     /// `EndpointTableTests` pins the table side.
     public static let converted: [EndpointSpec] = [
+        health, modules,
         sessionBegin, sessionEnd,
-        touchUpModels, touchUpSetModel,
+        llmGenerate, llmModels, llmStatus, llmSetModel, llmPreload, llmUnload, llmClearCache,
+        touchUp, touchUpModels, touchUpSetModel,
         touchUpDownload, touchUpCancelDownload,
         touchUpPrewarm,
+        grammarCheck, vadDetect,
+        sttEngine, sttSetEngine, sttLanguages, sttStatus, sttLoad, sttBatch,
         sttDownload, sttCancelDownload,
         modelsInventory, modelsDelete, modelsCleanup,
         engineState,
     ]
 
-    // MARK: - Legacy (hand-implemented per transport; conversion tracked on #225)
+    // MARK: - Legacy (loopback-only Infinite routes)
 
     // Internal: `legacy` and `all` are read only inside EngineCore (the
     // `RouteManifest` projection) and by `EngineCoreTests` via `@testable`;
     // only `converted` is a cross-module contract (the transport bindings).
     static let legacy: [EndpointSpec] = [
-        EndpointSpec(.get, "/v1/health"),
-        EndpointSpec(.get, "/v1/modules"),
-
-        EndpointSpec(.post, "/v1/llm/generate"),
-        EndpointSpec(.get, "/v1/llm/models"),
-        EndpointSpec(.get, "/v1/llm/status"),
-        EndpointSpec(.post, "/v1/llm/model"),
-        EndpointSpec(.post, "/v1/llm/preload"),
-        EndpointSpec(.post, "/v1/llm/unload"),
-        EndpointSpec(.post, "/v1/llm/clear-cache"),
-
         EndpointSpec(.get, "/v1/infinite/models"),
         EndpointSpec(.post, "/v1/infinite/model"),
         EndpointSpec(.get, "/v1/infinite/status"),
@@ -96,19 +116,6 @@ public enum EndpointSpecs {
         EndpointSpec(.post, "/v1/infinite/sessions/:sessionID/resume"),
         EndpointSpec(.post, "/v1/infinite/sessions/:sessionID/fork"),
         EndpointSpec(.delete, "/v1/infinite/sessions/:sessionID"),
-
-        EndpointSpec(.post, "/v1/touchup"),
-
-        EndpointSpec(.post, "/v1/grammar/check"),
-
-        EndpointSpec(.post, "/v1/vad/detect"),
-
-        EndpointSpec(.get, "/v1/stt/engine"),
-        EndpointSpec(.post, "/v1/stt/engine"),
-        EndpointSpec(.get, "/v1/stt/languages"),
-        EndpointSpec(.get, "/v1/stt/status"),
-        EndpointSpec(.post, "/v1/stt/load"),
-        EndpointSpec(.post, "/v1/stt/batch"),
     ]
 
     /// The full REST surface, converted + legacy.

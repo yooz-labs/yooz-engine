@@ -136,7 +136,16 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
     func resetSession(context: STTContext?) async throws {
         let bound = try lock.withLock {
             guard !closeTriggered else { throw Self.closedError("reset") }
-            let bound = try contextBinder.bind(context)
+            let bound: STTContext?
+            do {
+                bound = try contextBinder.bind(context)
+            } catch let bindError as STTStreamContextBindError {
+                throw YoozEngineError.serverError(
+                    statusCode: bindError.statusCode,
+                    code: bindError.code,
+                    message: bindError.message
+                )
+            }
             switch backend {
             case .parakeet(let transcriber):
                 transcriber.reset()

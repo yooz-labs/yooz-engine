@@ -2461,8 +2461,7 @@ final class ParakeetTDTBiasingTests: XCTestCase {
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> Double {
-        let d = start.duration(to: .now)
-        return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+        start.duration(to: .now).millisecondsDouble
     }
 
     private static func percentile(_ values: [Double], _ p: Double) -> Double {

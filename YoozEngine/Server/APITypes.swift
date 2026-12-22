@@ -96,57 +96,9 @@ extension TouchUpPrewarmResponse: ResponseEncodable {}
 extension GrammarCheckResponse: ResponseEncodable {}
 extension VADResponse: ResponseEncodable {}
 
-// MARK: - Legacy STT engine-selection decode shim
-//
-// `POST /v1/stt/engine` decode-only concern: pre-#99 clients post
-// `{"engine": "parakeet"}`; current clients post `{"id": "parakeet",
-// "preload": true}`. The canonical shared `STTSetBackendRequest`
-// (`YoozEngineWire`) only has the modern shape — this shim is what the
-// route handler actually decodes the raw body into, then resolves `id ??
-// engine` itself. Kept local (not promoted to `YoozEngineWire`) because no
-// other transport needs the legacy fallback: the SDK only ever encodes the
-// modern shape, and the in-process transport has no equivalent legacy
-// callers to support. `Codable` (not just `Decodable`) so tests can encode
-// a legacy-shaped payload directly rather than hand-building JSON strings.
-struct LegacySTTSetBackendRequest: Codable {
-    let id: String?
-    let preload: Bool?
-    let engine: String?
-}
-
-/// `POST /v1/llm/generate` decode-only concern: some pre-SDK callers post
-/// the snake_case `system_prompt` spelling. The canonical shared
-/// `LLMGenerateRequest` (`YoozEngineWire`) carries only the camelCase key —
-/// this shim is what the route handler actually decodes the raw body into,
-/// accepting both spellings. Same pattern (and same rationale) as
-/// `LegacySTTSetBackendRequest` above: legacy tolerance stays a
-/// loopback-server concern, keeping the shared DTO free of
-/// transport-specific compat baggage. `workloadClass` (engine#228) is
-/// camelCase only — new with #228, so no second spelling is grandfathered
-/// in; an unknown value fails the typed decode → 400 `invalid_request` (a
-/// declared scheduling class is explicit caller intent; a silent downgrade
-/// would hide a client-side typo or version skew).
-struct LegacyLLMGenerateRequest: Decodable {
-    let prompt: String
-    let model: String?
-    let systemPrompt: String?
-    let workloadClass: MLXWorkloadClass?
-
-    private enum CodingKeys: String, CodingKey {
-        case prompt, model, systemPrompt, system_prompt, workloadClass
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.prompt = try container.decode(String.self, forKey: .prompt)
-        self.model = try container.decodeIfPresent(String.self, forKey: .model)
-        self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt)
-            ?? container.decodeIfPresent(String.self, forKey: .system_prompt)
-        self.workloadClass = try container.decodeIfPresent(
-            MLXWorkloadClass.self, forKey: .workloadClass
-        )
-    }
-}
+// Legacy request shims (`LegacySTTSetBackendRequest` in `EngineCore`,
+// `LegacyLLMGenerateRequest` in `LLMModule`) are shared across both
+// loopback and in-process transports via `EndpointTable`.
 
 // MARK: - WebSocket STT Messages
 //
@@ -239,57 +191,6 @@ struct WSSTTResetAck: Encodable {
     }
 }
 
-/// Server-side error raised when a WebSocket `"config"` or `"reset"` frame
-/// carries a stale or missing `sessionGeneration`. Never contains hotwords.
-enum WSSTTContextBindError: Error, Sendable {
-    case staleSessionGeneration(String)
-
-    var message: String {
-        switch self {
-        case .staleSessionGeneration(let detail):
-            return detail
-        }
-    }
-}
-
-/// Server-side per-connection `STTContext` binder for `/v1/stt/stream`
-/// (ENG-202). Mirrors `YoozEngineClient.STTStreamContextBinder` so loopback
-/// WebSocket streams enforce identical monotonic `sessionGeneration` and
-/// zero-bleed clear semantics as in-process and XPC streams.
-struct WSSTTContextState: Sendable, Equatable {
-    private(set) var boundContext: STTContext?
-    private(set) var lastAcceptedGeneration: UInt64?
-
-    @discardableResult
-    mutating func bind(_ context: STTContext?) throws -> STTContext? {
-        guard let context else {
-            boundContext = nil
-            return nil
-        }
-
-        let sanitized = context.validated()
-        if let incoming = sanitized.sessionGeneration {
-            if let previous = lastAcceptedGeneration, incoming <= previous {
-                throw WSSTTContextBindError.staleSessionGeneration(
-                    "Rejected stale STT session generation \(incoming) (current: \(previous))"
-                )
-            }
-            lastAcceptedGeneration = incoming
-        } else if let previous = lastAcceptedGeneration {
-            throw WSSTTContextBindError.staleSessionGeneration(
-                "Rejected unversioned STT context on generation-tracked stream (current: \(previous))"
-            )
-        }
-
-        boundContext = sanitized
-        return sanitized
-    }
-
-    mutating func clearBoundContext() {
-        boundContext = nil
-    }
-}
-
 /// Stable wire-level warning codes the engine emits over WS. The
 /// `rawValue` is what crosses the wire; clients branch on it. Kept
 /// as a typed enum so the compiler catches typos at the engine
@@ -312,17 +213,12 @@ struct WSSTTWarning: Encodable {
     let message: String
 }
 
-// MARK: - Infinite Picker (engine-owned long-context module)
+// MARK: - Infinite Wire Conformances
 //
-// Not moved to `YoozEngineWire` (#225): Infinite is loopback-only by design
-// (its only consumer is the super-yooz host; `YoozEngineInProcess` doesn't
-// even depend on `InfiniteModule`, per `RouteParityAllowlist` in
-// `Sources/EngineCore/RouteManifest.swift`)
-// and isn't one of the families the issue names. `InfiniteModelInfo` etc.
-// already live once, in `InfiniteModule` — this is only the Hummingbird
-// conformance, same pattern as the TouchUp picker below.
+// Infinite DTOs now live once in `YoozEngineWire/InfiniteWireTypes.swift`,
+// shared by `InfiniteModule` and `YoozEngineClient`. Only Hummingbird
+// `ResponseEncodable` conformances stay here.
 
-#if canImport(InfiniteModule)
 extension InfiniteModelInfo: ResponseEncodable {}
 extension InfiniteModelsResponse: ResponseEncodable {}
 extension InfiniteStatus: ResponseEncodable {}
@@ -332,4 +228,3 @@ extension InfiniteAppendSessionResponse: ResponseEncodable {}
 extension InfiniteGenerateSessionResponse: ResponseEncodable {}
 extension InfiniteCheckpointSessionResponse: ResponseEncodable {}
 extension InfiniteDeleteSessionResponse: ResponseEncodable {}
-#endif

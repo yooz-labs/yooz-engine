@@ -274,28 +274,12 @@ public actor STTDownloadCoordinator {
     private func runQwen3Download(runID: UUID) async throws {
         let fetcher = Qwen3ASRModelFetcher()
         let modelDir = Qwen3ASRModelFetcher.defaultModelDir
-        var totalBytes: Int64 = 0
-        var completedBytes: Int64 = 0
-        var currentFileDone: Int64 = 0
-
-        for try await progress in await fetcher.download(into: modelDir) {
-            try Task.checkCancellation()
-            switch progress {
-            case let .manifestResolved(total, _):
-                totalBytes = total
-            case .fileStarted:
-                currentFileDone = 0
-            case let .fileBytes(_, completed, _):
-                currentFileDone = completed
-            case let .fileFinished(_, bytes):
-                completedBytes += bytes
-                currentFileDone = 0
-            case .tokenizerPrepStarted, .tokenizerPrepFinished, .done:
-                continue
-            }
-            guard totalBytes > 0 else { continue }
-            let fraction = Double(completedBytes + currentFileDone) / Double(totalBytes)
-            await setFraction(min(fraction, 0.999), for: .qwen3ASRPreview, runID: runID)
+        try await fetcher.downloadWithProgress(
+            into: modelDir,
+            publishStep: 0.0,
+            maxFraction: 0.999
+        ) { [weak self] fraction in
+            await self?.setFraction(fraction, for: .qwen3ASRPreview, runID: runID)
         }
     }
 }

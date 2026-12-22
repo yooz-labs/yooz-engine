@@ -81,7 +81,7 @@ public enum LLMModelCatalog {
                 huggingFaceID: "YoozLabs/Yooz-Quality-v3-Qwen3.5-4B",
                 displayName: "Yooz-Quality",
                 description: "High quality rewriting (~1s)",
-                estimatedSize: 3277 * 1024 * 1024,  // ~3.2 GB (fused 6-bit)
+                estimatedSize: 2460 * 1024 * 1024,  // ~2.4 GB (shared 4-bit base + dual LoRA adapters)
                 latencyHintMs: 1200,
                 purpose: .proofread
             ),

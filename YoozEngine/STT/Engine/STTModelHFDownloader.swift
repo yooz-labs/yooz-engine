@@ -94,7 +94,11 @@ enum STTModelHFDownloader {
             throw STTHFDownloadError.unsupportedLanguage(language)
         }
         logger.info(
-            "Resolving HF snapshot for \(language.rawValue, privacy: .public) → \(repo.namespace, privacy: .public)/\(repo.name, privacy: .public) (localFilesOnly=\(localFilesOnly, privacy: .public))"
+            """
+            Resolving HF snapshot for \(language.rawValue, privacy: .public) → \
+            \(repo.namespace, privacy: .public)/\(repo.name, privacy: .public) \
+            (localFilesOnly=\(localFilesOnly, privacy: .public))
+            """
         )
         let progressHandler: (@Sendable (ByteProgressSnapshotUpdate) -> Void)?
         if let handler = progress {
@@ -132,43 +136,9 @@ enum STTModelHFDownloader {
     /// the user could fix (permissions, disk full).
     static func isCached(for language: STTLanguage) -> Bool {
         guard let repo = repoID(for: language) else { return false }
-        let snapshotsRoot = HubCache().snapshotsDirectory(repo: repo, kind: .model)
-
-        let snapshots: [URL]
-        do {
-            snapshots = try FileManager.default.contentsOfDirectory(
-                at: snapshotsRoot,
-                includingPropertiesForKeys: nil
-            )
-        } catch let error as NSError where error.code == NSFileReadNoSuchFileError {
-            return false
-        } catch {
-            logger.warning(
-                "isCached probe failed for \(repo.namespace, privacy: .public)/\(repo.name, privacy: .public): \(error.localizedDescription, privacy: .public) — assuming uncached"
-            )
-            return false
+        return HubSnapshotProbe.hubCacheSnapshots(for: repo).contains { snapshot in
+            HubSnapshotProbe.hasRequiredModelFiles(in: snapshot, requiredExtensions: ["safetensors"])
         }
-
-        for snapshot in snapshots {
-            guard FileManager.default.fileExists(
-                atPath: snapshot.appendingPathComponent("config.json").path
-            ) else { continue }
-            let entries: [URL]
-            do {
-                entries = try FileManager.default.contentsOfDirectory(
-                    at: snapshot, includingPropertiesForKeys: nil
-                )
-            } catch {
-                logger.warning(
-                    "isCached snapshot read failed at \(snapshot.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                )
-                continue
-            }
-            if entries.contains(where: { $0.pathExtension == "safetensors" }) {
-                return true
-            }
-        }
-        return false
     }
 
     /// Build a `HuggingFace.Repo.ID` from the language's `huggingFaceID`
@@ -178,19 +148,11 @@ enum STTModelHFDownloader {
     /// the contract so this should never fire in practice).
     static func repoID(for language: STTLanguage) -> Repo.ID? {
         guard let id = language.huggingFaceID else { return nil }
-        let parts = id.split(
-            separator: "/", maxSplits: 1, omittingEmptySubsequences: true
-        )
-        guard parts.count == 2,
-              !parts[0].isEmpty,
-              !parts[1].isEmpty else {
+        guard let repo = HubSnapshotProbe.repoID(for: id) else {
             logger.error("Malformed HF id \(id, privacy: .public) for \(language.rawValue, privacy: .public)")
             return nil
         }
-        return Repo.ID(
-            namespace: String(parts[0]),
-            name: String(parts[1])
-        )
+        return repo
     }
 }
 
