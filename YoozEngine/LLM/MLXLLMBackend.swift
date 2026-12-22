@@ -3,7 +3,6 @@
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
-import CryptoKit
 import EngineCore
 import Foundation
 import os.log
@@ -14,115 +13,14 @@ import MLXLMCommon
 #endif
 
 #if canImport(MLXHuggingFace)
-import MLXHuggingFace
-// `#huggingFaceTokenizerLoader()` expands into code that calls
-// `Tokenizers.AutoTokenizer.from(modelFolder:)` and `HuggingFace.HubClient`
-// constructors, so both modules must be in scope at the call site.
-import Tokenizers
 import HuggingFace
+import MLXHuggingFace
+import Tokenizers
 #endif
 
-private let logger = Logger(subsystem: "live.yooz.engine", category: "MLXLLMBackend")
+let mlxLLMBackendLogger = Logger(subsystem: "live.yooz.engine", category: "MLXLLMBackend")
 
 #if canImport(MLXLMCommon)
-/// Verified pre-user prefix KV snapshot keyed by `(modelId, adapterId, systemPromptSHA256, tokenCount)`.
-/// Captured strictly after prefix-only prefill (BEFORE any user/assistant tokens) as
-/// evaluated row-contiguous `MLXArray` tensors. Note that `contiguous()` may alias the
-/// underlying buffer when already row-contiguous; cross-turn isolation still holds because
-/// MLX arrays are functionally immutable/COW (`KVCacheSimple` and `MambaCache` updates
-/// rebind new arrays, and MLX only mutates buffers with a single reference).
-///
-/// Stored in `HotKVSnapshotCache` (LRU bounded by `<= 192 MiB` and `3` slots by default)
-/// so multiple adapters/prompts (e.g. `vanilla:stage1`, `nava-touchup:full`,
-/// `nava-touchup:standard`) stay warm simultaneously without cross-adapter contamination.
-struct CachedPromptKVSnapshot: HotKVSnapshotEntry {
-    let modelId: String
-    let adapterId: String
-    let systemPromptSHA256: String
-    let systemPrompt: String
-    let tokenCount: Int
-    let prefixTokenIDs: [Int]
-    let layerStates: [[MLXArray]]
-    let estimatedBytes: Int
-    let isVerifiedPreUser: Bool
-
-    init(
-        modelId: String,
-        adapterId: String = LoRAAdapterRegistry.vanillaAdapterID,
-        systemPromptSHA256: String,
-        systemPrompt: String,
-        tokenCount: Int,
-        prefixTokenIDs: [Int],
-        layerStates: [[MLXArray]],
-        estimatedBytes: Int? = nil,
-        isVerifiedPreUser: Bool
-    ) {
-        self.modelId = modelId
-        self.adapterId = adapterId
-        self.systemPromptSHA256 = systemPromptSHA256
-        self.systemPrompt = systemPrompt
-        self.tokenCount = tokenCount
-        self.prefixTokenIDs = prefixTokenIDs
-        self.layerStates = layerStates
-        self.estimatedBytes = estimatedBytes ?? estimateLayerStatesBytes(layerStates)
-        self.isVerifiedPreUser = isVerifiedPreUser
-    }
-}
-
-/// Telemetry from the most recent `generate()` call (internal `@testable` seam for evals).
-struct MLXGenerateMetrics: Sendable {
-    let adapterId: String
-    let usedCachedPrefix: Bool
-    let prefixTokenCount: Int
-    let userTokenCount: Int
-    let promptTokenCount: Int
-    let generationTokenCount: Int
-    let ttftMs: Double
-    let generateTimeMs: Double
-    let tokensPerSecond: Double
-    let totalMs: Double
-    let layerCount: Int
-    let trimmableLayerCount: Int
-    let nonTrimmableLayerCount: Int
-    let attentionOffsetsAfterPrefix: [Int]
-    let firstLayerOffsetAfterGeneration: Int
-    var hasValidSnapshotAfterGenerate: Bool
-}
-
-/// Prepared prefix tokenization boundary computed from `[.system, .user("_")]` vs `.user("A")`.
-struct PreparedSystemPrefix {
-    let tokenCount: Int
-    let prefixTokenIDs: [Int]
-    let prefixTokens: MLXArray
-}
-
-/// Inputs to `resolvePrefixCacheForGeneration` (grouped so parameter count stays within SwiftLint bounds).
-struct PrefixRestoreInput {
-    let matchedSnapshot: CachedPromptKVSnapshot?
-    let coldPrefix: PreparedSystemPrefix?
-    let sysCount: Int
-}
-
-/// Result of resolving whether generation can reuse a restored prefix snapshot, prefill a cold
-/// prefix, or fall back to feeding the full `[system, user]` prompt in a clean cache.
-struct PrefixRestoreResolution {
-    let cache: [KVCache]
-    let capturedSnapshot: CachedPromptKVSnapshot?
-    let usedCached: Bool
-    let usesFullPrompt: Bool
-    let shouldInvalidateSnapshot: Bool
-}
-
-/// Metadata passed into `prefillPrefixAndSnapshot` so parameter count stays within SwiftLint bounds.
-private struct PrefixSnapshotSpec {
-    let prefix: PreparedSystemPrefix
-    let modelId: String
-    let adapterId: String
-    let systemPrompt: String
-    let systemPromptSHA256: String
-    let parameters: GenerateParameters
-}
-
 /// Per-generate-call result captured inside the `container.perform`
 /// closure and returned to the actor for post-processing. Lifted into a
 /// struct so the closure return type stays under the swiftlint
@@ -164,7 +62,7 @@ actor MLXLLMBackend: LLMBackend {
     private var isDownloadActive = false
 
     private let bundleIdentifier: String
-    private let localDirectoryOverride: URL?
+    let localDirectoryOverride: URL?
 
     /// Coalesces concurrent `load()` calls across actor suspension points so
     /// two callers never race `loadModelContainer(...)` or double-register
@@ -175,14 +73,14 @@ actor MLXLLMBackend: LLMBackend {
     private var inFlightLoadWaiterIDs: Set<UUID> = []
 
     #if canImport(MLXLMCommon)
-    private var modelContainer: ModelContainer?
+    var modelContainer: ModelContainer?
 
     /// Byte-budgeted multi-slot Hot-KV LRU (`<= 192 MiB`, default 3 slots),
     /// keyed by `(modelId, adapterId, systemPromptSHA256, tokenCount)`.
-    private var promptKVCache = HotKVSnapshotCache<CachedPromptKVSnapshot>()
+    var promptKVCache = HotKVSnapshotCache<CachedPromptKVSnapshot>()
 
     /// Reusable runtime multi-adapter registry (`"vanilla"` + named BF16 adapters).
-    private let loraRegistry = LoRAAdapterRegistry()
+    let loraRegistry = LoRAAdapterRegistry()
 
     /// Why the most recent `generate()` call's stream stopped (engine#279
     /// review — a `.length` stop is a silent truncation otherwise). Internal
@@ -220,347 +118,6 @@ actor MLXLLMBackend: LLMBackend {
 
     private func applyResidency(_ directive: MLXResidencyDirective) {
         Self.applyGlobalResidency(directive)
-    }
-
-    /// Resolve a locally-bundled/preinstalled snapshot directory for `modelType`
-    /// so a packaged app loads its embedded model with no Hugging Face fetch.
-    /// Started as a mirror of `YoozSTTEngine.getModelDirectory`'s probe order
-    /// but diverges since engine#284 (the app-group and nested-XPC host-app
-    /// candidates below are LLM-only for now; STT is the tracked follow-up),
-    /// and is keyed by `modelType.rawValue` (e.g. `yooz-quality-v3`) since
-    /// multiple LLM tiers coexist. `config.json` is the readiness sentinel; a partial drop returns
-    /// nil and the caller falls through to the HF path. In-process, `Bundle.main`
-    /// is the host app, where whisper copies the model to
-    /// `Contents/Resources/<id>/` (a folder-reference resource).
-    private static func bundledModelDirectory(for modelType: LLMModelType) -> URL? {
-        let id = modelType.rawValue
-        var candidates: [URL] = [
-            EngineConfig.modelsDirectory.appendingPathComponent(id)
-        ]
-        // Shared app-group models directory (engine#284): the production
-        // path for a sandboxed XPC service to see the consumer app's
-        // bundled model. The app seeds its bundled copy there on first
-        // launch (APFS clone); both processes carry the same
-        // `YoozAppGroupIdentifier` Info.plist key (the engine#227 weights
-        // wiring), so the probe works identically in-process and in the
-        // service.
-        if let groupID = Bundle.main.object(
-            forInfoDictionaryKey: "YoozAppGroupIdentifier"
-        ) as? String,
-            let sharedModels = AppGroupWeightsLocation.sharedModelsDirectory(
-                groupIdentifier: groupID
-            ) {
-            candidates.append(sharedModels.appendingPathComponent(id))
-        }
-        if let resourcePath = Bundle.main.resourcePath {
-            let resourceDir = URL(fileURLWithPath: resourcePath)
-            candidates.append(
-                resourceDir.appendingPathComponent("Models").appendingPathComponent(id)
-            )
-            candidates.append(resourceDir.appendingPathComponent(id))
-        }
-        candidates += hostAppResourceCandidates(
-            forNestedServiceAt: Bundle.main.bundleURL, id: id
-        )
-        return firstModelDirectory(containingConfigIn: candidates)
-    }
-
-    /// Host-app resource candidates for a NESTED XPC service (the whisper#267
-    /// packaging): inside the service, `Bundle.main` is the `.xpc` bundle at
-    /// `<app>/Contents/XPCServices/<service>.xpc`, so the host app's own
-    /// `Contents/Resources` — where a consumer bundles its zero-download
-    /// model — is invisible to the `resourcePath` probes above and the
-    /// service re-downloaded a model the app already carries (engine#284).
-    /// Returns the host app's `Resources/Models/<id>` and `Resources/<id>`
-    /// (same order the in-process probes use), or `[]` when `bundleURL` is
-    /// not under `Contents/XPCServices/` (in-process builds, the menu-bar
-    /// app, tests). Pure + static: derivation is testable without a real
-    /// bundle.
-    ///
-    /// KNOWN LIMIT (verified live on a Release whisper build, engine#284):
-    /// a SANDBOXED service is silently denied file access to the host
-    /// app's Resources, so under the App Sandbox these candidates never
-    /// match and the app-group seed above is the mechanism that actually
-    /// fires. Kept because the probe is fail-safe by construction (a
-    /// denied read just fails the `config.json` check and the caller falls
-    /// through) and it makes UNSANDBOXED nested layouts — the dev
-    /// harnesses — resolve the bundle with no seed step.
-    static func hostAppResourceCandidates(
-        forNestedServiceAt bundleURL: URL, id: String
-    ) -> [URL] {
-        let components = bundleURL.pathComponents
-        guard components.count >= 3,
-              components[components.count - 2] == "XPCServices",
-              components[components.count - 3] == "Contents"
-        else { return [] }
-        let hostResources = bundleURL
-            .deletingLastPathComponent() // XPCServices
-            .deletingLastPathComponent() // Contents
-            .appendingPathComponent("Resources")
-        return [
-            hostResources.appendingPathComponent("Models").appendingPathComponent(id),
-            hostResources.appendingPathComponent(id),
-        ]
-    }
-
-    /// Whether a complete copy of `modelType` ships in the app bundle (or the
-    /// long-lived models directory) and therefore loads offline with no HF
-    /// download. Used by the model-management layer to mark a hub copy as a
-    /// reclaimable duplicate. Static + synchronous: no actor state.
-    static func isBundled(_ modelType: LLMModelType) -> Bool {
-        bundledModelDirectory(for: modelType) != nil
-    }
-
-    /// Pure probe (no `Bundle`/`EngineConfig` coupling, for testability): the
-    /// first candidate directory that holds a COMPLETE snapshot — both
-    /// `config.json` AND at least one `.safetensors` weights file — or nil.
-    /// Requiring weights (matching `isModelCached`) means a partially-copied
-    /// bundle (config present, weights missing) returns nil so the caller falls
-    /// through to HF instead of hard-failing the load. Precedence = caller order.
-    static func firstModelDirectory(containingConfigIn candidates: [URL]) -> URL? {
-        let fileManager = FileManager.default
-        for dir in candidates {
-            guard fileManager.fileExists(
-                atPath: dir.appendingPathComponent("config.json").path
-            ) else { continue }
-            let contents = (try? fileManager.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: nil
-            )) ?? []
-            if contents.contains(where: { $0.pathExtension == "safetensors" }) {
-                return dir
-            }
-        }
-        return nil
-    }
-
-    // MARK: - Shared-Base 4-Bit Multi-Adapter Quality Resolution
-
-    enum QualityArtifactSource: Equatable, Sendable {
-        case localDirectory(URL)
-        case huggingFace(id: String)
-
-        static func == (lhs: QualityArtifactSource, rhs: QualityArtifactSource) -> Bool {
-            switch (lhs, rhs) {
-            case (.localDirectory(let lURL), .localDirectory(let rURL)):
-                return lURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    == rURL.resolvingSymlinksInPath().standardizedFileURL.path
-            case (.huggingFace(let lID), .huggingFace(let rID)):
-                return lID == rID
-            default:
-                return false
-            }
-        }
-    }
-
-    enum QualityLoadPlan: Equatable, Sendable {
-        case sharedBase(
-            base: QualityArtifactSource,
-            touchUpAdapter: QualityArtifactSource,
-            structureAdapter: QualityArtifactSource?
-        )
-        case legacyFused(source: QualityArtifactSource)
-    }
-
-    static func firstAdapterDirectory(in candidates: [URL]) -> URL? {
-        let fileManager = FileManager.default
-        for dir in candidates {
-            let hasConfig = fileManager.fileExists(
-                atPath: dir.appendingPathComponent("adapter_config.json").path
-            )
-            let hasWeights = fileManager.fileExists(
-                atPath: dir.appendingPathComponent("adapters.safetensors").path
-            )
-            if hasConfig && hasWeights {
-                return dir
-            }
-        }
-        return nil
-    }
-
-    static func cachedHubSnapshotDirectory(
-        forHuggingFaceID id: String,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory,
-        validator: ([URL]) -> URL?
-    ) -> URL? {
-        HubSnapshotProbe.cachedSnapshotDirectory(
-            forHuggingFaceID: id,
-            hubCacheDirectory: hubCacheDirectory,
-            validator: validator
-        )
-    }
-
-    private static func adapterCandidateDirectories(
-        for entry: LLMAdapterCatalogEntry,
-        environment: [String: String]? = nil
-    ) -> [URL] {
-        var candidates: [URL] = []
-        if let environment {
-            let overrideEnvKey: String? = switch entry.id {
-            case "nava-touchup": EngineConfig.navaTouchUpAdapterDirEnvVar
-            case "nava-structure": EngineConfig.navaStructureAdapterDirEnvVar
-            default: nil
-            }
-            if let overrideEnvKey,
-               let rawOverride = environment[overrideEnvKey]?
-                   .trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawOverride.isEmpty {
-                candidates.append(URL(fileURLWithPath: (rawOverride as NSString).expandingTildeInPath))
-            }
-        }
-        candidates.append(
-            EngineConfig.modelsDirectory.appendingPathComponent("adapters").appendingPathComponent(entry.id)
-        )
-        candidates.append(
-            EngineConfig.modelsDirectory.appendingPathComponent(entry.id)
-        )
-        if let resourcePath = Bundle.main.resourcePath {
-            let resourceDir = URL(fileURLWithPath: resourcePath)
-            candidates.append(
-                resourceDir.appendingPathComponent("Models/adapters").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent("adapters").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent("Models").appendingPathComponent(entry.id)
-            )
-            candidates.append(
-                resourceDir.appendingPathComponent(entry.id)
-            )
-        }
-        candidates += hostAppResourceCandidates(forNestedServiceAt: Bundle.main.bundleURL, id: entry.id)
-        return candidates
-    }
-
-    static func isAdapterBundled(_ entry: LLMAdapterCatalogEntry) -> Bool {
-        firstAdapterDirectory(in: adapterCandidateDirectories(for: entry)) != nil
-    }
-
-    static func cachedAdapterDirectory(
-        for entry: LLMAdapterCatalogEntry,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> URL? {
-        let candidates = adapterCandidateDirectories(for: entry, environment: environment)
-        if let direct = firstAdapterDirectory(in: candidates) {
-            return direct
-        }
-        return cachedHubSnapshotDirectory(
-            forHuggingFaceID: entry.huggingFaceID,
-            hubCacheDirectory: hubCacheDirectory,
-            validator: { firstAdapterDirectory(in: $0) }
-        )
-    }
-
-    static func cachedBaseModelDirectory(
-        for modelType: LLMModelType,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> URL? {
-        if let bundled = bundledModelDirectory(for: modelType) {
-            return bundled
-        }
-        return cachedHubSnapshotDirectory(
-            forHuggingFaceID: modelType.huggingFaceID,
-            hubCacheDirectory: hubCacheDirectory,
-            validator: { firstModelDirectory(containingConfigIn: $0) }
-        )
-    }
-
-    static func cachedLegacyQualityDirectory(
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> URL? {
-        cachedHubSnapshotDirectory(
-            forHuggingFaceID: LLMModelType.yoozQuality.huggingFaceID,
-            hubCacheDirectory: hubCacheDirectory,
-            validator: { firstModelDirectory(containingConfigIn: $0) }
-        )
-    }
-
-    /// Resolve an offline legacy fused fallback plan when a `.sharedBase` Quality load
-    /// requires downloading at least one required artifact (`base` or `touchUpAdapter`)
-    /// from HuggingFace, fails with a non-cancellation error, and a complete local
-    /// `Yooz-Quality-v3-Qwen3.5-4B` snapshot is already cached on disk.
-    static func resolveOfflineLegacyFallbackPlan(
-        failedPlan: QualityLoadPlan,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> QualityLoadPlan? {
-        guard case .sharedBase(let base, let touchUpAdapter, _) = failedPlan else {
-            return nil
-        }
-        let requiresDownload: Bool
-        switch (base, touchUpAdapter) {
-        case (.localDirectory, .localDirectory):
-            requiresDownload = false
-        default:
-            requiresDownload = true
-        }
-        guard requiresDownload,
-              let localLegacy = cachedLegacyQualityDirectory(hubCacheDirectory: hubCacheDirectory)
-        else {
-            return nil
-        }
-        return .legacyFused(source: .localDirectory(localLegacy))
-    }
-
-    /// Resolve how `yooz-quality-v3` should load:
-    /// 1. Local override or bundled directory -> legacy fused local dir.
-    /// 2. `sharedEnabled == true` -> `.sharedBase` (reusing any locally cached
-    ///    `yooz-instruct-4b`, `"nava-touchup"`, or `"nava-structure"`, and using HF
-    ///    for any uncached piece so existing legacy-cached users upgrade cleanly).
-    /// 3. `sharedEnabled == false` -> `.sharedBase` if `yooz-instruct-4b` + `"nava-touchup"`
-    ///    are both cached locally, else legacy fused local dir if cached, else legacy fused HF.
-    static func resolveQualityLoadPlan(
-        localDirectoryOverride: URL? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) -> QualityLoadPlan {
-        if let localDirectoryOverride {
-            return .legacyFused(source: .localDirectory(localDirectoryOverride))
-        }
-        if let bundledQuality = bundledModelDirectory(for: .yoozQuality) {
-            return .legacyFused(source: .localDirectory(bundledQuality))
-        }
-
-        let sharedBaseEntry = LLMModelType.yoozInstruct4B
-        let touchUpEntry = LLMModelCatalog.adapter(id: "nava-touchup")
-        let structureEntry = LLMModelCatalog.adapter(id: "nava-structure")
-        let sharedEnabled = EngineConfig.isSharedQualityAdaptersEnabled(environment: environment)
-
-        let localBase = cachedBaseModelDirectory(
-            for: sharedBaseEntry,
-            hubCacheDirectory: hubCacheDirectory
-        )
-        let localTouchUp = touchUpEntry.flatMap {
-            cachedAdapterDirectory(for: $0, environment: environment, hubCacheDirectory: hubCacheDirectory)
-        }
-        let localStructure = structureEntry.flatMap {
-            cachedAdapterDirectory(for: $0, environment: environment, hubCacheDirectory: hubCacheDirectory)
-        }
-
-        if sharedEnabled, let touchUpEntry {
-            return .sharedBase(
-                base: localBase.map(QualityArtifactSource.localDirectory)
-                    ?? .huggingFace(id: sharedBaseEntry.huggingFaceID),
-                touchUpAdapter: localTouchUp.map(QualityArtifactSource.localDirectory)
-                    ?? .huggingFace(id: touchUpEntry.huggingFaceID),
-                structureAdapter: localStructure.map(QualityArtifactSource.localDirectory)
-                    ?? structureEntry.map { QualityArtifactSource.huggingFace(id: $0.huggingFaceID) }
-            )
-        }
-
-        if let localBase, let localTouchUp {
-            return .sharedBase(
-                base: .localDirectory(localBase),
-                touchUpAdapter: .localDirectory(localTouchUp),
-                structureAdapter: localStructure.map(QualityArtifactSource.localDirectory)
-            )
-        }
-
-        if let localLegacyQuality = cachedLegacyQualityDirectory(hubCacheDirectory: hubCacheDirectory) {
-            return .legacyFused(source: .localDirectory(localLegacyQuality))
-        }
-
-        return .legacyFused(source: .huggingFace(id: LLMModelType.yoozQuality.huggingFaceID))
     }
 
     func load() async throws {
@@ -670,10 +227,10 @@ actor MLXLLMBackend: LLMBackend {
             case .sharedBase(let base, let touchUpAdapter, let structureAdapter):
                 switch base {
                 case .localDirectory(let dir):
-                    logger.info("Loading yooz-quality shared base from local dir \(dir.path)")
+                    mlxLLMBackendLogger.info("Loading yooz-quality shared base from local dir \(dir.path)")
                     configuration = ModelConfiguration(directory: dir)
                 case .huggingFace(let id):
-                    logger.info("Loading yooz-quality shared base from HF \(id)...")
+                    mlxLLMBackendLogger.info("Loading yooz-quality shared base from HF \(id)...")
                     configuration = ModelConfiguration(id: id)
                     resolvedBaseHFRepoID = id
                 }
@@ -681,23 +238,23 @@ actor MLXLLMBackend: LLMBackend {
             case .legacyFused(let source):
                 switch source {
                 case .localDirectory(let dir):
-                    logger.info("Loading model \(self.modelType.rawValue) from local dir \(dir.path)")
+                    mlxLLMBackendLogger.info("Loading model \(self.modelType.rawValue) from local dir \(dir.path)")
                     configuration = ModelConfiguration(directory: dir)
                 case .huggingFace(let id):
-                    logger.info("Loading model \(self.modelType.rawValue) from HF \(id)...")
+                    mlxLLMBackendLogger.info("Loading model \(self.modelType.rawValue) from HF \(id)...")
                     configuration = ModelConfiguration(id: id)
                     resolvedBaseHFRepoID = id
                 }
             }
         } else if let localDirectoryOverride {
-            logger.info("Loading model \(self.modelType.rawValue) from local override \(localDirectoryOverride.path)")
+            mlxLLMBackendLogger.info("Loading model \(self.modelType.rawValue) from local override \(localDirectoryOverride.path)")
             configuration = ModelConfiguration(directory: localDirectoryOverride)
         } else if let localDir = Self.bundledModelDirectory(for: modelType) {
-            logger.info("Loading model \(self.modelType.rawValue) from bundled dir \(localDir.path)")
+            mlxLLMBackendLogger.info("Loading model \(self.modelType.rawValue) from bundled dir \(localDir.path)")
             configuration = ModelConfiguration(directory: localDir)
         } else {
             let hfID = modelType.huggingFaceID
-            logger.info("Loading model \(self.modelType.rawValue) from HF \(hfID)...")
+            mlxLLMBackendLogger.info("Loading model \(self.modelType.rawValue) from HF \(hfID)...")
             configuration = ModelConfiguration(id: hfID)
             resolvedBaseHFRepoID = hfID
         }
@@ -729,7 +286,7 @@ actor MLXLLMBackend: LLMBackend {
                    let fallbackPlan = Self.resolveOfflineLegacyFallbackPlan(failedPlan: qualityPlan),
                    case .legacyFused(.localDirectory(let legacyDir)) = fallbackPlan {
                     try Task.checkCancellation()
-                    logger.warning(
+                    mlxLLMBackendLogger.warning(
                         """
                         Shared-base Quality load failed (\(error.localizedDescription)); \
                         falling back to locally cached legacy fused Quality at \(legacyDir.path)
@@ -764,7 +321,7 @@ actor MLXLLMBackend: LLMBackend {
             // so pin progress to 1.0 on success — otherwise a consumer that gates
             // readiness on `downloadProgress >= 1` (rather than `isLoaded`) stalls.
             downloadProgress = 1
-            logger.info("Model \(self.modelType.rawValue) loaded successfully")
+            mlxLLMBackendLogger.info("Model \(self.modelType.rawValue) loaded successfully")
 
             // Best-effort: after an HF fetch, collapse superseded snapshots so
             // repeated model updates don't stack multi-GB snapshots on disk
@@ -779,12 +336,12 @@ actor MLXLLMBackend: LLMBackend {
                     let reclaimed = try await ModelStore()
                         .collapseSnapshots(hfRepoDirName: repoDir)
                     if reclaimed > 0 {
-                        logger.info(
+                        mlxLLMBackendLogger.info(
                             "Collapsed superseded snapshots for \(self.modelType.rawValue): reclaimed \(reclaimed) bytes"
                         )
                     }
                 } catch {
-                    logger.debug(
+                    mlxLLMBackendLogger.debug(
                         "Post-load snapshot collapse failed for \(self.modelType.rawValue): \(error.localizedDescription) (non-fatal)"
                     )
                 }
@@ -816,132 +373,16 @@ actor MLXLLMBackend: LLMBackend {
                 activeDownloadGeneration &+= 1
                 downloadProgress = 0
             }
-            logger.error("Failed to load model: \(error.localizedDescription)")
+            mlxLLMBackendLogger.error("Failed to load model: \(error.localizedDescription)")
             applyResidency(MLXResidency.shared.unregister(.touchUp))
             throw LLMError.loadFailed(error.localizedDescription)
         }
         #else
-        logger.error("MLXLMCommon / MLXHuggingFace not available")
+        mlxLLMBackendLogger.error("MLXLMCommon / MLXHuggingFace not available")
         applyResidency(MLXResidency.shared.unregister(.touchUp))
         throw LLMError.notAvailable("MLX framework not linked. Please rebuild with mlx-swift-lm package.")
         #endif
     }
-
-    #if canImport(MLXLMCommon) && canImport(MLXHuggingFace)
-    private func loadContainerAndBindAdapters(
-        configuration: ModelConfiguration,
-        resolvedQualitySharedPlan: (
-            touchUp: QualityArtifactSource,
-            structure: QualityArtifactSource?
-        )?,
-        downloadGeneration: UInt64
-    ) async throws -> ModelContainer? {
-        let loadedContainer = try await loadModelContainer(
-            from: ByteProgressMLXDownloader(),
-            using: #huggingFaceTokenizerLoader(),
-            configuration: configuration,
-            progressHandler: { [weak self] progress in
-                let fraction = progress.fractionCompleted
-                Task {
-                    await self?.setDownloadProgress(fraction, generation: downloadGeneration)
-                }
-            }
-        )
-
-        try Task.checkCancellation()
-        if modelContainer != nil || isLoaded {
-            return nil
-        }
-
-        if let sharedPlan = resolvedQualitySharedPlan {
-            let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
-            try Task.checkCancellation()
-            var structureDir: URL?
-            if let structureSource = sharedPlan.structure {
-                do {
-                    structureDir = try await Self.resolveAdapterDirectory(structureSource)
-                    try Task.checkCancellation()
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    logger.warning(
-                        "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
-                    )
-                }
-            }
-            let resolvedStructureDir = structureDir
-            try await loadedContainer.perform { context in
-                try Self.bindSharedQualityAdapters(
-                    registry: self.loraRegistry,
-                    to: context.model,
-                    touchUpDir: touchUpDir,
-                    structureDir: resolvedStructureDir
-                )
-            }
-        } else if modelType == .yoozQuality {
-            for id in loraRegistry.registeredAdapterIDs {
-                _ = try? loraRegistry.unregisterAdapter(id: id)
-            }
-        } else if loraRegistry.hasRegisteredAdapters {
-            try await loadedContainer.perform { context in
-                try self.loraRegistry.bindAll(to: context.model)
-            }
-        }
-
-        return loadedContainer
-    }
-
-    /// Register `nava-touchup` and optional `nava-structure`, bind all adapters
-    /// in a single `bindAll` pass, and activate `nava-touchup`. If binding fails
-    /// when optional `nava-structure` was registered, `LoRAAdapterRegistry.bindAll`
-    /// rolls back ALL pending registrations (including `nava-touchup`), so the
-    /// fallback unregisters `nava-structure`, re-registers `nava-touchup`, and
-    /// retries binding + activation with `nava-touchup` alone.
-    static func bindSharedQualityAdapters(
-        registry: LoRAAdapterRegistry,
-        to model: LanguageModel,
-        touchUpDir: URL,
-        structureDir: URL?
-    ) throws {
-        try registry.registerAdapter(
-            id: "nava-touchup",
-            directory: touchUpDir,
-            foldScale: true
-        )
-        var registeredStructure = false
-        if let structureDir {
-            do {
-                try registry.registerAdapter(
-                    id: "nava-structure",
-                    directory: structureDir,
-                    foldScale: true
-                )
-                registeredStructure = true
-            } catch {
-                logger.warning(
-                    "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
-                )
-            }
-        }
-        do {
-            try registry.bindAll(to: model)
-            try registry.activate(adapterId: "nava-touchup", on: model)
-        } catch {
-            guard registeredStructure else { throw error }
-            logger.warning(
-                "Optional nava-structure adapter failed to bind (continuing with nava-touchup only): \(error.localizedDescription)"
-            )
-            _ = try? registry.unregisterAdapter(id: "nava-structure")
-            try registry.registerAdapter(
-                id: "nava-touchup",
-                directory: touchUpDir,
-                foldScale: true
-            )
-            try registry.bindAll(to: model)
-            try registry.activate(adapterId: "nava-touchup", on: model)
-        }
-    }
-    #endif
 
     func unload() {
         inFlightLoadTask?.cancel()
@@ -970,7 +411,7 @@ actor MLXLLMBackend: LLMBackend {
         if wasLoaded {
             applyResidency(MLXResidency.shared.unregister(.touchUp))
         }
-        logger.info("Model \(self.modelType.rawValue) unloaded")
+        mlxLLMBackendLogger.info("Model \(self.modelType.rawValue) unloaded")
     }
 
     /// Clear the cache ONLY if this backend is currently resident, reporting
@@ -995,125 +436,12 @@ actor MLXLLMBackend: LLMBackend {
         #if canImport(MLXLMCommon)
         promptKVCache.removeAll()
         #endif
-        logger.debug("Prompt cache cleared")
+        mlxLLMBackendLogger.debug("Prompt cache cleared")
     }
 
     #if canImport(MLXLMCommon)
-    /// Clear all Hot-KV LRU slots (e.g. on memory pressure).
-    func clearPromptKVCache() {
-        clearSession()
-    }
-
-    struct PromptKVCacheStats: Sendable {
-        let slotCount: Int
-        let totalBytes: Int
-        let keys: [PromptKVSlotKey]
-    }
-
-    /// Snapshot of current Hot-KV LRU cache occupancy for observability and tests.
-    func promptKVCacheStats() -> PromptKVCacheStats {
-        PromptKVCacheStats(
-            slotCount: promptKVCache.count,
-            totalBytes: promptKVCache.totalBytes,
-            keys: promptKVCache.orderedKeys
-        )
-    }
-
-    private func isCurrentContainer(_ container: ModelContainer) -> Bool {
+    func isCurrentContainer(_ container: ModelContainer) -> Bool {
         isLoaded && modelContainer === container
-    }
-
-    /// Register and preload a BF16 LoRA adapter from `directory` (`adapter_config.json`
-    /// + `adapters.safetensors`). If the model is already loaded, binds immediately
-    /// inside `container.perform` (transactionally rolled back on bind failure).
-    func registerLoRAAdapter(
-        id: String,
-        directory: URL,
-        foldScale: Bool = false
-    ) async throws {
-        try loraRegistry.registerAdapter(id: id, directory: directory, foldScale: foldScale)
-        if isLoaded, let container = modelContainer {
-            try await container.perform { context in
-                guard await self.isCurrentContainer(container) else { return }
-                try self.loraRegistry.bindAll(to: context.model)
-            }
-        }
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        promptKVCache.removeAll(forAdapterId: trimmed)
-    }
-
-    /// Unregister a previously registered LoRA adapter, disabling active layer handles
-    /// if it was active and purging its Hot-KV slots.
-    @discardableResult
-    func unregisterLoRAAdapter(id: String) async throws -> Bool {
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existed: Bool
-        if isLoaded, let container = modelContainer {
-            let removed: Bool? = try await container.perform { _ in
-                guard await self.isCurrentContainer(container) else { return nil }
-                return try self.loraRegistry.unregisterAdapter(id: trimmed)
-            }
-            guard let removed else {
-                return false
-            }
-            existed = removed
-        } else {
-            existed = try loraRegistry.unregisterAdapter(id: trimmed)
-        }
-        promptKVCache.removeAll(forAdapterId: trimmed)
-        return existed
-    }
-
-    /// Explicitly switch the active LoRA adapter (`"vanilla"` or a registered `adapterId`)
-    /// inside `container.perform`.
-    func switchLoRAAdapter(to adapterId: String, force: Bool = false) async throws {
-        guard isLoaded, let container = modelContainer else {
-            throw LLMError.notLoaded
-        }
-        try await container.perform { context in
-            guard await self.isCurrentContainer(container) else {
-                throw LLMError.notLoaded
-            }
-            try self.loraRegistry.activate(adapterId: adapterId, on: context.model, force: force)
-        }
-    }
-
-    func activeLoRAAdapterID() -> String {
-        loraRegistry.currentActiveAdapterID
-    }
-
-    func registeredLoRAAdapterIDs() -> [String] {
-        loraRegistry.registeredAdapterIDs
-    }
-
-    func loraLayerCounts() -> (total: Int, qLoRA: Int) {
-        (loraRegistry.cachedLoRALayerCount, loraRegistry.cachedQLoRALayerCount)
-    }
-
-    var registeredAdapterIDs: [String] {
-        loraRegistry.registeredAdapterIDs
-    }
-
-    private static func resolveAdapterDirectory(_ source: QualityArtifactSource) async throws -> URL {
-        switch source {
-        case .localDirectory(let dir):
-            return dir
-        case .huggingFace(let hfID):
-            #if canImport(MLXHuggingFace)
-            guard let repoID = HuggingFace.Repo.ID(rawValue: hfID) else {
-                throw HuggingFaceDownloaderError.invalidRepositoryID(hfID)
-            }
-            return try await ByteProgressHubDownloader.shared.downloadSnapshot(
-                of: repoID,
-                kind: .model,
-                revision: "main",
-                matching: [],
-                localFilesOnly: false
-            )
-            #else
-            throw LLMError.notAvailable("MLXHuggingFace framework not linked")
-            #endif
-        }
     }
     #endif
 
@@ -1164,403 +492,6 @@ actor MLXLLMBackend: LLMBackend {
     /// content. Pure function so tests can pin the boundary directly.
     static func computeMaxTokens(userTokenCount: Int) -> Int {
         max(160, userTokenCount + 64)
-    }
-
-    // MARK: - Hybrid Prefix Verification & Cloning (ENG-602)
-
-    /// Pure `KVCacheSimple`-only offset check (testable under `swift test` without Metal):
-    /// requires at least one trimmable attention layer (`isTrimmable == true`) and verifies
-    /// every trimmable attention layer's `offset` equals `expectedTokenCount`. Non-trimmable
-    /// recurrent layers (`MambaCache`, where `offset` remains `0`) are never required to match.
-    static func verifyAttentionOffsets(
-        _ cache: [KVCache],
-        expectedTokenCount: Int
-    ) -> Bool {
-        guard expectedTokenCount > 0 else { return false }
-        let attentionLayers = cache.filter(\.isTrimmable)
-        guard !attentionLayers.isEmpty else { return false }
-        return attentionLayers.allSatisfy { $0.offset == expectedTokenCount }
-    }
-
-    #if canImport(MLXLMCommon)
-    /// Full prefix-snapshot check after prefix-only prefill + `eval(cache)`.
-    private static func verifyEvaluatedPrefixCache(
-        _ cache: [KVCache],
-        expectedTokenCount: Int
-    ) -> Bool {
-        guard verifyAttentionOffsets(cache, expectedTokenCount: expectedTokenCount) else {
-            return false
-        }
-        let recurrentLayers = cache.filter { !$0.isTrimmable }
-        return recurrentLayers.allSatisfy { !$0.state.isEmpty }
-    }
-
-    /// Snapshot evaluated, row-contiguous per-layer tensors.
-    /// `contiguous(_:)` may share the underlying buffer when a tensor is already
-    /// row-contiguous; cross-turn isolation still holds because MLX arrays use
-    /// functional copy-on-write semantics (`KVCacheSimple` and `MambaCache` updates
-    /// rebind new arrays, and in-place MLX ops only mutate uniquely-referenced buffers).
-    private static func snapshotCacheState(_ cache: [KVCache]) -> [[MLXArray]] {
-        let snapshotted: [[MLXArray]] = cache.map { layer in
-            layer.state.map { contiguous($0) }
-        }
-        eval(snapshotted.flatMap { $0 })
-        return snapshotted
-    }
-
-    /// Resolve whether generation restores a matched prefix snapshot, prefills a cold
-    /// prefix, or falls back to the full `[system, user]` prompt in a clean cache.
-    ///
-    /// Extracted as a pure static helper so `HotKVUnitTests` can verify the
-    /// offset-verification-failure fallback path under `swift test` without Metal.
-    static func resolvePrefixCacheForGeneration(
-        _ input: PrefixRestoreInput,
-        makeFreshCache: () -> [KVCache],
-        prefillColdPrefix: (PreparedSystemPrefix) -> (cache: [KVCache], snapshot: CachedPromptKVSnapshot?),
-        evalRestored: ([KVCache]) -> Void = { eval($0) }
-    ) -> PrefixRestoreResolution {
-        var cache: [KVCache]
-        var capturedSnapshot: CachedPromptKVSnapshot?
-        var usedCached = false
-        var shouldInvalidateSnapshot = false
-
-        if let saved = input.matchedSnapshot {
-            var restored = makeFreshCache()
-            for i in 0..<min(restored.count, saved.layerStates.count) {
-                restored[i].state = saved.layerStates[i].map { $0[.ellipsis] }
-            }
-            evalRestored(restored)
-            if verifyAttentionOffsets(restored, expectedTokenCount: input.sysCount) {
-                cache = restored
-                capturedSnapshot = saved
-                usedCached = true
-            } else if let fallbackPrefix = input.coldPrefix {
-                let (freshCache, freshSnap) = prefillColdPrefix(fallbackPrefix)
-                cache = freshCache
-                capturedSnapshot = freshSnap
-                shouldInvalidateSnapshot = (freshSnap == nil)
-            } else {
-                // Restored cache failed offset verification and no cold prefix is available;
-                // discard the suspect snapshot so the guard below falls back to `fullInput`.
-                cache = makeFreshCache()
-                capturedSnapshot = nil
-                shouldInvalidateSnapshot = true
-            }
-        } else if let coldPrefix = input.coldPrefix {
-            // Snapshot RIGHT AFTER prefix-only prefill (BEFORE any user tokens).
-            let (freshCache, freshSnap) = prefillColdPrefix(coldPrefix)
-            cache = freshCache
-            capturedSnapshot = freshSnap
-        } else {
-            cache = makeFreshCache()
-            capturedSnapshot = nil
-        }
-
-        let usesFullPrompt: Bool
-        if input.sysCount > 0 && capturedSnapshot == nil && !usedCached {
-            // Prefix prefill or restore failed verification; fall back to full prompt in a clean cache.
-            cache = makeFreshCache()
-            usesFullPrompt = true
-        } else {
-            usesFullPrompt = (input.sysCount == 0)
-        }
-
-        return PrefixRestoreResolution(
-            cache: cache,
-            capturedSnapshot: capturedSnapshot,
-            usedCached: usedCached,
-            usesFullPrompt: usesFullPrompt,
-            shouldInvalidateSnapshot: shouldInvalidateSnapshot
-        )
-    }
-
-    /// Compute `sysOnlyTokenCount` as the longest common token prefix of
-    /// `[.system(systemPrompt), .user("_")]` and `[.system(systemPrompt), .user("A")]`.
-    /// Chat templates are not additive (system-only tokenization differs from the system
-    /// portion of a full sequence), and probes MUST pass `Self.templateContext` to match
-    /// the real input's rendering.
-    private func prepareSystemPrefix(
-        systemPrompt: String,
-        using container: ModelContainer
-    ) async throws -> PreparedSystemPrefix? {
-        guard !systemPrompt.isEmpty else { return nil }
-        let probeA = UserInput(
-            chat: [.system(systemPrompt), .user("_")],
-            additionalContext: Self.templateContext
-        )
-        let probeB = UserInput(
-            chat: [.system(systemPrompt), .user("A")],
-            additionalContext: Self.templateContext
-        )
-        let inputA = try await container.prepare(input: probeA)
-        let inputB = try await container.prepare(input: probeB)
-        let tokensA = inputA.text.tokens.asArray(Int.self)
-        let tokensB = inputB.text.tokens.asArray(Int.self)
-        let minLen = min(tokensA.count, tokensB.count)
-        var prefixLen = 0
-        while prefixLen < minLen && tokensA[prefixLen] == tokensB[prefixLen] {
-            prefixLen += 1
-        }
-        guard prefixLen > 0 else { return nil }
-        return PreparedSystemPrefix(
-            tokenCount: prefixLen,
-            prefixTokenIDs: Array(tokensA[..<prefixLen]),
-            prefixTokens: inputA.text.tokens[..<prefixLen]
-        )
-    }
-
-    /// Prefill ONLY `prefixTokens` (`0..<sysCount`) into a fresh cache, verify
-    /// attention layer offsets (`isTrimmable == true`) and recurrent `MambaCache`
-    /// state presence, and snapshot evaluated state BEFORE feeding user tokens.
-    private static func prefillPrefixAndSnapshot(
-        spec: PrefixSnapshotSpec,
-        context: ModelContext
-    ) -> (cache: [KVCache], snapshot: CachedPromptKVSnapshot?) {
-        let cache = context.model.newCache(parameters: spec.parameters)
-        let stepSize = max(1, spec.parameters.prefillStepSize)
-        var remaining = LMInput.Text(tokens: spec.prefix.prefixTokens)
-        withPreparedCache(cache, lengths: remaining.sequenceLengths) {
-            var state: LMOutput.State?
-            while remaining.tokens.size > 0 {
-                let chunkLen = min(stepSize, remaining.tokens.size)
-                let chunk = remaining[.newAxis, ..<chunkLen]
-                let output = context.model(chunk, cache: cache.isEmpty ? nil : cache, state: state)
-                state = output.state
-                asyncEval(cache)
-                remaining = remaining[chunkLen...]
-            }
-            eval(cache)
-        }
-
-        let sysCount = spec.prefix.tokenCount
-        guard verifyEvaluatedPrefixCache(cache, expectedTokenCount: sysCount) else {
-            return (cache, nil)
-        }
-
-        let snapshot = CachedPromptKVSnapshot(
-            modelId: spec.modelId,
-            adapterId: spec.adapterId,
-            systemPromptSHA256: spec.systemPromptSHA256,
-            systemPrompt: spec.systemPrompt,
-            tokenCount: sysCount,
-            prefixTokenIDs: spec.prefix.prefixTokenIDs,
-            layerStates: snapshotCacheState(cache),
-            isVerifiedPreUser: true
-        )
-        return (cache, snapshot)
-    }
-
-    /// Exposed for `@testable` zero-bleed evaluations to prove cached prefix KV
-    /// tensor bytes never mutate across turns.
-    func snapshotTensorDigest(
-        for systemPrompt: String? = nil,
-        adapterId: String = LoRAAdapterRegistry.vanillaAdapterID
-    ) -> String? {
-        let snapshot: CachedPromptKVSnapshot?
-        if let systemPrompt {
-            let hash = EngineConfig.sha256Hex(systemPrompt)
-            var copy = promptKVCache
-            snapshot = copy.lookup(
-                modelId: modelType.rawValue,
-                adapterId: adapterId,
-                promptSHA256: hash,
-                systemPrompt: systemPrompt
-            )
-        } else {
-            snapshot = promptKVCache.mostRecentEntry
-        }
-        guard let snapshot else { return nil }
-        var hasher = SHA256()
-        hasher.update(data: Data(snapshot.modelId.utf8))
-        hasher.update(data: Data(snapshot.adapterId.utf8))
-        hasher.update(data: Data(snapshot.systemPromptSHA256.utf8))
-        for layer in snapshot.layerStates {
-            for tensor in layer {
-                let flat = contiguous(tensor)
-                eval(flat)
-                flat.asData(access: .copy).data.withUnsafeBytes { bytes in
-                    hasher.update(bufferPointer: bytes)
-                }
-            }
-        }
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// Whether a verified pre-user prefix KV snapshot is currently resident for `(systemPrompt, adapterId)`.
-    func hasVerifiedPrefixSnapshot(
-        for systemPrompt: String,
-        adapterId: String = LoRAAdapterRegistry.vanillaAdapterID
-    ) -> Bool {
-        let hash = EngineConfig.sha256Hex(systemPrompt)
-        var copy = promptKVCache
-        return copy.lookup(
-            modelId: modelType.rawValue,
-            adapterId: adapterId,
-            promptSHA256: hash,
-            systemPrompt: systemPrompt
-        ) != nil
-    }
-
-    /// Apply a snapshot update or invalidation from a completed `container.perform`.
-    /// Returns `true` when a non-nil snapshot was retained in `promptKVCache`.
-    @discardableResult
-    func applySnapshotOutcome(
-        snapshot: CachedPromptKVSnapshot?,
-        shouldInvalidate: Bool,
-        invalidatedKey: PromptKVSlotKey? = nil
-    ) -> Bool {
-        if let snapshot {
-            let wasEmpty = promptKVCache.isEmpty
-            let retained = promptKVCache.insert(snapshot)
-            if retained && wasEmpty {
-                logger.info("Cached system prompt KV (\(snapshot.tokenCount) tokens, adapter=\(snapshot.adapterId))")
-            }
-            return retained
-        } else if shouldInvalidate {
-            if let invalidatedKey {
-                _ = promptKVCache.invalidate(key: invalidatedKey)
-            } else {
-                promptKVCache.removeAll()
-            }
-        }
-        return false
-    }
-
-    func seedSnapshotForTesting(_ snapshot: CachedPromptKVSnapshot?) {
-        if let snapshot {
-            promptKVCache.insert(snapshot)
-        } else {
-            promptKVCache.removeAll()
-        }
-    }
-    #endif
-
-    func prewarm(
-        systemPrompt: String,
-        workloadClass: MLXWorkloadClass = .background
-    ) async throws -> MLXPrewarmOutcome {
-        #if canImport(MLXLMCommon)
-        let activeAdapter = loraRegistry.currentActiveAdapterID
-        #else
-        let activeAdapter = "vanilla"
-        #endif
-        return try await prewarm(
-            systemPrompt: systemPrompt,
-            workloadClass: workloadClass,
-            adapterId: activeAdapter
-        )
-    }
-
-    func prewarm(
-        systemPrompt: String,
-        workloadClass: MLXWorkloadClass = .background,
-        adapterId: String?
-    ) async throws -> MLXPrewarmOutcome {
-        #if canImport(MLXLMCommon)
-        let resolvedAdapter = adapterId ?? loraRegistry.currentActiveAdapterID
-        #else
-        let resolvedAdapter = adapterId ?? "vanilla"
-        #endif
-        return try await prewarm(
-            systemPrompt: systemPrompt,
-            workloadClass: workloadClass,
-            adapterId: resolvedAdapter
-        )
-    }
-
-    func prewarm(
-        systemPrompt: String,
-        workloadClass: MLXWorkloadClass = .background,
-        adapterId: String
-    ) async throws -> MLXPrewarmOutcome {
-        let start = ContinuousClock.now
-        guard isLoaded else {
-            throw LLMError.notLoaded
-        }
-
-        #if canImport(MLXLMCommon)
-        guard let container = modelContainer else {
-            throw LLMError.notLoaded
-        }
-
-        let promptSHA256 = EngineConfig.sha256Hex(systemPrompt)
-        let modelId = modelType.rawValue
-        if let existing = promptKVCache.lookup(
-            modelId: modelId,
-            adapterId: adapterId,
-            promptSHA256: promptSHA256,
-            systemPrompt: systemPrompt
-        ) {
-            return MLXPrewarmOutcome(
-                wasHit: true,
-                tokenCount: existing.tokenCount,
-                promptSHA256: promptSHA256,
-                elapsedMs: start.duration(to: .now).millisecondsDouble
-            )
-        }
-
-        let admissionWorkStart = ContinuousClock.now
-        if workloadClass == .background {
-            try await MLXAdmissionGate.shared.checkpoint(workStartedAt: admissionWorkStart)
-        }
-
-        guard let prefix = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container) else {
-            return MLXPrewarmOutcome(
-                wasHit: false,
-                tokenCount: 0,
-                promptSHA256: promptSHA256,
-                elapsedMs: start.duration(to: .now).millisecondsDouble
-            )
-        }
-
-        let params = GenerateParameters(
-            maxTokens: 160,
-            temperature: Self.touchUpTemperature,
-            repetitionPenalty: Self.touchUpRepetitionPenalty,
-            repetitionContextSize: Self.touchUpRepetitionContextSize
-        )
-
-        let snapshotSpec = PrefixSnapshotSpec(
-            prefix: prefix,
-            modelId: modelId,
-            adapterId: adapterId,
-            systemPrompt: systemPrompt,
-            systemPromptSHA256: promptSHA256,
-            parameters: params
-        )
-        let snapshot: CachedPromptKVSnapshot? = try await container.perform { (context: ModelContext) in
-            guard await self.isCurrentContainer(container) else {
-                throw LLMError.notLoaded
-            }
-            let previousAdapter = self.loraRegistry.currentActiveAdapterID
-            try self.loraRegistry.activate(adapterId: adapterId, on: context.model)
-            defer {
-                if previousAdapter != adapterId {
-                    try? self.loraRegistry.activate(adapterId: previousAdapter, on: context.model)
-                }
-            }
-            let (_, snap) = Self.prefillPrefixAndSnapshot(spec: snapshotSpec, context: context)
-            return snap
-        }
-
-        var retainedTokenCount = 0
-        if let snapshot, isLoaded, modelContainer === container {
-            if promptKVCache.insert(snapshot) {
-                retainedTokenCount = snapshot.tokenCount
-                logger.info("Prewarmed system prompt KV (\(snapshot.tokenCount) tokens, adapter=\(adapterId))")
-            }
-        }
-
-        return MLXPrewarmOutcome(
-            wasHit: false,
-            tokenCount: retainedTokenCount,
-            promptSHA256: promptSHA256,
-            elapsedMs: start.duration(to: .now).millisecondsDouble
-        )
-        #else
-        throw LLMError.notAvailable("MLX framework not linked")
-        #endif
     }
 
     func generate(
@@ -1796,7 +727,9 @@ actor MLXLLMBackend: LLMBackend {
                                 if completionInfo.stopReason == .length {
                                     let generated = completionInfo.generationTokenCount
                                     let promptTokens = completionInfo.promptTokenCount
-                                    logger.warning("Generation hit maxTokens cap: \(generated)/\(promptTokens) tokens (cap=\(maxTokens))")
+                                    mlxLLMBackendLogger.warning(
+                                        "Generation hit maxTokens cap: \(generated)/\(promptTokens) tokens (cap=\(maxTokens))"
+                                    )
                                 }
                             }
                         }
@@ -1861,7 +794,8 @@ actor MLXLLMBackend: LLMBackend {
             }
             lastGenerateMetrics = finalMetrics
 
-            logger.debug("Generation complete, got \(result.text.count) chars in \(Int(totalStart.duration(to: .now).millisecondsDouble))ms")
+            let elapsedMs = Int(totalStart.duration(to: .now).millisecondsDouble)
+            mlxLLMBackendLogger.debug("Generation complete, got \(result.text.count) chars in \(elapsedMs)ms")
             // `postProcess` is PROOFREADING salvage, and it is wrong for any
             // other workload (engine#312). Its commentary branch treats a reply
             // opening with "i'm sorry"/"i apologize" as chatter and, failing to
@@ -1886,14 +820,14 @@ actor MLXLLMBackend: LLMBackend {
             //
             // Do not destroy an already-verified pre-user prefix snapshot on cancellation:
             // the snapshot never observed user tokens from this cancelled request.
-            logger.debug("Generation cancelled during \(phase)")
+            mlxLLMBackendLogger.debug("Generation cancelled during \(phase)")
             throw CancellationError()
         } catch let error as LoRAAdapterRegistryError {
-            logger.warning("LoRA adapter error during \(phase): \(error.localizedDescription)")
+            mlxLLMBackendLogger.warning("LoRA adapter error during \(phase): \(error.localizedDescription)")
             throw error
         } catch {
             promptKVCache.removeAll()
-            logger.error("Generation failed during \(phase): \(error.localizedDescription)")
+            mlxLLMBackendLogger.error("Generation failed during \(phase): \(error.localizedDescription)")
             throw LLMError.generationFailed("[\(phase)] \(error.localizedDescription)")
         }
         #else
@@ -1903,139 +837,12 @@ actor MLXLLMBackend: LLMBackend {
 
     // MARK: - Progress
 
-    private func setDownloadProgress(_ value: Double, generation: UInt64) {
+    func setDownloadProgress(_ value: Double, generation: UInt64) {
         guard isDownloadActive, generation == activeDownloadGeneration else { return }
         let clamped = min(max(value, 0.0), 1.0)
         guard clamped > downloadProgress else { return }
         downloadProgress = clamped
-        logger.debug("Download progress: \(Int(clamped * 100))%")
-    }
-
-    // MARK: - Post-Processing
-
-    private func postProcessResponse(_ response: String, originalInput: String) -> String {
-        let trimmed = response.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let commentaryPrefixes = [
-            "here's", "here is", "i'm sorry", "i apologize",
-            "as a transcription", "as an ai", "the corrected",
-            "the cleaned", "the revised", "i think", "i believe",
-            "it seems", "let me", "sure,", "certainly,", "of course,"
-        ]
-
-        let lowercased = trimmed.lowercased()
-        let hasCommentary = commentaryPrefixes.contains { lowercased.hasPrefix($0) }
-
-        if hasCommentary {
-            logger.debug("Detected commentary, attempting to extract clean text...")
-
-            if let extracted = extractQuotedText(from: trimmed) {
-                return extracted
-            }
-
-            if let extracted = extractAfterColon(from: trimmed) {
-                return extracted
-            }
-
-            logger.warning("Could not extract clean text, returning original input")
-            return originalInput
-        }
-
-        if trimmed.count > originalInput.count * 3 && trimmed.count > 200 {
-            logger.warning("Response suspiciously long, returning original input")
-            return originalInput
-        }
-
-        return trimmed
-    }
-
-    private func extractQuotedText(from text: String) -> String? {
-        let pattern = "\"([^\"]+)\""
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
-              let match = regex.firstMatch(in: text, options: [], range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else {
-            return nil
-        }
-        return String(text[range])
-    }
-
-    private func extractAfterColon(from text: String) -> String? {
-        guard let colonIndex = text.firstIndex(of: ":") else { return nil }
-        let afterColon = text[text.index(after: colonIndex)...]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if afterColon.count > 10 {
-            return afterColon
-        }
-        return nil
-    }
-
-    // MARK: - Cache
-
-    /// Whether the HF snapshot for this model is already on disk.
-    ///
-    /// Used by Touch-up's picker UX to decide whether selecting this
-    /// model triggers a fresh download. Resolves the cache root via
-    /// `swift-huggingface`'s `HubCache` so the same code path works
-    /// across non-sandboxed `YoozEngine.app` (`~/.cache/huggingface/hub`),
-    /// sandboxed bundled helpers
-    /// (`<container>/Library/Caches/huggingface/hub`), and explicit
-    /// overrides via `HF_HUB_CACHE` / `HF_HOME`.
-    ///
-    /// A snapshot counts as cached when it contains both `config.json`
-    /// and at least one `*.safetensors` file. An empty or partial
-    /// snapshot dir reports `false` so the picker doesn't claim "ready"
-    /// for an interrupted download. Repo IDs without an owner segment
-    /// fall back to `false` (the engine never wires such IDs today).
-    var isModelCached: Bool {
-        if let localDirectoryOverride,
-           Self.firstModelDirectory(containingConfigIn: [localDirectoryOverride]) != nil {
-            return true
-        }
-        // A bundled/preinstalled snapshot counts as cached (it loads offline with
-        // no download). Check before the HF hub probe so the picker never offers a
-        // download for a model already in the app bundle.
-        if Self.bundledModelDirectory(for: modelType) != nil { return true }
-        if modelType == .yoozQuality {
-            switch Self.resolveQualityLoadPlan(localDirectoryOverride: localDirectoryOverride) {
-            case .sharedBase(.localDirectory, .localDirectory, .localDirectory),
-                 .sharedBase(.localDirectory, .localDirectory, .none),
-                 .legacyFused(.localDirectory):
-                return true
-            case .sharedBase:
-                return false
-            case .legacyFused:
-                break
-            }
-        }
-        #if canImport(MLXHuggingFace)
-        let id = modelType.huggingFaceID
-        let parts = id.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)
-        guard parts.count == 2 else { return false }
-        let repoID = HuggingFace.Repo.ID(
-            namespace: String(parts[0]),
-            name: String(parts[1])
-        )
-        let snapshotsRoot = HubCache().snapshotsDirectory(repo: repoID, kind: .model)
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: snapshotsRoot, includingPropertiesForKeys: nil
-        ) else {
-            return false
-        }
-        for snapshot in entries {
-            let config = snapshot.appendingPathComponent("config.json")
-            guard FileManager.default.fileExists(atPath: config.path) else {
-                continue
-            }
-            let contents = (try? FileManager.default.contentsOfDirectory(
-                at: snapshot, includingPropertiesForKeys: nil
-            )) ?? []
-            let hasWeights = contents.contains { $0.pathExtension == "safetensors" }
-            if hasWeights { return true }
-        }
-        return false
-        #else
-        return false
-        #endif
+        mlxLLMBackendLogger.debug("Download progress: \(Int(clamped * 100))%")
     }
 }
 
