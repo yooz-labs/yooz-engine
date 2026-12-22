@@ -49,7 +49,10 @@ public enum ModelManagementEndpoints {
             Endpoint(EndpointSpecs.modelsInventory) { _ in
                 let store = storeFactory()
                 let rows = await store.inventory(
-                    llm: llmInventoryInputs(engine: engine),
+                    llm: llmInventoryInputs(
+                        engine: engine,
+                        hubCacheDirectory: store.hubCacheDirectory
+                    ),
                     activeSTTRepoDirName: activeSTTRepoDirName()
                 )
                 let models = rows.map {
@@ -78,19 +81,20 @@ public enum ModelManagementEndpoints {
                 let store = storeFactory()
 
                 if let modelType = LLMModelType(rawValue: id) {
-                    let active = await engine.activeModel
-                    if active.rawValue == modelType.rawValue {
+                    let snapshot = await engine.modelManagementSnapshot(
+                        hubCacheDirectory: store.hubCacheDirectory
+                    )
+                    if snapshot.activeModel.rawValue == modelType.rawValue {
                         throw WireError(
                             status: 409, code: "model_active",
                             message: "Cannot delete the active model '\(id)'"
                         )
                     }
-                    if modelType == .yoozInstruct4B,
-                       await engine.isSharedBaseActiveForQuality() {
+                    if modelType == .yoozInstruct4B, snapshot.sharedBaseActive {
                         throw WireError(
                             status: 409, code: "model_active",
                             message: "Cannot delete shared base '\(id)' while "
-                                + "'\(TouchUpModelSelection.yoozQuality.rawValue)' is active in shared-base mode"
+                                + "'\(TouchUpModelSelection.yoozQuality.rawValue)' is active or loaded in shared-base mode"
                         )
                     }
                     let descriptor = LLMModelCatalog.cacheDescriptors()
@@ -116,11 +120,13 @@ public enum ModelManagementEndpoints {
                 }
 
                 if let adapter = LLMModelCatalog.adapter(id: id) {
-                    let boundAdapters = await engine.activeBoundQualityAdapterIDs()
-                    if boundAdapters.contains(adapter.id) {
+                    let snapshot = await engine.modelManagementSnapshot(
+                        hubCacheDirectory: store.hubCacheDirectory
+                    )
+                    if snapshot.protectedAdapterIDs.contains(adapter.id) {
                         throw WireError(
                             status: 409, code: "model_active",
-                            message: "Cannot delete adapter '\(id)' while it is actively bound on loaded "
+                            message: "Cannot delete adapter '\(id)' while it is active or bound on "
                                 + "'\(TouchUpModelSelection.yoozQuality.rawValue)'"
                         )
                     }
@@ -207,29 +213,30 @@ public enum ModelManagementEndpoints {
     /// active in shared-base mode so `GET /v1/models` `deletable` flags match
     /// `DELETE /v1/models/:id`'s 409 guards.
     static func llmInventoryInputs(
-        engine: TouchUpEngine = .shared
+        engine: TouchUpEngine = .shared,
+        hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
     ) async -> [ModelStore.LLMInventoryInput] {
-        let picker = await engine.availableModels()
-        let info = await engine.getModelInfo()
-        let boundAdapters = await engine.activeBoundQualityAdapterIDs()
-        let sharedBaseActive = await engine.isSharedBaseActiveForQuality()
-        let qualityLoadedWithSharedBase = await engine.isQualityModelLoaded && !boundAdapters.isEmpty
+        let snapshot = await engine.modelManagementSnapshot(
+            hubCacheDirectory: hubCacheDirectory
+        )
 
         return LLMModelCatalog.cacheDescriptors().map { descriptor in
             if LLMModelCatalog.adapter(id: descriptor.id) != nil {
-                let isBound = boundAdapters.contains(descriptor.id)
+                let isBound = snapshot.boundQualityAdapterIDs.contains(descriptor.id)
+                let isProtected = snapshot.protectedAdapterIDs.contains(descriptor.id)
                 return ModelStore.LLMInventoryInput(
                     descriptor: descriptor,
                     displayName: descriptor.id,
                     loaded: isBound,
-                    isActive: isBound
+                    isActive: isProtected
                 )
             }
-            let row = picker.first { $0.id == descriptor.id }
-            let catalogLoaded = info.first { $0.type.rawValue == descriptor.id }?.isLoaded ?? false
+            let row = snapshot.pickerRows.first { $0.id == descriptor.id }
+            let catalogLoaded = snapshot.modelInfo
+                .first { $0.type.rawValue == descriptor.id }?.isLoaded ?? false
             let isSharedBase = descriptor.id == LLMModelType.yoozInstruct4B.rawValue
-            let loaded = catalogLoaded || (isSharedBase && qualityLoadedWithSharedBase)
-            let isActive = (row?.isActive ?? false) || (isSharedBase && sharedBaseActive)
+            let loaded = catalogLoaded || (isSharedBase && snapshot.qualityLoadedWithSharedBase)
+            let isActive = (row?.isActive ?? false) || (isSharedBase && snapshot.sharedBaseActive)
             return ModelStore.LLMInventoryInput(
                 descriptor: descriptor,
                 displayName: row?.displayName ?? descriptor.id,

@@ -2119,38 +2119,67 @@ public actor TouchUpEngine {
         )
     }
 
-    /// Adapter ids currently bound on a loaded `yooz-quality-v3` backend.
-    /// Used by `ModelManagementEndpoints` to guard against deleting an
-    /// actively bound LoRA adapter from disk.
-    func activeBoundQualityAdapterIDs() async -> Set<String> {
-        guard let qualityBackend = backends[.yoozQuality],
-              await qualityBackend.isLoaded else {
-            return []
-        }
-        return Set(await qualityBackend.registeredAdapterIDs)
+    /// Actor-atomic snapshot of TouchUp / Quality shared-base state consumed by
+    /// `ModelManagementEndpoints` so `GET /v1/models` and `DELETE /v1/models/:id`
+    /// agree identically across both loaded and unloaded states.
+    struct ModelManagementSnapshot: Sendable {
+        let activeModel: TouchUpModelSelection
+        let pickerRows: [TouchUpModelInfo]
+        let modelInfo: [LLMModelInfo]
+        let boundQualityAdapterIDs: Set<String>
+        let protectedAdapterIDs: Set<String>
+        let qualityLoadedWithSharedBase: Bool
+        let sharedBaseActive: Bool
     }
 
-    /// Whether `yooz-quality-v3` is the active TouchUp selection and relies on
-    /// the shared `yooz-instruct-4b` base model (either already loaded with
-    /// shared-base adapters, or configured to load via `.sharedBase(...)`).
-    func isSharedBaseActiveForQuality(
+    func modelManagementSnapshot(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         hubCacheDirectory: URL = EngineConfig.huggingFaceCacheDirectory
-    ) async -> Bool {
-        guard await activeModel == .yoozQuality else {
-            return false
-        }
+    ) async -> ModelManagementSnapshot {
+        let active = await activeModel
+        let pickerRows = await availableModels()
+        let modelInfo = await getModelInfo()
+
+        let qualityLoaded: Bool
+        let boundQualityAdapters: Set<String>
         if let qualityBackend = backends[.yoozQuality],
            await qualityBackend.isLoaded {
-            return !(await qualityBackend.registeredAdapterIDs).isEmpty
+            qualityLoaded = true
+            boundQualityAdapters = Set(await qualityBackend.registeredAdapterIDs)
+        } else {
+            qualityLoaded = false
+            boundQualityAdapters = []
         }
-        if case .sharedBase = MLXLLMBackend.resolveQualityLoadPlan(
-            environment: environment,
-            hubCacheDirectory: hubCacheDirectory
-        ) {
-            return true
+
+        let qualityLoadedWithSharedBase = !boundQualityAdapters.isEmpty
+        let qualityUnloadedInSharedBaseMode: Bool
+        if active == .yoozQuality && !qualityLoaded {
+            if case .sharedBase = MLXLLMBackend.resolveQualityLoadPlan(
+                environment: environment,
+                hubCacheDirectory: hubCacheDirectory
+            ) {
+                qualityUnloadedInSharedBaseMode = true
+            } else {
+                qualityUnloadedInSharedBaseMode = false
+            }
+        } else {
+            qualityUnloadedInSharedBaseMode = false
         }
-        return false
+
+        let sharedBaseActive = qualityLoadedWithSharedBase || qualityUnloadedInSharedBaseMode
+        let protectedAdapterIDs = qualityUnloadedInSharedBaseMode
+            ? boundQualityAdapters.union(["nava-touchup"])
+            : boundQualityAdapters
+
+        return ModelManagementSnapshot(
+            activeModel: active,
+            pickerRows: pickerRows,
+            modelInfo: modelInfo,
+            boundQualityAdapterIDs: boundQualityAdapters,
+            protectedAdapterIDs: protectedAdapterIDs,
+            qualityLoadedWithSharedBase: qualityLoadedWithSharedBase,
+            sharedBaseActive: sharedBaseActive
+        )
     }
 
     /// Process text through the currently active model. Used by the

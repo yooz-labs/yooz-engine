@@ -274,4 +274,105 @@ final class ModelManagementEndpointsTests: XCTestCase {
         XCTAssertGreaterThan(result.reclaimedBytes, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: baseRepo.path))
     }
+
+    func testDeleteSharedBaseReturns409WhenLightActiveButQualityLoadedInSharedBaseMode() async throws {
+        let fixture = try makeTempStore()
+        defer { fixture.cleanup() }
+        let hubDir = fixture.hubDir
+        let store = fixture.store
+
+        let baseRepo = try seedHubRepo(
+            hubDir: hubDir,
+            huggingFaceID: LLMModelType.yoozInstruct4B.huggingFaceID
+        )
+        let touchUpAdapter = try XCTUnwrap(LLMModelCatalog.adapter(id: "nava-touchup"))
+        let touchUpRepo = try seedHubRepo(hubDir: hubDir, huggingFaceID: touchUpAdapter.huggingFaceID)
+
+        let engine = TouchUpEngine(backendFactory: { type, _ in
+            if type == .yoozQuality {
+                return MockBackend(
+                    modelType: .yoozQuality,
+                    isLoaded: true,
+                    registeredAdapterIDs: ["nava-touchup"]
+                )
+            }
+            return MockBackend(modelType: type, isLoaded: false)
+        })
+        // Active picker stays on Light while Quality is preloaded in shared-base mode.
+        _ = try await engine.setActiveModel(.yoozLight, preload: false)
+        try await engine.preloadModel(.yoozQuality)
+
+        let table = makeTable(engine: engine, store: store)
+        let inventory = try await sendInventory(table)
+        let baseRow = try XCTUnwrap(inventory.models.first { $0.id == "yooz-instruct-4b" })
+        XCTAssertTrue(baseRow.isActive)
+        XCTAssertTrue(baseRow.loaded)
+        XCTAssertFalse(baseRow.deletable)
+
+        for protectedID in ["yooz-instruct-4b", "nava-touchup"] {
+            do {
+                _ = try await sendDelete(table, id: protectedID)
+                XCTFail("Expected 409 model_active for \(protectedID) while Quality stays loaded")
+            } catch let error as WireError {
+                XCTAssertEqual(error.status, 409)
+                XCTAssertEqual(error.code, "model_active")
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseRepo.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: touchUpRepo.path))
+    }
+
+    func testDeleteSharedBaseAndTouchUpAdapterReturn409WhenQualityUnloadedInSharedBaseMode() async throws {
+        let fixture = try makeTempStore()
+        defer { fixture.cleanup() }
+        let hubDir = fixture.hubDir
+        let store = fixture.store
+
+        let baseRepo = try seedHubRepo(
+            hubDir: hubDir,
+            huggingFaceID: LLMModelType.yoozInstruct4B.huggingFaceID
+        )
+        let touchUpAdapter = try XCTUnwrap(LLMModelCatalog.adapter(id: "nava-touchup"))
+        let structureAdapter = try XCTUnwrap(LLMModelCatalog.adapter(id: "nava-structure"))
+        let touchUpRepo = try seedHubRepo(hubDir: hubDir, huggingFaceID: touchUpAdapter.huggingFaceID)
+        let structureRepo = try seedHubRepo(hubDir: hubDir, huggingFaceID: structureAdapter.huggingFaceID)
+
+        // Quality is selected as active, NOT loaded, and default shared-base plan is active.
+        let engine = TouchUpEngine()
+        _ = try await engine.setActiveModel(.yoozQuality, preload: false)
+
+        let table = makeTable(engine: engine, store: store)
+        let inventory = try await sendInventory(table)
+
+        let baseRow = try XCTUnwrap(inventory.models.first { $0.id == "yooz-instruct-4b" })
+        XCTAssertTrue(baseRow.isActive)
+        XCTAssertFalse(baseRow.loaded)
+        XCTAssertFalse(baseRow.deletable)
+
+        let touchUpRow = try XCTUnwrap(inventory.models.first { $0.id == "nava-touchup" })
+        XCTAssertTrue(touchUpRow.isActive)
+        XCTAssertFalse(touchUpRow.loaded)
+        XCTAssertFalse(touchUpRow.deletable)
+
+        // Optional nava-structure is NOT loaded and NOT required for shared-base Quality, so it remains deletable.
+        let structureRow = try XCTUnwrap(inventory.models.first { $0.id == "nava-structure" })
+        XCTAssertFalse(structureRow.isActive)
+        XCTAssertTrue(structureRow.deletable)
+
+        for protectedID in ["yooz-instruct-4b", "nava-touchup"] {
+            do {
+                _ = try await sendDelete(table, id: protectedID)
+                XCTFail("Expected 409 model_active for \(protectedID) when Quality is active in shared-base mode")
+            } catch let error as WireError {
+                XCTAssertEqual(error.status, 409)
+                XCTAssertEqual(error.code, "model_active")
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseRepo.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: touchUpRepo.path))
+
+        let deletedStructure = try await sendDelete(table, id: "nava-structure")
+        XCTAssertEqual(deletedStructure.status, 200)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: structureRepo.path))
+    }
 }

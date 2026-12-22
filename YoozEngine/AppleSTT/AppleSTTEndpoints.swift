@@ -48,7 +48,15 @@ public enum AppleSTTEndpoints {
                 message: "Language '\(languageCode)' is not supported by Apple STT"
             )
         }
-        try await AppleSTTEngine.shared.start(language: appleLang)
+        do {
+            try await AppleSTTEngine.shared.start(language: appleLang)
+        } catch {
+            throw WireError(
+                status: 500,
+                code: "apple_stt_start_failed",
+                message: error.localizedDescription
+            )
+        }
     }
 
     /// Batch transcribe via `AppleSTTEngine.shared`.

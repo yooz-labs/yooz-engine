@@ -237,7 +237,6 @@ public enum STTEndpoints {
             } catch {
                 throw WireError.invalidRequest(error)
             }
-            let language = try resolveLanguage(body.language)
             let allowFetch = body.allowFetch ?? true
             let wait = request.waitQueryFlag
 
@@ -250,6 +249,7 @@ public enum STTEndpoints {
                 return try WireResponse.json(try await appleSTT.status())
 
             case .qwen3ASRPreview:
+                let language = try parseSTTLanguage(body.language)
                 guard STTBackendID.qwen3ASRPreview.supportedLanguages.contains(language) else {
                     throw WireError(
                         status: 400,
@@ -271,7 +271,8 @@ public enum STTEndpoints {
                 if wait {
                     try await awaitLoadOrWireError(
                         task,
-                        deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                        deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds,
+                        fallbackCode: "stt_qwen3_failed"
                     )
                     return try WireResponse.json(STTStatus(
                         loaded: true,
@@ -300,13 +301,22 @@ public enum STTEndpoints {
                 )
 
             case .parakeet, .fastConformer:
+                let language = try parseSTTLanguage(body.language)
+                guard language.isImplemented else {
+                    throw WireError(
+                        status: 400,
+                        code: "language_not_implemented",
+                        message: "Language '\(language.displayName)' is not yet implemented"
+                    )
+                }
                 let task = await engine.enqueueLoad(language: language) {
                     try await engine.start(language: language, allowFetch: allowFetch)
                 }
                 if wait {
                     try await awaitLoadOrWireError(
                         task,
-                        deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                        deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds,
+                        fallbackCode: "model_load_failed"
                     )
                     return try WireResponse.json(STTStatus(
                         loaded: true,
@@ -420,7 +430,8 @@ public enum STTEndpoints {
                 }
                 try await awaitLoadOrWireError(
                     loadTask,
-                    deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                    deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds,
+                    fallbackCode: "model_load_failed"
                 )
 
                 let response: YoozEngineWire.TranscriptionResult
@@ -612,19 +623,12 @@ public enum STTEndpoints {
         sink?(message)
     }
 
-    private static func resolveLanguage(_ code: String) throws -> STTLanguage {
+    private static func parseSTTLanguage(_ code: String) throws -> STTLanguage {
         guard let language = STTLanguage.fromCode(code) else {
             throw WireError(
                 status: 400,
                 code: "invalid_language",
                 message: "Unknown STT language '\(code)'"
-            )
-        }
-        guard language.isImplemented else {
-            throw WireError(
-                status: 400,
-                code: "language_not_implemented",
-                message: "Language '\(language.displayName)' is not yet implemented"
             )
         }
         return language
@@ -670,7 +674,8 @@ public enum STTEndpoints {
             }
             try await awaitLoadOrWireError(
                 loadTask,
-                deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds
+                deadlineSeconds: EngineConfig.modelLoadDeadlineSeconds,
+                fallbackCode: "stt_qwen3_failed"
             )
         }
 
@@ -679,7 +684,7 @@ public enum STTEndpoints {
             do {
                 result = try await qwen3BatchRunner(arguments.samples, language)
             } catch {
-                throw mapSTTError(error)
+                throw mapSTTError(error, fallbackCode: "stt_qwen3_failed")
             }
         } else {
             guard await Qwen3ASRBackend.shared.isLoaded else {
@@ -697,7 +702,7 @@ public enum STTEndpoints {
                     biasingIntent: arguments.biasingIntent
                 )
             } catch {
-                throw mapSTTError(error)
+                throw mapSTTError(error, fallbackCode: "stt_qwen3_failed")
             }
         }
 
@@ -770,7 +775,8 @@ public enum STTEndpoints {
 
     private static func awaitLoadOrWireError(
         _ task: Task<Void, Error>,
-        deadlineSeconds: Double
+        deadlineSeconds: Double,
+        fallbackCode: String = "model_load_failed"
     ) async throws {
         do {
             try await awaitLoadTask(task, deadlineSeconds: deadlineSeconds)
@@ -781,13 +787,16 @@ public enum STTEndpoints {
                 message: "STT model load did not complete within \(Int(deadlineSeconds))s"
             )
         } catch {
-            throw mapSTTError(error)
+            throw mapSTTError(error, fallbackCode: fallbackCode)
         }
     }
 
     /// Unified error mapper for STT load & Qwen3 batch paths, returning a typed
     /// `WireError` consumed identically by `APIServer` and `InProcessTransport`.
-    public static func mapSTTError(_ error: Error) -> WireError {
+    public static func mapSTTError(
+        _ error: Error,
+        fallbackCode: String = "model_load_failed"
+    ) -> WireError {
         if let wireError = error as? WireError {
             return wireError
         }
@@ -863,7 +872,7 @@ public enum STTEndpoints {
         }
         return WireError(
             status: 500,
-            code: "stt_qwen3_failed",
+            code: fallbackCode,
             message: error.localizedDescription
         )
     }

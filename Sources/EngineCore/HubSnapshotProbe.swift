@@ -43,16 +43,18 @@ public enum HubSnapshotProbe {
         let refsMain = repoRoot.appendingPathComponent("refs").appendingPathComponent("main")
 
         var candidates: [URL] = []
+        var seenNames: Set<String> = []
         if let mainHash = try? String(contentsOf: refsMain, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !mainHash.isEmpty {
             candidates.append(snapshotsRoot.appendingPathComponent(mainHash))
+            seenNames.insert(mainHash)
         }
         if let entries = try? FileManager.default.contentsOfDirectory(
             at: snapshotsRoot, includingPropertiesForKeys: nil
         ) {
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where !candidates.contains(entry) {
+            where seenNames.insert(entry.lastPathComponent).inserted {
                 candidates.append(entry)
             }
         }

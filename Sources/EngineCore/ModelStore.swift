@@ -82,7 +82,7 @@ public struct ModelCacheDescriptor: Sendable, Equatable {
 /// collapse deletes superseded snapshot dirs **and** garbage-collects the blobs
 /// they orphaned.
 public actor ModelStore {
-    private let hubCacheDirectory: URL
+    public nonisolated let hubCacheDirectory: URL
     private let modelsDirectory: URL
     private let fileManager: FileManager
     private let logger = Logger(subsystem: "live.yooz.engine", category: "ModelStore")

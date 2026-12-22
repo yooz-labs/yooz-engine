@@ -208,4 +208,76 @@ final class EndpointTableTests: XCTestCase {
             "catalog specs missing from the manifest: \(projected.subtracting(manifest))"
         )
     }
+
+    // MARK: - HubSnapshotProbe & LegacySTTSetBackendRequest
+
+    func testHubSnapshotProbeRepoIDAndSnapshotOrdering() throws {
+        let valid = HubSnapshotProbe.repoID(for: "YoozLabs/Yooz-Light-v3-Qwen3.5-0.8B")
+        XCTAssertEqual(valid?.namespace, "YoozLabs")
+        XCTAssertEqual(valid?.name, "Yooz-Light-v3-Qwen3.5-0.8B")
+        XCTAssertNil(HubSnapshotProbe.repoID(for: ""))
+        XCTAssertNil(HubSnapshotProbe.repoID(for: "no-slash"))
+        XCTAssertNil(HubSnapshotProbe.repoID(for: "/leading-slash"))
+
+        let fm = FileManager.default
+        let hub = fm.temporaryDirectory.appendingPathComponent("hub-probe-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: hub) }
+
+        let repoRoot = hub.appendingPathComponent("models--YoozLabs--TestModel")
+        let snapA = repoRoot.appendingPathComponent("snapshots/aaa111")
+        let snapZ = repoRoot.appendingPathComponent("snapshots/zzz999")
+        let refsDir = repoRoot.appendingPathComponent("refs")
+        try fm.createDirectory(at: snapA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snapZ, withIntermediateDirectories: true)
+        try fm.createDirectory(at: refsDir, withIntermediateDirectories: true)
+        try "zzz999\n".write(to: refsDir.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+
+        let candidates = HubSnapshotProbe.snapshotCandidates(
+            forHuggingFaceID: "YoozLabs/TestModel",
+            hubCacheDirectory: hub
+        )
+        XCTAssertEqual(candidates.map(\.lastPathComponent), ["zzz999", "aaa111"])
+
+        // Incomplete snapshot fails required-file check; adding config.json + .safetensors passes.
+        XCTAssertFalse(HubSnapshotProbe.hasRequiredModelFiles(in: snapZ))
+        try Data("{}".utf8).write(to: snapZ.appendingPathComponent("config.json"))
+        XCTAssertFalse(HubSnapshotProbe.hasRequiredModelFiles(in: snapZ))
+        try Data([0x01]).write(to: snapZ.appendingPathComponent("model.safetensors"))
+        XCTAssertTrue(HubSnapshotProbe.hasRequiredModelFiles(in: snapZ))
+    }
+
+    func testLegacySTTSetBackendRequestResolveBackendID() throws {
+        XCTAssertEqual(
+            try LegacySTTSetBackendRequest(id: "parakeet", preload: true, engine: nil).resolveBackendID(),
+            "parakeet"
+        )
+        XCTAssertEqual(
+            try LegacySTTSetBackendRequest(id: nil, preload: nil, engine: "apple_stt").resolveBackendID(),
+            "apple_stt"
+        )
+        XCTAssertEqual(
+            try LegacySTTSetBackendRequest(id: "parakeet", preload: nil, engine: "parakeet").resolveBackendID(),
+            "parakeet"
+        )
+
+        XCTAssertThrowsError(
+            try LegacySTTSetBackendRequest(id: "parakeet", preload: nil, engine: "apple_stt").resolveBackendID()
+        ) { error in
+            guard let wire = error as? WireError else {
+                return XCTFail("Expected WireError, got \(error)")
+            }
+            XCTAssertEqual(wire.status, 400)
+            XCTAssertEqual(wire.code, "invalid_request")
+        }
+
+        XCTAssertThrowsError(
+            try LegacySTTSetBackendRequest(id: nil, preload: nil, engine: nil).resolveBackendID()
+        ) { error in
+            guard let wire = error as? WireError else {
+                return XCTFail("Expected WireError, got \(error)")
+            }
+            XCTAssertEqual(wire.status, 400)
+            XCTAssertEqual(wire.code, "invalid_request")
+        }
+    }
 }

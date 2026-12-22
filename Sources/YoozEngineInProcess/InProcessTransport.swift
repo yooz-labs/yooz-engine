@@ -356,7 +356,7 @@ public final class InProcessTransport: EngineTransport {
         if let engineError = error as? YoozEngineError {
             return engineError
         }
-        let wire = STTEndpoints.mapSTTError(error)
+        let wire = STTEndpoints.mapSTTError(error, fallbackCode: "stt_qwen3_failed")
         return YoozEngineError.serverError(
             statusCode: wire.status, code: wire.code, message: wire.message
         )

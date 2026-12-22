@@ -856,22 +856,11 @@ actor MLXLLMBackend: LLMBackend {
         if let sharedPlan = resolvedQualitySharedPlan {
             let touchUpDir = try await Self.resolveAdapterDirectory(sharedPlan.touchUp)
             try Task.checkCancellation()
-            try loraRegistry.registerAdapter(
-                id: "nava-touchup",
-                directory: touchUpDir,
-                foldScale: true
-            )
-            var registeredStructure = false
+            var structureDir: URL?
             if let structureSource = sharedPlan.structure {
                 do {
-                    let structureDir = try await Self.resolveAdapterDirectory(structureSource)
+                    structureDir = try await Self.resolveAdapterDirectory(structureSource)
                     try Task.checkCancellation()
-                    try loraRegistry.registerAdapter(
-                        id: "nava-structure",
-                        directory: structureDir,
-                        foldScale: true
-                    )
-                    registeredStructure = true
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -880,23 +869,14 @@ actor MLXLLMBackend: LLMBackend {
                     )
                 }
             }
-            do {
-                try await loadedContainer.perform { context in
-                    try self.loraRegistry.bindAll(to: context.model)
-                    try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                guard registeredStructure else { throw error }
-                logger.warning(
-                    "Optional nava-structure adapter failed to bind (continuing with nava-touchup only): \(error.localizedDescription)"
+            let resolvedStructureDir = structureDir
+            try await loadedContainer.perform { context in
+                try Self.bindSharedQualityAdapters(
+                    registry: self.loraRegistry,
+                    to: context.model,
+                    touchUpDir: touchUpDir,
+                    structureDir: resolvedStructureDir
                 )
-                _ = try? loraRegistry.unregisterAdapter(id: "nava-structure")
-                try await loadedContainer.perform { context in
-                    try self.loraRegistry.bindAll(to: context.model)
-                    try self.loraRegistry.activate(adapterId: "nava-touchup", on: context.model)
-                }
             }
         } else if modelType == .yoozQuality {
             for id in loraRegistry.registeredAdapterIDs {
@@ -909,6 +889,57 @@ actor MLXLLMBackend: LLMBackend {
         }
 
         return loadedContainer
+    }
+
+    /// Register `nava-touchup` and optional `nava-structure`, bind all adapters
+    /// in a single `bindAll` pass, and activate `nava-touchup`. If binding fails
+    /// when optional `nava-structure` was registered, `LoRAAdapterRegistry.bindAll`
+    /// rolls back ALL pending registrations (including `nava-touchup`), so the
+    /// fallback unregisters `nava-structure`, re-registers `nava-touchup`, and
+    /// retries binding + activation with `nava-touchup` alone.
+    static func bindSharedQualityAdapters(
+        registry: LoRAAdapterRegistry,
+        to model: LanguageModel,
+        touchUpDir: URL,
+        structureDir: URL?
+    ) throws {
+        try registry.registerAdapter(
+            id: "nava-touchup",
+            directory: touchUpDir,
+            foldScale: true
+        )
+        var registeredStructure = false
+        if let structureDir {
+            do {
+                try registry.registerAdapter(
+                    id: "nava-structure",
+                    directory: structureDir,
+                    foldScale: true
+                )
+                registeredStructure = true
+            } catch {
+                logger.warning(
+                    "Optional nava-structure adapter unavailable (continuing with nava-touchup only): \(error.localizedDescription)"
+                )
+            }
+        }
+        do {
+            try registry.bindAll(to: model)
+            try registry.activate(adapterId: "nava-touchup", on: model)
+        } catch {
+            guard registeredStructure else { throw error }
+            logger.warning(
+                "Optional nava-structure adapter failed to bind (continuing with nava-touchup only): \(error.localizedDescription)"
+            )
+            _ = try? registry.unregisterAdapter(id: "nava-structure")
+            try registry.registerAdapter(
+                id: "nava-touchup",
+                directory: touchUpDir,
+                foldScale: true
+            )
+            try registry.bindAll(to: model)
+            try registry.activate(adapterId: "nava-touchup", on: model)
+        }
     }
     #endif
 
