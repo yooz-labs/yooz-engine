@@ -98,6 +98,15 @@ public actor AppleSTTEngine {
 
     private init() {}
 
+    #if DEBUG
+    /// Test seam: an engine that already started for `backend`, as when macOS
+    /// removes the language's on-device model during a stream.
+    init(startedWith backend: AppleSTTBackend) {
+        self.backend = backend
+        self.isLoaded = true
+    }
+    #endif
+
     // MARK: - Capability
 
     /// `true` when the OS has an on-device recognizer for `currentLanguage` and
