@@ -366,15 +366,16 @@ public enum STTEndpoints {
             await hooks.batchContextObserver?(arguments)
 
             let engine = YoozSTTEngine.shared
-            if let expectedBackend = arguments.expectedBackend {
-                let actualBackend = engine.currentBackend.rawValue
-                if expectedBackend != actualBackend {
-                    throw WireError(
-                        status: 409,
-                        code: "backend_mismatch",
-                        message: "Expected STT backend '\(expectedBackend)' but active backend is '\(actualBackend)'"
-                    )
-                }
+            // Read once: the backend that passes the `expectedBackend` check is
+            // the one dispatched to, even if a switch lands in between.
+            let activeBackend = engine.currentBackend
+            if let expectedBackend = arguments.expectedBackend,
+               expectedBackend != activeBackend.rawValue {
+                throw WireError(
+                    status: 409,
+                    code: "backend_mismatch",
+                    message: "Expected STT backend '\(expectedBackend)' but active backend is '\(activeBackend.rawValue)'"
+                )
             }
 
             if let batchRunner = hooks.batchRunner {
@@ -385,7 +386,7 @@ public enum STTEndpoints {
                 return try WireResponse.json(response)
             }
 
-            switch engine.currentBackend {
+            switch activeBackend {
             case .appleSTT:
                 guard let appleSTT, await ModuleRegistry.shared.isBundled("apple_stt") else {
                     return try WireResponse.moduleNotBundled("apple_stt")
