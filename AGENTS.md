@@ -479,6 +479,7 @@ troubleshooting: `docs/RELEASE.md`.
 - **Singletons:** Grammar and VAD are actor singletons. VAD requires `load()` for the CoreML model.
 - **HummingbirdWebSocket:** inbound yields `WebSocketDataFrame`; use `.messages(maxSize:)` for `WebSocketMessage`.
 - **Bundle id:** `live.yooz.engine`.
+- **Apple Speech is on-device only.** Create Speech requests only through `AppleSTTBackend.makeOnDeviceRequest(for:localeIdentifier:)`. A language without an on-device model fails with `STTErrorCode.onDeviceModelUnavailable`; never add a server fallback.
 
 ---
 

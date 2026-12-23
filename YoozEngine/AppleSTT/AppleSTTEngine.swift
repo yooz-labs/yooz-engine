@@ -100,8 +100,8 @@ public actor AppleSTTEngine {
 
     // MARK: - Capability
 
-    /// `true` when the OS reports a recognizer for `currentLanguage` and the
-    /// user has authorized speech recognition. Used by `AIModule.isReady`.
+    /// `true` when the OS has an on-device recognizer for `currentLanguage` and
+    /// the user has authorized speech recognition. Used by `AIModule.isReady`.
     public var isReady: Bool {
         guard isLoaded, let backend else { return false }
         return AppleSTTBackend.isAvailable(localeIdentifier: backend.localeIdentifier)
@@ -130,22 +130,17 @@ public actor AppleSTTEngine {
     ///
     /// The call performs no network I/O and no weight loading: Apple STT's
     /// models live in the OS. This "start" exists to validate that a
-    /// recognizer exists for the requested locale and that the user has
-    /// granted authorization.
+    /// recognizer with an on-device model exists for the requested locale and
+    /// that the user has granted authorization. A language without an
+    /// on-device model throws `AppleSTTError.onDeviceModelUnavailable`; it is
+    /// never served through Apple's servers.
     public func start(language: AppleSTTLanguage = .english) async throws {
         if isLoaded, currentLanguage == language, backend != nil {
             return
         }
-        // Reading status is safe; we don't trigger an unsolicited prompt.
-        let status = AppleSTTBackend.authorizationStatus
-        guard status == .authorized else {
-            throw AppleSTTError.authorizationDenied(status: status)
-        }
-
+        // Only reads authorization; we don't trigger an unsolicited prompt.
+        _ = try AppleSTTBackend.readyRecognizer(localeIdentifier: language.bcp47)
         let candidate = AppleSTTBackend(localeIdentifier: language.bcp47)
-        guard AppleSTTBackend.isAvailable(localeIdentifier: language.bcp47) else {
-            throw AppleSTTError.recognizerUnavailable(locale: language.bcp47)
-        }
         self.backend = candidate
         self.currentLanguage = language
         self.isLoaded = true

@@ -7,17 +7,14 @@ import EngineCore
 import Foundation
 import Speech
 import AVFoundation
-import os.log
-
-private let logger = Logger(subsystem: "live.yooz.engine", category: "AppleSTTBackend")
 
 /// Which Apple-provided STT framework this backend is driving.
 ///
-/// On macOS 14-25 we fall back to `Speech.framework`'s legacy
-/// `SFSpeechRecognizer`. macOS 26 introduces the new `SpeechAnalyzer` API which
-/// is on-device by default, supports streaming with built-in endpointing, and
-/// exposes per-token timestamps natively. `AppleSTTBackend` hides the split so
-/// `AppleSTTEngine` can call one API regardless of OS.
+/// Reported in `/v1/modules` detail and derived from the OS version only.
+/// Recognition itself runs through `SFSpeechRecognizer` with on-device
+/// recognition required on every OS version today; a `SpeechAnalyzer` path
+/// (macOS 26+, on-device by design) is not wired yet. `AppleSTTBackend` hides
+/// the split so `AppleSTTEngine` can call one API regardless of OS.
 public enum AppleSTTBackendKind: String, Sendable {
     /// Legacy `SFSpeechRecognizer` path (macOS 14-25).
     case sfSpeechRecognizer = "sf_speech_recognizer"
@@ -75,6 +72,10 @@ public enum AppleSTTAuthorizationStatus: String, Sendable {
 
 public enum AppleSTTError: LocalizedError, Sendable {
     case recognizerUnavailable(locale: String)
+    /// macOS has no on-device speech model for the locale. Recognizing anyway
+    /// would send the audio to Apple's servers, so the request is refused
+    /// before any audio reaches the Speech framework.
+    case onDeviceModelUnavailable(locale: String)
     case authorizationDenied(status: AppleSTTAuthorizationStatus)
     case recognitionFailed(String)
     case pcmBufferCreationFailed
@@ -84,6 +85,8 @@ public enum AppleSTTError: LocalizedError, Sendable {
         switch self {
         case .recognizerUnavailable(let locale):
             return "Apple STT recognizer unavailable for locale '\(locale)'"
+        case .onDeviceModelUnavailable(let locale):
+            return "Apple STT has no on-device model for locale '\(locale)'; refusing to send audio to Apple's servers"
         case .authorizationDenied(let status):
             return "Apple STT authorization denied (status: \(status.rawValue))"
         case .recognitionFailed(let message):
@@ -96,13 +99,15 @@ public enum AppleSTTError: LocalizedError, Sendable {
     }
 }
 
-/// Thin wrapper over the two Apple-provided STT paths.
+/// Thin wrapper over Apple's Speech framework: `SFSpeechRecognizer` with
+/// `SFSpeechAudioBufferRecognitionRequest` for batch transcription of in-memory
+/// `[Float]` samples at 16 kHz.
 ///
-/// - macOS 14-25: `SFSpeechRecognizer` with `SFSpeechAudioBufferRecognitionRequest`
-///   for batch transcription of in-memory `[Float]` samples at 16 kHz.
-/// - macOS 26+: `SpeechAnalyzer` (gated by `#available`). The new API is the
-///   default path when available; falls back to the legacy recognizer only on
-///   older systems.
+/// **Audio never leaves the Mac.** Left to its defaults, `SFSpeechRecognizer`
+/// sends audio to Apple's servers for any language without an on-device model.
+/// Every request therefore comes from `makeOnDeviceRequest(for:localeIdentifier:)`,
+/// which throws `AppleSTTError.onDeviceModelUnavailable` for such a language
+/// and otherwise sets `requiresOnDeviceRecognition`. There is no fallback.
 ///
 /// The backend exposes *batch* transcription today. Streaming plumbs through
 /// the same request type because `SFSpeechAudioBufferRecognitionRequest`
@@ -127,8 +132,7 @@ public struct AppleSTTBackend: Sendable {
 
     public init(localeIdentifier: String) {
         self.localeIdentifier = localeIdentifier
-        // SpeechAnalyzer prefers the 26+ path; leave the enum as documentation
-        // of which framework is driving. The actual dispatch uses #available.
+        // Informational only: `recognize` uses SFSpeechRecognizer on every OS.
         if #available(macOS 26, *) {
             self.kind = .speechAnalyzer
         } else {
@@ -144,14 +148,50 @@ public struct AppleSTTBackend: Sendable {
         Self.map(SFSpeechRecognizer.authorizationStatus())
     }
 
-    /// Whether a recognizer exists for the given locale *and* the user has
-    /// granted authorization. Callers use this for the `/v1/stt/engine`
-    /// capability advertisement.
+    /// Whether the given locale can be transcribed right now: a recognizer
+    /// with an on-device model exists *and* the user has granted
+    /// authorization. Callers use this for the `/v1/stt/engine` capability
+    /// advertisement.
     public static func isAvailable(localeIdentifier: String) -> Bool {
-        guard authorizationStatus == .authorized else { return false }
-        let locale = Locale(identifier: localeIdentifier)
-        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
-        return recognizer.isAvailable
+        (try? readyRecognizer(localeIdentifier: localeIdentifier)) != nil
+    }
+
+    /// The recognizer for `localeIdentifier`, or the typed reason it cannot be
+    /// used. On-device support is checked before authorization: granting
+    /// permission cannot make a language without an on-device model usable.
+    static func readyRecognizer(localeIdentifier: String) throws -> SFSpeechRecognizer {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier)) else {
+            throw AppleSTTError.recognizerUnavailable(locale: localeIdentifier)
+        }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw AppleSTTError.onDeviceModelUnavailable(locale: localeIdentifier)
+        }
+        let status = authorizationStatus
+        guard status == .authorized else {
+            throw AppleSTTError.authorizationDenied(status: status)
+        }
+        guard recognizer.isAvailable else {
+            throw AppleSTTError.recognizerUnavailable(locale: localeIdentifier)
+        }
+        return recognizer
+    }
+
+    /// The only place in the engine that creates a Speech recognition request.
+    ///
+    /// Throws `onDeviceModelUnavailable` when the recognizer has no on-device
+    /// model. Also sets `requiresOnDeviceRecognition` unconditionally, so a
+    /// model removed after the check makes macOS fail the request instead of
+    /// sending the audio to Apple.
+    static func makeOnDeviceRequest(
+        for recognizer: SFSpeechRecognizer,
+        localeIdentifier: String
+    ) throws -> SFSpeechAudioBufferRecognitionRequest {
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw AppleSTTError.onDeviceModelUnavailable(locale: localeIdentifier)
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        return request
     }
 
     /// Request speech recognition authorization from the user.
@@ -218,10 +258,9 @@ public struct AppleSTTBackend: Sendable {
         sampleRate: Double,
         context _: STTContext?
     ) async throws -> AppleAlignedTranscription {
-        // Only legacy path for now. The SpeechAnalyzer path follows the same
-        // `SFSpeechRecognitionResult`-shaped contract; we keep the branch
-        // explicit so the 26+ wiring can land behind `#available` without
-        // disturbing callers.
+        // Only SFSpeechRecognizer for now, on-device only on both branches. We
+        // keep the branch explicit so SpeechAnalyzer wiring can land behind
+        // `#available` without disturbing callers.
         if #available(macOS 26, *) {
             return try await recognizeViaSFRecognizer(samples: samples, sampleRate: sampleRate)
         } else {
@@ -230,29 +269,8 @@ public struct AppleSTTBackend: Sendable {
     }
 
     private func recognizeViaSFRecognizer(samples: [Float], sampleRate: Double) async throws -> AppleAlignedTranscription {
-        let status = Self.authorizationStatus
-        guard status == .authorized else {
-            throw AppleSTTError.authorizationDenied(status: status)
-        }
-
-        let locale = Locale(identifier: localeIdentifier)
-        guard let recognizer = SFSpeechRecognizer(locale: locale) else {
-            throw AppleSTTError.recognizerUnavailable(locale: localeIdentifier)
-        }
-        guard recognizer.isAvailable else {
-            throw AppleSTTError.recognizerUnavailable(locale: localeIdentifier)
-        }
-
-        // Prefer fully on-device recognition so transcription stays privacy-
-        // respecting. If the locale has no on-device model the recognizer
-        // falls back to server-side — we log but don't hard-fail; the engine
-        // contract is "best-effort Apple STT".
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        } else {
-            logger.warning("SFSpeechRecognizer does not support on-device for \(self.localeIdentifier); falling back to server path")
-        }
+        let recognizer = try Self.readyRecognizer(localeIdentifier: localeIdentifier)
+        let request = try Self.makeOnDeviceRequest(for: recognizer, localeIdentifier: localeIdentifier)
         request.shouldReportPartialResults = false
 
         guard let buffer = Self.makePCMBuffer(samples: samples, sampleRate: sampleRate) else {

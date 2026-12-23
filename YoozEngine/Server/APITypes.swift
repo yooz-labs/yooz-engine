@@ -135,6 +135,10 @@ enum WSSTTErrorCode: String, Encodable, Sendable, CaseIterable {
     /// The active backend (`qwen3_asr_preview`) does not support
     /// the requested language.
     case languageNotSupportedByBackend = "language_not_supported_by_backend"
+    /// Apple STT has no on-device model for the requested language, so the
+    /// engine refused rather than let macOS send the audio to Apple. Same
+    /// string as `STTErrorCode.onDeviceModelUnavailable` on the REST routes.
+    case onDeviceModelUnavailable = "on_device_model_unavailable"
     /// `sttEngine.start(language:)` threw — the per-backend load
     /// path failed (model fetch, weight load, tokenizer prep).
     case modelLoadFailed = "model_load_failed"

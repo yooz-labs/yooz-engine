@@ -133,6 +133,7 @@ final class AppleSTTModuleTests: XCTestCase {
     func testAppleSTTErrorDescriptions() {
         let errors: [AppleSTTError] = [
             .recognizerUnavailable(locale: "en-US"),
+            .onDeviceModelUnavailable(locale: "de-DE"),
             .authorizationDenied(status: .denied),
             .recognitionFailed("boom"),
             .pcmBufferCreationFailed,
@@ -156,7 +157,7 @@ final class AppleSTTModuleTests: XCTestCase {
         // Constructing a backend should resolve a kind based on the running
         // OS version — not fail.
         let backend = AppleSTTBackend(localeIdentifier: "en-US")
-        // macOS 14-25 uses SFSpeechRecognizer, 26+ uses SpeechAnalyzer.
+        // Reported from the OS version; recognition uses SFSpeechRecognizer.
         XCTAssertTrue(
             backend.kind == .sfSpeechRecognizer || backend.kind == .speechAnalyzer,
             "Backend kind must be one of the two known paths"

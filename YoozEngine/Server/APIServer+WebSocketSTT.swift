@@ -21,6 +21,22 @@ import YoozEngineWire
 private let cadenceLogger = os.Logger(subsystem: "live.yooz.engine", category: "stt-cadence")
 
 extension APIServer {
+    #if canImport(AppleSTTModule)
+    /// Wire code for an Apple STT failure on the WebSocket path. The on-device
+    /// refusal and a missing recognizer keep their own codes; anything else
+    /// reports `fallback`.
+    static func appleSTTErrorCode(for error: Error, fallback: WSSTTErrorCode) -> WSSTTErrorCode {
+        switch error {
+        case AppleSTTError.onDeviceModelUnavailable:
+            return .onDeviceModelUnavailable
+        case AppleSTTError.recognizerUnavailable:
+            return .languageNotSupportedByBackend
+        default:
+            return fallback
+        }
+    }
+    #endif
+
     // MARK: - WebSocket Router
 
     func buildWebSocketRouter() -> Router<BasicWebSocketRequestContext> {
@@ -208,16 +224,6 @@ extension APIServer {
                                 )
                                 continue
                             }
-                            guard AppleSTTBackend.isAvailable(
-                                localeIdentifier: appleLanguage.bcp47
-                            ) else {
-                                await sendError(
-                                    "Language not supported by apple_stt: "
-                                        + appleLanguage.rawValue,
-                                    code: .languageNotSupportedByBackend
-                                )
-                                continue
-                            }
                             var nextContextState = appleContextState
                             do {
                                 try nextContextState.bind(startRequest.context)
@@ -236,7 +242,7 @@ extension APIServer {
                                 await sendError(
                                     "Failed to load Apple STT engine: "
                                         + error.localizedDescription,
-                                    code: .modelLoadFailed
+                                    code: Self.appleSTTErrorCode(for: error, fallback: .modelLoadFailed)
                                 )
                                 continue
                             }
@@ -398,7 +404,7 @@ extension APIServer {
                         )
                         await sendError(
                             "Apple STT batch failed: \(error.localizedDescription)",
-                            code: .finalizeFailed
+                            code: Self.appleSTTErrorCode(for: error, fallback: .finalizeFailed)
                         )
                     }
                 } else {

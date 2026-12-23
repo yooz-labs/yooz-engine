@@ -266,7 +266,11 @@ public final class InProcessTransport: EngineTransport {
                     message: "Language '\(language)' is not supported by Apple STT"
                 )
             }
-            try await AppleSTTEngine.shared.start(language: appleLang)
+            do {
+                try await AppleSTTEngine.shared.start(language: appleLang)
+            } catch {
+                throw Self.typedAppleSTTError(error)
+            }
             return InProcessSTTStreamSession(
                 backend: .apple(AppleSTTEngine.shared),
                 initialContext: validatedContext,
@@ -357,6 +361,15 @@ public final class InProcessTransport: EngineTransport {
             return engineError
         }
         let wire = STTEndpoints.mapSTTError(error, fallbackCode: "stt_qwen3_failed")
+        return YoozEngineError.serverError(
+            statusCode: wire.status, code: wire.code, message: wire.message
+        )
+    }
+
+    /// The on-device refusal as a typed `serverError`, so its code survives the
+    /// XPC boundary; any other error unchanged.
+    static func typedAppleSTTError(_ error: Error) -> Error {
+        guard let wire = AppleSTTEndpoints.onDeviceRefusal(for: error) else { return error }
         return YoozEngineError.serverError(
             statusCode: wire.status, code: wire.code, message: wire.message
         )

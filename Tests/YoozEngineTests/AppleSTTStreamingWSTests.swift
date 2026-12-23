@@ -1,6 +1,7 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import Foundation
+import Speech
 import XCTest
 
 @testable import AppleSTTModule
@@ -127,6 +128,29 @@ final class AppleSTTStreamingWSTests: XCTestCase {
             XCTAssertTrue(
                 text.contains("\"code\":\"language_not_supported_by_backend\""),
                 "Expected error frame to carry typed code, got: \(text)"
+            )
+        }
+    }
+
+    /// A language without an on-device model must be refused at `config` with
+    /// `on_device_model_unavailable`, before any audio is accepted: Apple
+    /// Speech would otherwise recognize it on Apple's servers.
+    @MainActor
+    func testConfigWithoutOnDeviceModelReturnsTypedRefusal() async throws {
+        let language = AppleSTTLanguage.allCases.first {
+            SFSpeechRecognizer(locale: Locale(identifier: $0.bcp47))?.supportsOnDeviceRecognition == false
+        }
+        guard let language else { throw XCTSkip("every Apple Speech model is installed on this Mac") }
+
+        try await withAppleSTTServer { _ in
+            let task = try Self.openWS()
+            defer { task.cancel(with: .normalClosure, reason: nil) }
+
+            try await task.send(.string(#"{"type":"config","language":"\#(language.rawValue)"}"#))
+            let text = Self.extractText(from: try await task.receive())
+            XCTAssertTrue(
+                text.contains("\"code\":\"\(STTErrorCode.onDeviceModelUnavailable)\""),
+                "Expected the typed on-device refusal, got: \(text)"
             )
         }
     }

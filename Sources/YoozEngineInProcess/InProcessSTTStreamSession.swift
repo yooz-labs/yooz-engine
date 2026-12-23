@@ -215,7 +215,7 @@ final class InProcessSTTStreamSession: STTStreamSession, @unchecked Sendable {
             results.yieldForCurrentRecording(result)
             results.finish()
         } catch {
-            results.finish(throwing: error)
+            results.finish(throwing: InProcessTransport.typedAppleSTTError(error))
         }
     }
 }
