@@ -294,6 +294,12 @@ let package = Package(
             ],
             path: "Tests/LLMModuleTests"
         ),
+        // Runs the real Silero model (gitignored; the tests skip without it).
+        .testTarget(
+            name: "VADStreamTests",
+            dependencies: ["VADModule"],
+            path: "Tests/VADStreamTests"
+        ),
         .testTarget(
             name: "XPCHarnessSupportTests",
             dependencies: ["XPCHarnessSupport"],
