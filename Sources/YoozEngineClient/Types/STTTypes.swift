@@ -38,9 +38,10 @@ public enum STTLanguage: String, Codable, Sendable, CaseIterable {
 /// - `.parakeet` — MLX Parakeet TDT (Latin/European languages, high accuracy,
 ///    ~600 MB runtime)
 /// - `.fastConformer` — MLX FastConformer (Arabic, Persian; RTL scripts)
-/// - `.appleSTT` — Apple's built-in STT (`SFSpeechRecognizer` on macOS 14-25,
-///    `SpeechAnalyzer` on macOS 26+). Zero MLX footprint; the only backend
-///    linked into `YoozEngineLite`.
+/// - `.appleSTT` — Apple's built-in STT (`SFSpeechRecognizer`, on-device
+///    only). A language without an on-device model fails with
+///    `STTErrorCode.onDeviceModelUnavailable`; audio is never sent to Apple.
+///    Zero MLX footprint; the only backend linked into `YoozEngineLite`.
 /// - `.qwen3ASRPreview` — preview Qwen3-ASR backend (variant-gated).
 ///
 /// Picker lives server-side; clients consult `STTClient.availableEngines()`

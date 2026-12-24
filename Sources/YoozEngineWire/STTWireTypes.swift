@@ -319,6 +319,17 @@ public struct STTContext: Codable, Sendable, Equatable, CustomStringConvertible,
     }
 }
 
+/// Stable `code` values of STT errors that clients are expected to branch on
+/// (`YoozEngineError.serverError(statusCode:code:message:)`).
+public enum STTErrorCode {
+    /// Apple Speech is active but macOS has no on-device model for the
+    /// requested language. The engine refuses instead of letting macOS send
+    /// the audio to Apple's servers; nothing was transcribed. Offer another
+    /// backend. Branch on the code, not the status: REST and in-process report
+    /// 501, a WebSocket stream reports 400.
+    public static let onDeviceModelUnavailable = "on_device_model_unavailable"
+}
+
 /// Request body for `POST /v1/stt/batch`.
 ///
 /// `language`/`mode` are non-optional with decode-side defaults (`"en"` /

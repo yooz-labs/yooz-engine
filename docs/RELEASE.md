@@ -59,10 +59,22 @@ gh release upload vX.Y.Z \
     dist/YoozEngineWhisper.app.zip \
     dist/RELEASE.md
 
-# 6. Edit the draft release body: paste dist/RELEASE.md contents and publish.
+# 6. Edit the draft release body: paste dist/RELEASE.md contents, add the
+#    "Notes for the next release" section below, and publish.
 gh release edit vX.Y.Z --notes-file dist/RELEASE.md
 gh release edit vX.Y.Z --draft=false
 ```
+
+## Notes for the next release
+
+Copy these into the release body, then clear this section.
+
+- Apple Speech runs on-device only.
+  A language without an on-device model now fails with `on_device_model_unavailable`
+  (`STTErrorCode.onDeviceModelUnavailable`) on load, batch, and streaming.
+  Before, macOS could send that audio to Apple's servers.
+- **WebSocket clients:** a `config` frame for `apple_stt` now gets `model_load_failed` when Speech Recognition permission is missing.
+  It used to get `language_not_supported_by_backend`, which now means only that no usable recognizer exists for the language.
 
 ## What each script does
 

@@ -13,7 +13,8 @@ public enum STTBackendID: String, Codable, Sendable, CaseIterable {
     case parakeet
     /// FastConformer Hybrid (Arabic / Persian / Hebrew).
     case fastConformer = "fast_conformer"
-    /// Apple SFSpeechRecognizer (on-device).
+    /// Apple SFSpeechRecognizer (on-device only; a language without an
+    /// on-device model is refused, never sent to Apple).
     case appleSTT = "apple_stt"
     /// Qwen3-ASR 1.7B 8-bit (preview; multilingual; non-causal
     /// encoder so streaming partial text is empty until `final`).

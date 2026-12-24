@@ -1,10 +1,12 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import Foundation
+import Speech
 import XCTest
 
 @testable import AppleSTTModule
 import EngineCore
+import STTModule
 @testable import YoozEngine
 
 /// Tests for the `/v1/stt/stream` WebSocket path when `apple_stt` is the
@@ -75,7 +77,9 @@ final class AppleSTTStreamingWSTests: XCTestCase {
     // MARK: - Protocol tests (no auth required)
 
     /// `apple_stt` config arriving on an unauthorized host returns a
-    /// typed `model_load_failed` error frame — never a silent hang.
+    /// typed `model_load_failed` error frame, or `on_device_model_unavailable`
+    /// when the Mac also has no English model (checked first) — never a
+    /// silent hang.
     /// Whisper#178 surfaces as "completely silent" today; this test pins
     /// the failure mode to an observable error frame instead.
     @MainActor
@@ -102,7 +106,8 @@ final class AppleSTTStreamingWSTests: XCTestCase {
                 "Expected typed model_load_failed for unauthorized host, got: \(text)"
             )
             XCTAssertTrue(
-                text.contains("\"code\":\"model_load_failed\""),
+                text.contains("\"code\":\"model_load_failed\"")
+                    || text.contains("\"code\":\"\(STTErrorCode.onDeviceModelUnavailable)\""),
                 "Expected error frame to carry typed code, got: \(text)"
             )
         }
@@ -127,6 +132,83 @@ final class AppleSTTStreamingWSTests: XCTestCase {
             XCTAssertTrue(
                 text.contains("\"code\":\"language_not_supported_by_backend\""),
                 "Expected error frame to carry typed code, got: \(text)"
+            )
+        }
+    }
+
+    /// An Apple Speech language this Mac cannot recognize on-device.
+    private func languageWithoutOnDeviceModel() throws -> AppleSTTLanguage {
+        let language = AppleSTTLanguage.allCases.first {
+            // Must also exist in `STTLanguage` to pass the batch route.
+            STTModule.STTLanguage.fromCode($0.rawValue) != nil
+                && SFSpeechRecognizer(locale: Locale(identifier: $0.bcp47))?.supportsOnDeviceRecognition == false
+        }
+        guard let language else {
+            throw XCTSkip(
+                "This Mac has an on-device model for every Apple Speech language, so nothing can be refused. "
+                    + "Run on a Mac without one of them to cover the refusal."
+            )
+        }
+        return language
+    }
+
+    /// `POST /v1/stt/batch` over real HTTP. The samples are silence, and the
+    /// refusal happens before the Speech framework sees them.
+    @MainActor
+    func testHTTPBatchWithoutOnDeviceModelReturnsTypedRefusal() async throws {
+        let language = try languageWithoutOnDeviceModel()
+        // The host app registers this at launch; do not depend on its timing.
+        await ModuleRegistry.shared.register(AppleSTTEngine.shared)
+        try await withAppleSTTServer { _ in
+            let url = try XCTUnwrap(URL(
+                string: "http://\(EngineConfig.host):\(EngineConfig.port)/v1/stt/batch"
+            ))
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(BatchSTTRequest(
+                samples: [Float](repeating: 0, count: 1600),
+                language: language.rawValue, expectedBackend: "apple_stt"
+            ))
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let text = String(decoding: data, as: UTF8.self)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 501, text)
+            XCTAssertTrue(
+                text.contains("\"code\":\"\(STTErrorCode.onDeviceModelUnavailable)\""),
+                "Expected the typed on-device refusal, got: \(text)"
+            )
+        }
+    }
+
+    /// Wire codes of a failure at the end of a stream (`finalize_failed` unless
+    /// the engine refused) and at `config`.
+    @MainActor
+    func testStreamFailuresKeepTheRefusalCode() {
+        let refusal = AppleSTTError.onDeviceModelUnavailable(locale: "de-DE")
+        for fallback in [WSSTTErrorCode.finalizeFailed, .modelLoadFailed] {
+            XCTAssertEqual(APIServer.appleSTTErrorCode(for: refusal, fallback: fallback), .onDeviceModelUnavailable)
+            XCTAssertEqual(
+                APIServer.appleSTTErrorCode(for: AppleSTTError.recognitionFailed("boom"), fallback: fallback), fallback
+            )
+        }
+        XCTAssertEqual(WSSTTErrorCode.onDeviceModelUnavailable.rawValue, STTErrorCode.onDeviceModelUnavailable)
+    }
+
+    /// A language without an on-device model must be refused at `config` with
+    /// `on_device_model_unavailable`, before any audio is accepted: Apple
+    /// Speech would otherwise recognize it on Apple's servers.
+    @MainActor
+    func testConfigWithoutOnDeviceModelReturnsTypedRefusal() async throws {
+        let language = try languageWithoutOnDeviceModel()
+        try await withAppleSTTServer { _ in
+            let task = try Self.openWS()
+            defer { task.cancel(with: .normalClosure, reason: nil) }
+
+            try await task.send(.string(#"{"type":"config","language":"\#(language.rawValue)"}"#))
+            let text = Self.extractText(from: try await task.receive())
+            XCTAssertTrue(
+                text.contains("\"code\":\"\(STTErrorCode.onDeviceModelUnavailable)\""),
+                "Expected the typed on-device refusal, got: \(text)"
             )
         }
     }

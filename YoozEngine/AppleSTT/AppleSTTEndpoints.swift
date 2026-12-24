@@ -16,6 +16,19 @@ import YoozEngineWire
 /// 2. Lite builds (no `STTModule`, only `AppleSTTModule`) bind `liteEndpoints`
 ///    directly onto `EndpointTable`.
 public enum AppleSTTEndpoints {
+    /// The typed wire error for "macOS has no on-device model for this
+    /// language", or `nil` when `error` is anything else. Every Apple STT path
+    /// (load, batch, and streaming on all transports) goes through this, so a
+    /// client can branch on one code, `STTErrorCode.onDeviceModelUnavailable`.
+    public static func onDeviceRefusal(for error: Error) -> WireError? {
+        guard case AppleSTTError.onDeviceModelUnavailable = error else { return nil }
+        return WireError(
+            status: 501,
+            code: STTErrorCode.onDeviceModelUnavailable,
+            message: error.localizedDescription
+        )
+    }
+
     /// Current `STTStatus` for `AppleSTTEngine.shared`.
     public static func status() async throws -> STTStatus {
         guard await ModuleRegistry.shared.isBundled("apple_stt") else {
@@ -51,7 +64,7 @@ public enum AppleSTTEndpoints {
         do {
             try await AppleSTTEngine.shared.start(language: appleLang)
         } catch {
-            throw WireError(
+            throw onDeviceRefusal(for: error) ?? WireError(
                 status: 500,
                 code: "apple_stt_start_failed",
                 message: error.localizedDescription
@@ -84,7 +97,7 @@ public enum AppleSTTEndpoints {
         do {
             try await engine.start(language: language)
         } catch {
-            throw WireError(
+            throw onDeviceRefusal(for: error) ?? WireError(
                 status: 500,
                 code: "apple_stt_start_failed",
                 message: error.localizedDescription
@@ -115,7 +128,7 @@ public enum AppleSTTEndpoints {
                 language: language.rawValue
             )
         } catch {
-            throw WireError(
+            throw onDeviceRefusal(for: error) ?? WireError(
                 status: 500,
                 code: "apple_stt_failed",
                 message: error.localizedDescription

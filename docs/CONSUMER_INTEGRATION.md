@@ -622,6 +622,8 @@ The full API, model catalogue, RAM tiers, evidence references, and verification 
 | `invalidResponse` | | ✓ |
 | `decodingError` | | ✓ |
 
+**Apple Speech is on-device only.** When `apple_stt` is active and macOS has no on-device model for the requested language, load, batch, and streaming all fail with `serverError` code `on_device_model_unavailable` (`STTErrorCode.onDeviceModelUnavailable`). The engine never falls back to Apple's servers. Branch on the code and offer another backend; retrying will not help until the user installs the language in System Settings.
+
 If your client wraps the SDK with a `ConnectionGate` (whisper does), only re-handshake on transport failures. App-level errors (a 400 `invalid_model`, a decode mismatch) are not reasons to reset the gate.
 
 ## HF model auto-download
