@@ -96,6 +96,47 @@ final class InfiniteCheckpointResumeLiveTests: XCTestCase {
 
     // MARK: - 1. Checkpoint(park) + resume greedy equivalence
 
+    func testParkingLastLiveSessionClearsMetalBufferCache() async throws {
+        try Self.skipUnlessLive()
+
+        let priorLimit = Memory.cacheLimit
+        Memory.cacheLimit = 128 * 1024 * 1024
+        defer { Memory.cacheLimit = priorLimit }
+
+        let backend = try await MLXInfiniteBackend.load(Self.descriptor)
+        let engine = InfiniteEngine(store: store)
+        await engine.installBackendForTesting(backend, as: .qwen35B1M)
+
+        let first = try await engine.createSession(request: InfiniteCreateSessionRequest(modelId: Self.engineModelId))
+        let last = try await engine.createSession(request: InfiniteCreateSessionRequest(modelId: Self.engineModelId))
+        let text = longContextText(sentences: 40, seed: "park")
+        _ = try await engine.append(sessionID: first.id, request: InfiniteAppendSessionRequest(text: text))
+        _ = try await engine.append(sessionID: last.id, request: InfiniteAppendSessionRequest(text: text))
+
+        let firstPark = try await engine.checkpoint(
+            sessionID: first.id, request: InfiniteCheckpointSessionRequest(park: true)
+        )
+        XCTAssertEqual(firstPark.session.state, "parked")
+        XCTAssertGreaterThan(Memory.cacheMemory, 0, "other live sessions can still reuse the buffer pool")
+
+        let activeBeforeLastPark = Memory.activeMemory
+        let lastPark = try await engine.checkpoint(
+            sessionID: last.id, request: InfiniteCheckpointSessionRequest(park: true)
+        )
+        XCTAssertEqual(lastPark.session.state, "parked")
+        XCTAssertLessThan(Memory.activeMemory, activeBeforeLastPark, "parking should release the live KV arrays")
+        XCTAssertEqual(Memory.cacheMemory, 0, "parking the last live session should return cached buffers")
+
+        let residentBackend = try await engine.loadBackend(for: .qwen35B1M)
+        XCTAssertTrue(residentBackend === backend, "parking should keep the backend available for resume")
+        let resumed = try await engine.resume(sessionID: last.id, request: InfiniteResumeSessionRequest())
+        XCTAssertEqual(resumed.state, "open")
+
+        let deleted = try await engine.deleteSession(id: last.id)
+        XCTAssertTrue(deleted.deleted)
+        XCTAssertEqual(Memory.cacheMemory, 0, "deleting the last live session should return cached buffers")
+    }
+
     func testCheckpointResumeGreedyEquivalence() async throws {
         try Self.skipUnlessLive()
 
