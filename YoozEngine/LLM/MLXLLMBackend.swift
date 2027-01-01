@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import os.log
+import YoozGuard
 
 #if canImport(MLXLMCommon)
 import MLX
@@ -573,12 +574,21 @@ actor MLXLLMBackend: LLMBackend {
                 )
             }
 
-            let promptSHA256 = EngineConfig.sha256Hex(systemPrompt)
+            // Unconditional zero-trust Yooz Guard scrubbing before tokenization.
+            // Zero bypass flags exist in any build configuration.
+            let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+                prompt: prompt,
+                systemPrompt: systemPrompt
+            )
+            let safePrompt = scrubbed.prompt
+            let safeSystemPrompt = scrubbed.systemPrompt
+
+            let promptSHA256 = EngineConfig.sha256Hex(safeSystemPrompt)
             let modelId = modelType.rawValue
 
             let messages: [Chat.Message] = [
-                .system(systemPrompt),
-                .user(prompt)
+                .system(safeSystemPrompt),
+                .user(safePrompt)
             ]
             // `enable_thinking` is a CHAT-TEMPLATE variable, not a prompt
             // convention: Qwen3.5 templates read it to decide whether to append a
@@ -598,12 +608,12 @@ actor MLXLLMBackend: LLMBackend {
                 modelId: modelId,
                 adapterId: adapterId,
                 promptSHA256: promptSHA256,
-                systemPrompt: systemPrompt,
+                systemPrompt: safeSystemPrompt,
                 fullTokenIDs: fullTokenIDs
             ) {
                 matchedSnapshot = existing
                 coldPrefix = nil
-            } else if let computed = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container),
+            } else if let computed = try await prepareSystemPrefix(systemPrompt: safeSystemPrompt, using: container),
                       fullTokenIDs.count > computed.tokenCount,
                       Array(fullTokenIDs[..<computed.tokenCount]) == computed.prefixTokenIDs {
                 matchedSnapshot = nil

@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import os.log
+import YoozGuard
 
 let touchUpEngineLogger = Logger(subsystem: "live.yooz.engine", category: "TouchUpEngine")
 
@@ -265,13 +266,21 @@ public actor TouchUpEngine {
         modelType: LLMModelType = .yoozLight,
         workloadClass: MLXWorkloadClass = .background
     ) async throws -> String {
+        // Zero-trust defense-in-depth: scrub unconditionally before loading or
+        // invoking any local MLX model. Zero bypass flags exist in any build.
+        let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+            prompt: prompt,
+            systemPrompt: systemPrompt
+        )
         try await loadCoalesced(modelType)
         let model = backend(for: modelType)
         // No proofreading salvage on the raw path: this serves
         // `/v1/llm/generate`, whose callers want the model's actual output
         // (engine#312). `process()` below keeps it, where it belongs.
         return try await model.generate(
-            prompt: prompt, systemPrompt: systemPrompt, workloadClass: workloadClass,
+            prompt: scrubbed.prompt,
+            systemPrompt: scrubbed.systemPrompt,
+            workloadClass: workloadClass,
             postProcess: false
         )
     }

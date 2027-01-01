@@ -93,6 +93,21 @@ targets:
         SKIP_INSTALL: "YES"
         GENERATE_INFOPLIST_FILE: "YES"
 
+  # Zero-external-dep zero-trust secret scrubber + unified provider harmonizer.
+  YoozGuard:
+    type: framework
+    platform: macOS
+    sources:
+      - Sources/YoozGuard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: live.yooz.engine.guard
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+    dependencies:
+      - target: YoozEngineWire
+
   # Pure, dependency-free helpers for YoozEngineXPCHarness's `--batch-wav`
   # mode (whisper#280 PR #251 review). Mirrors the SwiftPM `XPCHarnessSupport`
   # target (Package.swift) so `swift test` can reach this logic directly —
@@ -172,6 +187,7 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - package: mlx-swift
         product: MLX
       - package: mlx-swift
@@ -340,6 +356,7 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
     dependencies:
       - target: YoozEngineClient
+      - target: YoozGuard
       - target: EngineCore
       - target: YoozEngineWire
       - target: STTModule
@@ -356,6 +373,7 @@ targets:
         excludes:
           - AppleSTT/**
           - Grammar/**
+          - Guard/**
           - Infinite/**
           - LLM/**
           - STT/**
@@ -400,6 +418,7 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - target: AppleSTTModule
       - target: GrammarModule
       - target: InfiniteModule
@@ -438,6 +457,7 @@ targets:
         excludes:
           - AppleSTT/**
           - Grammar/**
+          - Guard/**
           - Infinite/**
           - LLM/**
           - STT/**
@@ -461,6 +481,7 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - target: AppleSTTModule
       - target: GrammarModule
       - target: LLMModule
@@ -489,6 +510,7 @@ targets:
         excludes:
           - AppleSTT/**
           - Grammar/**
+          - Guard/**
           - Infinite/**
           - LLM/**
           - STT/**
@@ -512,6 +534,7 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - target: AppleSTTModule
       - target: GrammarModule
       - target: LLMModule
@@ -541,6 +564,7 @@ targets:
         excludes:
           - AppleSTT/**
           - Grammar/**
+          - Guard/**
           - Infinite/**
           - LLM/**
           - STT/**
@@ -564,6 +588,7 @@ targets:
     dependencies:
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - target: LLMModule
       - package: hummingbird
         product: Hummingbird
@@ -648,6 +673,8 @@ targets:
           ENABLE_HARDENED_RUNTIME: true
     dependencies:
       - target: YoozEngineWire
+        embed: true
+      - target: YoozGuard
         embed: true
       - target: EngineCore
         embed: true
@@ -777,6 +804,7 @@ targets:
       # outside the YoozEngine app target's source list.
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       - target: GrammarModule
       - target: InfiniteModule
       - target: VADModule
@@ -843,6 +871,7 @@ targets:
       - target: LLMModule
       - target: EngineCore
       - target: YoozEngineWire
+      - target: YoozGuard
       # TouchUpFidelityEvalTests (engine#279 review item 3) reads
       # MLXLLMBackend.lastStopReason (a GenerateStopReason?) via
       # String(describing:), which needs that type's runtime metadata
