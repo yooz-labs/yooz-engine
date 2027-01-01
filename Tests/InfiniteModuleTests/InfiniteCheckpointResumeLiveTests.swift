@@ -131,6 +131,8 @@ final class InfiniteCheckpointResumeLiveTests: XCTestCase {
         XCTAssertTrue(residentBackend === backend, "parking should keep the backend available for resume")
         let resumed = try await engine.resume(sessionID: last.id, request: InfiniteResumeSessionRequest())
         XCTAssertEqual(resumed.state, "open")
+        _ = try await engine.append(sessionID: last.id, request: InfiniteAppendSessionRequest(text: text))
+        XCTAssertGreaterThan(Memory.cacheMemory, 0, "append should populate the buffer pool before deletion")
 
         let deleted = try await engine.deleteSession(id: last.id)
         XCTAssertTrue(deleted.deleted)

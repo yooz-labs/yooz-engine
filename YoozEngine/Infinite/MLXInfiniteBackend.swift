@@ -406,14 +406,20 @@ public actor MLXInfiniteBackend {
         #endif
     }
 
-    /// Drops a live session's durable KV cache. Releasing the last live
-    /// session also drains the allocator's free buffers. The model stays
-    /// resident so resuming a checkpoint can reuse its weights.
+    /// Drops a live session's durable KV cache. When the last live session
+    /// closes, the process-wide allocator may still hold multi-GB KV buffers
+    /// for reuse. Clear its free buffers so parking or deleting that session
+    /// returns the memory. This can also evict free scratch buffers from
+    /// other modules. EngineCore's MLXResidency tracks model load/unload
+    /// and sets the shared cache budget. Session release keeps that budget
+    /// and the model's live weights available for checkpoint resume.
     public func releaseSession(id: String) async {
         #if canImport(MLXLMCommon) && canImport(MLXHuggingFace)
         guard sessions[id] != nil else { return }
         sessions[id] = nil
         if sessions.isEmpty {
+            // Let in-flight Metal work return its buffers before draining the pool.
+            Stream().synchronize()
             Memory.clearCache()
         }
         #endif

@@ -111,23 +111,31 @@ public struct Qwen35ChatMLComposer: InfiniteTurnComposer {
     }
 }
 
-/// Gemma4 `chat_template.jinja` framing. With thinking disabled the
-/// generation suffix includes an empty thought channel. With thinking
-/// enabled it ends at the model turn opener, so the model can emit its
-/// own channel. The template's `<|think|>` belongs to the initial system
-/// turn, outside these per-turn fragments.
+/// Gemma4 `chat_template.jinja` framing. With thinking disabled, the 12B
+/// and 26B-A4B templates append an empty thought channel to the model
+/// turn opener. The pinned E4B template (revision `b4966f32`) and all three
+/// thinking-enabled prompts end at the model turn opener. All three models
+/// use the same thought-channel markers in decoded output. The template's
+/// `<|think|>` belongs to the initial system turn.
 public struct Gemma4Composer: InfiniteTurnComposer {
     private static let thoughtOpen = "<|channel>thought\n"
     private static let channelClose = "<channel|>"
 
-    public init() {}
+    private let emitEmptyThoughtWhenDisabled: Bool
+
+    public init(emitEmptyThoughtWhenDisabled: Bool = true) {
+        self.emitEmptyThoughtWhenDisabled = emitEmptyThoughtWhenDisabled
+    }
 
     public var userOpen: String { "<|turn>user\n" }
     public var userClose: String { "<turn|>\n" }
 
     public func generationPrompt(thinking: Bool) -> String {
         let modelOpen = "<|turn>model\n"
-        return thinking ? modelOpen : modelOpen + Self.thoughtOpen + Self.channelClose
+        if !thinking && emitEmptyThoughtWhenDisabled {
+            return modelOpen + Self.thoughtOpen + Self.channelClose
+        }
+        return modelOpen
     }
 
     public func stableAssistantWrap(answer: String) -> String {

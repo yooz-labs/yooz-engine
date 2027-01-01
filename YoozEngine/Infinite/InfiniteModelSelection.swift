@@ -191,9 +191,11 @@ public enum InfiniteModelSelection: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    /// Turn-commit's chat-template composer for this model family (engine#267):
-    /// Qwen's ChatML `<think>` framing vs Gemma4's `<|turn>`/`<turn|>` framing
-    /// with no per-turn think toggle. `.s3Retrieval` never actually reaches a
+    /// Turn-commit's chat-template composer (engine#267). Qwen uses ChatML
+    /// `<think>` framing. Gemma4 uses `<|turn>`/`<turn|>` framing and parses
+    /// thought channels for all variants. With thinking disabled, 12B and
+    /// 26B-A4B append an empty thought channel, while the pinned E4B template
+    /// ends at the model turn opener. `.s3Retrieval` never actually reaches a
     /// loaded `MLXInfiniteBackend` (`swiftRuntimeSupported == false`, and its
     /// `descriptor.repository == nil` makes `MLXInfiniteBackend.load` throw
     /// first), so that arm is unreachable in practice — Qwen's composer is
@@ -202,7 +204,9 @@ public enum InfiniteModelSelection: String, CaseIterable, Codable, Sendable {
         switch self {
         case .qwen35B1M:
             return Qwen35ChatMLComposer()
-        case .gemma4E4B1M, .gemma4_26B_A4B1M, .gemma4_12B1M:
+        case .gemma4E4B1M:
+            return Gemma4Composer(emitEmptyThoughtWhenDisabled: false)
+        case .gemma4_26B_A4B1M, .gemma4_12B1M:
             return Gemma4Composer()
         case .s3Retrieval:
             return Qwen35ChatMLComposer()
@@ -216,9 +220,7 @@ public enum InfiniteModelSelection: String, CaseIterable, Codable, Sendable {
     /// `updateQuantized`, but Gemma4Text's attention path
     /// (`Gemma4Text.swift`) calls `cache.update()` directly — which
     /// `fatalError`s on a `QuantizedKVCache` (`update` is only a stub there;
-    /// `updateQuantized` is the real entry point). Same family grouping as
-    /// `turnComposer` above, kept as its own switch since it gates a
-    /// different concern (cache class safety, not chat-template framing).
+    /// `updateQuantized` is the real entry point).
     /// `.s3Retrieval` never reaches a loaded backend (`swiftRuntimeSupported
     /// == false`), so `false` here is defensive, not load-bearing.
     public var supportsQuantizedKVCache: Bool {

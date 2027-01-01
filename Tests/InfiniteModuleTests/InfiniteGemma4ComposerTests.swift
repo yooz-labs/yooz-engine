@@ -1,5 +1,5 @@
 // InfiniteGemma4ComposerTests.swift
-// YoozEngineTests
+// InfiniteModuleTests
 //
 // Copyright 2026 Yooz Labs. All rights reserved.
 
@@ -15,6 +15,16 @@ final class InfiniteGemma4ComposerTests: XCTestCase {
 
     func testGenerationPromptLetsModelOpenThoughtWhenThinkingIsOn() {
         XCTAssertEqual(composer.generationPrompt(thinking: true), "<|turn>model\n")
+    }
+
+    func testDisabledThinkingPromptMatchesEachModelTemplate() {
+        let modelOpen = "<|turn>model\n"
+        let withEmptyThought = modelOpen + "<|channel>thought\n<channel|>"
+
+        XCTAssertEqual(InfiniteModelSelection.gemma4E4B1M.turnComposer.generationPrompt(thinking: false), modelOpen)
+        for model in [InfiniteModelSelection.gemma4_12B1M, .gemma4_26B_A4B1M] {
+            XCTAssertEqual(model.turnComposer.generationPrompt(thinking: false), withEmptyThought, model.rawValue)
+        }
     }
 
     func testSplitThinkingStripsEmptyChannel() {
@@ -41,6 +51,30 @@ final class InfiniteGemma4ComposerTests: XCTestCase {
         XCTAssertEqual(reasoning, "Recall Norway.")
         XCTAssertEqual(answer, "")
         XCTAssertTrue(composer.hasUnclosedThinking(output))
+    }
+
+    func testSplitThinkingPreservesAnswerBetweenClosedAndUnclosedThoughts() {
+        let output = "<|channel>thought\na<channel|>b<|channel>thought\nc"
+        let (reasoning, answer) = composer.splitThinking(output)
+        XCTAssertEqual(reasoning, "a\nc")
+        XCTAssertEqual(answer, "b")
+        XCTAssertTrue(composer.hasUnclosedThinking(output))
+    }
+
+    func testSplitThinkingPreservesAnswerPrefixBeforeUnclosedThought() {
+        let output = "prefix <|channel>thought\npartial"
+        let (reasoning, answer) = composer.splitThinking(output)
+        XCTAssertEqual(reasoning, "partial")
+        XCTAssertEqual(answer, "prefix ")
+        XCTAssertTrue(composer.hasUnclosedThinking(output))
+    }
+
+    func testSplitThinkingStripsWhitespaceOnlyThought() {
+        let output = "<|channel>thought\n  \n<channel|>Oslo"
+        let (reasoning, answer) = composer.splitThinking(output)
+        XCTAssertEqual(reasoning, "")
+        XCTAssertEqual(answer, "Oslo")
+        XCTAssertFalse(composer.hasUnclosedThinking(output))
     }
 
     func testSplitThinkingPreservesUnmarkedAnswer() {
