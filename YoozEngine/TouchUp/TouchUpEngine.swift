@@ -322,6 +322,52 @@ public actor TouchUpEngine {
         isPushToTalk: Bool? = nil,
         enableLegacySpokenPunctuation: Bool? = nil
     ) async -> TouchUpProcessor.ProcessResult {
+        do {
+            return try await processGuarded(
+                text: text,
+                mode: mode,
+                replacements: replacements,
+                workloadClass: workloadClass,
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
+            )
+        } catch let error as GuardError {
+            return TouchUpProcessor.ProcessResult(
+                text: "",
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: 0,
+                fallbackReason: error.wireCode
+            )
+        } catch {
+            return TouchUpProcessor.ProcessResult(
+                text: "",
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: 0,
+                fallbackReason: error.localizedDescription
+            )
+        }
+    }
+
+    public func processGuarded(
+        text: String,
+        mode: TouchUpMode,
+        replacements: [(original: String, replacement: String)] = [],
+        workloadClass: MLXWorkloadClass = .background,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
+    ) async throws -> TouchUpProcessor.ProcessResult {
         let replacementStructs = replacements.map {
             TouchUpProcessor.Replacement(original: $0.original, replacement: $0.replacement)
         }
@@ -332,6 +378,11 @@ public actor TouchUpEngine {
         if mode == .off {
             return TouchUpProcessor.processRegexOnly(text: text, replacements: replacementStructs)
         }
+
+        let scrubbedInput = try YoozGuardMiddleware.scrubLocalLLM(
+            prompt: text,
+            systemPrompt: ""
+        ).prompt
 
         // Lazy-load the light model on first use, mirroring `generate()`. The
         // in-process path (epic #192) has no eager-loader — `bootstrap()` only
@@ -349,7 +400,7 @@ public actor TouchUpEngine {
         guard await light.isLoaded else {
             touchUpEngineLogger.warning("Light model unavailable, using regex-only processing")
             return TouchUpProcessor.processRegexOnly(
-                text: text,
+                text: scrubbedInput,
                 replacements: replacementStructs,
                 applyLegacyCommands: Self.resolvedApplyLegacyCommands(
                     structureMode: structureMode,
@@ -402,8 +453,8 @@ public actor TouchUpEngine {
                 qualityInUseCount -= 1
                 touchQualityActivity()
             }
-            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
-                text: text,
+            return try await executeMLXTouchUp(MLXTouchUpExecutionRequest(
+                text: scrubbedInput,
                 replacements: replacementStructs,
                 lightModel: light,
                 targetModel: quality,
@@ -419,8 +470,8 @@ public actor TouchUpEngine {
             ))
         } else {
             let degradedReason = (!replacements.isEmpty ? qualityLoadError.map { "Quality model unavailable: \($0)" } : nil)
-            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
-                text: text,
+            return try await executeMLXTouchUp(MLXTouchUpExecutionRequest(
+                text: scrubbedInput,
                 replacements: [],
                 lightModel: light,
                 targetModel: light,
@@ -501,7 +552,14 @@ public actor TouchUpEngine {
         }
 
         do {
-            let result = try await backend.generate(prompt: text, systemPrompt: systemPrompt)
+            let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+                prompt: text,
+                systemPrompt: systemPrompt
+            )
+            let result = try await backend.generate(
+                prompt: scrubbed.prompt,
+                systemPrompt: scrubbed.systemPrompt
+            )
             let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
             return TouchUpProcessor.ProcessResult(
                 text: result,
@@ -510,10 +568,23 @@ public actor TouchUpEngine {
                 latencyMs: latencyMs,
                 fallbackReason: nil
             )
+        } catch let error as GuardError {
+            let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+            return TouchUpProcessor.ProcessResult(
+                text: "",
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: latencyMs,
+                fallbackReason: error.wireCode
+            )
         } catch {
             touchUpEngineLogger.error("Foundation Models generation failed: \(error.localizedDescription)")
             // Apply voice commands as minimal processing before returning
-            let processed = TouchUpProcessor.applyCommands(text)
+            let safeFallback = (try? YoozGuardMiddleware.scrubLocalLLM(
+                prompt: text,
+                systemPrompt: ""
+            ).prompt) ?? ""
+            let processed = TouchUpProcessor.applyCommands(safeFallback)
             let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
             return TouchUpProcessor.ProcessResult(
                 text: processed,
@@ -561,14 +632,66 @@ public actor TouchUpEngine {
         isPushToTalk: Bool? = nil,
         enableLegacySpokenPunctuation: Bool? = nil
     ) async -> TouchUpProcessor.ProcessResult {
+        do {
+            return try await processWithActiveModelGuarded(
+                text: text,
+                mode: mode,
+                replacements: replacements,
+                workloadClass: workloadClass,
+                contextVocabulary: contextVocabulary,
+                contextAppName: contextAppName,
+                contextScenario: contextScenario,
+                structureMode: structureMode,
+                bulletStyle: bulletStyle,
+                isPushToTalk: isPushToTalk,
+                enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
+            )
+        } catch let error as GuardError {
+            return TouchUpProcessor.ProcessResult(
+                text: "",
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: 0,
+                fallbackReason: error.wireCode
+            )
+        } catch {
+            return TouchUpProcessor.ProcessResult(
+                text: "",
+                keepDecisions: [],
+                modelUsed: .fallbackRegex,
+                latencyMs: 0,
+                fallbackReason: error.localizedDescription
+            )
+        }
+    }
+
+    /// Throwing counterpart to `processWithActiveModel(...)` that propagates
+    /// `GuardError` fail-closed instead of returning a fallback result.
+    public func processWithActiveModelGuarded(
+        text: String,
+        mode: TouchUpMode,
+        replacements: [(original: String, replacement: String)] = [],
+        workloadClass: MLXWorkloadClass = .background,
+        contextVocabulary: [String]? = nil,
+        contextAppName: String? = nil,
+        contextScenario: String? = nil,
+        structureMode: String? = nil,
+        bulletStyle: String? = nil,
+        isPushToTalk: Bool? = nil,
+        enableLegacySpokenPunctuation: Bool? = nil
+    ) async throws -> TouchUpProcessor.ProcessResult {
         await restorePersistedSelectionIfNeeded()
         if mode == .off {
             return processRegexOnly(text: text, replacements: replacements)
         }
+        let scrubbedInput = try YoozGuardMiddleware.scrubLocalLLM(
+            prompt: text,
+            systemPrompt: ""
+        ).prompt
         switch await activeModel {
         case .foundationModels:
             return await processWithFoundationModels(
-                text: text, mode: mode,
+                text: scrubbedInput, mode: mode,
                 contextVocabulary: contextVocabulary, contextAppName: contextAppName,
                 contextScenario: contextScenario,
                 structureMode: structureMode,
@@ -577,8 +700,8 @@ public actor TouchUpEngine {
                 enableLegacySpokenPunctuation: enableLegacySpokenPunctuation
             )
         case .yoozLight:
-            return await process(
-                text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
+            return try await processGuarded(
+                text: scrubbedInput, mode: mode, replacements: replacements, workloadClass: workloadClass,
                 contextVocabulary: contextVocabulary, contextAppName: contextAppName,
                 contextScenario: contextScenario,
                 structureMode: structureMode,
@@ -607,8 +730,8 @@ public actor TouchUpEngine {
                     }
                     triggerBackgroundReloadAndPrewarm(for: .yoozQuality)
                 }
-                return await process(
-                    text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
+                return try await processGuarded(
+                    text: scrubbedInput, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
                     contextScenario: contextScenario,
                     structureMode: structureMode,
@@ -628,8 +751,8 @@ public actor TouchUpEngine {
                 // Quality load failed — fall back to the legacy MLX
                 // path. The fallback uses the light model and
                 // surfaces the load failure as a warning string.
-                return await process(
-                    text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
+                return try await processGuarded(
+                    text: scrubbedInput, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
                     contextScenario: contextScenario,
                     structureMode: structureMode,
@@ -639,8 +762,8 @@ public actor TouchUpEngine {
                 )
             }
             guard let quality = backends[.yoozQuality], await quality.isLoaded else {
-                return await process(
-                    text: text, mode: mode, replacements: replacements, workloadClass: workloadClass,
+                return try await processGuarded(
+                    text: scrubbedInput, mode: mode, replacements: replacements, workloadClass: workloadClass,
                     contextVocabulary: contextVocabulary, contextAppName: contextAppName,
                     contextScenario: contextScenario,
                     structureMode: structureMode,
@@ -667,8 +790,8 @@ public actor TouchUpEngine {
                     original: $0.original, replacement: $0.replacement
                 )
             }
-            return await executeMLXTouchUp(MLXTouchUpExecutionRequest(
-                text: text,
+            return try await executeMLXTouchUp(MLXTouchUpExecutionRequest(
+                text: scrubbedInput,
                 replacements: replacementStructs,
                 lightModel: quality,
                 targetModel: quality,

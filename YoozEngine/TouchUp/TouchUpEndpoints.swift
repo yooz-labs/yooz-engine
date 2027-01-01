@@ -5,6 +5,7 @@
 
 import EngineCore
 import Foundation
+import YoozGuard
 
 /// Table endpoints for the TouchUp picker family (engine#225 Phase B).
 ///
@@ -119,18 +120,23 @@ public enum TouchUpEndpoints {
                     return try WireResponse.moduleNotBundled("llm")
                 }
                 let arguments = try Self.resolvedCallArguments(from: request.body)
-                let result = await TouchUpEngine.shared.processWithActiveModel(
-                    text: arguments.text,
-                    mode: arguments.mode,
-                    workloadClass: arguments.workloadClass,
-                    contextVocabulary: arguments.contextVocabulary,
-                    contextAppName: arguments.contextAppName,
-                    contextScenario: arguments.contextScenario,
-                    structureMode: arguments.structureMode,
-                    bulletStyle: arguments.bulletStyle,
-                    isPushToTalk: arguments.isPushToTalk,
-                    enableLegacySpokenPunctuation: arguments.enableLegacySpokenPunctuation
-                )
+                let result: TouchUpProcessor.ProcessResult
+                do {
+                    result = try await TouchUpEngine.shared.processWithActiveModelGuarded(
+                        text: arguments.text,
+                        mode: arguments.mode,
+                        workloadClass: arguments.workloadClass,
+                        contextVocabulary: arguments.contextVocabulary,
+                        contextAppName: arguments.contextAppName,
+                        contextScenario: arguments.contextScenario,
+                        structureMode: arguments.structureMode,
+                        bulletStyle: arguments.bulletStyle,
+                        isPushToTalk: arguments.isPushToTalk,
+                        enableLegacySpokenPunctuation: arguments.enableLegacySpokenPunctuation
+                    )
+                } catch let error as GuardError {
+                    throw LLMEndpoints.mapGuardError(error)
+                }
                 return try WireResponse.json(TouchUpResponse(
                     result: result.text,
                     mode: arguments.mode,

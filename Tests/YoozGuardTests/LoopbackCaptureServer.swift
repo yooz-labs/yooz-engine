@@ -4,11 +4,14 @@
 // Copyright 2026 Yooz Labs. All rights reserved.
 
 import Darwin
+import EngineCore
 import Foundation
+import YoozGuard
 
 /// Real POSIX loopback HTTP/1.1 capture server bound strictly to `127.0.0.1:0`.
 /// Records every raw byte received on the wire so tests can verify zero secret
-/// leakage and zero outbound bytes on blocked/unapproved calls without mocks.
+/// leakage, redirect refusal, SSE error handling, and zero outbound bytes on
+/// blocked/unapproved calls without mocks.
 final class LoopbackCaptureServer: @unchecked Sendable {
     struct CapturedRequest: Sendable {
         let method: String
@@ -22,6 +25,11 @@ final class LoopbackCaptureServer: @unchecked Sendable {
         case providerAutoJSON
         case providerAutoSSE
         case slowDripSSE(chunkCount: Int, intervalMs: UInt64)
+        case redirect(location: String)
+        case malformedSSE
+        case sseErrorEvent
+        case prematureEOF
+        case endpointTable(EndpointTable)
     }
 
     private let lock = NSLock()
@@ -190,12 +198,98 @@ final class LoopbackCaptureServer: @unchecked Sendable {
             sendAutoSSE(clientFD, path: parsed.path)
         case .slowDripSSE(let chunkCount, let intervalMs):
             sendSlowDripSSE(clientFD, path: parsed.path, chunkCount: chunkCount, intervalMs: intervalMs)
+        case .redirect(let location):
+            let resp = "HTTP/1.1 302 Found\r\nLocation: \(location)\r\n"
+                + "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            writeAll(clientFD, Data(resp.utf8))
+        case .malformedSSE:
+            let body = "data: {not-valid-json\n\n"
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                + "Connection: close\r\n\r\n"
+            writeAll(clientFD, Data((header + body).utf8))
+        case .sseErrorEvent:
+            let body = "data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rate limited\"}}\n\n"
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                + "Connection: close\r\n\r\n"
+            writeAll(clientFD, Data((header + body).utf8))
+        case .prematureEOF:
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                + "Connection: close\r\n\r\n"
+            writeAll(clientFD, Data((header + body).utf8))
+        case .endpointTable(let table):
+            dispatchEndpointTable(clientFD, request: parsed, table: table)
         }
+    }
+
+    private func dispatchEndpointTable(
+        _ fd: Int32,
+        request: CapturedRequest,
+        table: EndpointTable
+    ) {
+        let routeMethod: RouteMethod
+        switch request.method.uppercased() {
+        case "GET": routeMethod = .get
+        case "POST": routeMethod = .post
+        case "DELETE": routeMethod = .delete
+        default:
+            sendStatusJSON(fd, status: 405, body: Data("{\"error\":\"method_not_allowed\",\"code\":\"method_not_allowed\"}".utf8))
+            return
+        }
+
+        let pathOnly: String
+        let query: String?
+        if let qIdx = request.path.firstIndex(of: "?") {
+            pathOnly = String(request.path[..<qIdx])
+            query = String(request.path[request.path.index(after: qIdx)...])
+        } else {
+            pathOnly = request.path
+            query = nil
+        }
+
+        guard let (endpoint, params) = table.match(method: routeMethod, path: pathOnly) else {
+            sendStatusJSON(fd, status: 404, body: Data("{\"error\":\"not_found\",\"code\":\"not_found\"}".utf8))
+            return
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var status = 500
+        var responseBody = Data()
+        Task {
+            do {
+                let wire = try await endpoint.handler(
+                    WireRequest(body: request.body, pathParameters: params, query: query)
+                )
+                status = wire.status
+                responseBody = wire.body
+            } catch let error as WireError {
+                status = error.status
+                let payload = ["error": error.message, "code": error.code]
+                responseBody = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            } catch let error as GuardError {
+                status = error.httpStatus
+                let payload = ["error": error.localizedDescription, "code": error.wireCode]
+                responseBody = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            } catch {
+                status = 500
+                let payload = ["error": error.localizedDescription, "code": "internal_error"]
+                responseBody = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        sendStatusJSON(fd, status: status, body: responseBody)
+    }
+
+    private func sendStatusJSON(_ fd: Int32, status: Int, body: Data) {
+        let header = "HTTP/1.1 \(status) Status\r\nContent-Type: application/json\r\n"
+            + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        writeAll(fd, Data(header.utf8) + body)
     }
 
     private func readHTTPRequest(_ fd: Int32) -> Data? {
         var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var chunk = [UInt8](repeating: 0, count: 65_536)
         var headerEndIndex: Int?
         var expectedBodyLength = 0
         let delimiter = Data("\r\n\r\n".utf8)
@@ -317,7 +411,8 @@ final class LoopbackCaptureServer: @unchecked Sendable {
     }
 
     private func sendSlowDripSSE(_ fd: Int32, path: String, chunkCount: Int, intervalMs: UInt64) {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            + "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
         guard writeAll(fd, Data(header.utf8)) else { return }
 
         for idx in 0..<chunkCount {

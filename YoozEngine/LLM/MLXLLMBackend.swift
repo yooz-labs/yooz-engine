@@ -543,6 +543,16 @@ actor MLXLLMBackend: LLMBackend {
         postProcess: Bool = true,
         adapterId: String
     ) async throws -> String {
+        // Unconditional zero-trust Yooz Guard scrubbing BEFORE model load
+        // checks, GPU admission gate, tokenization, or KV cache mutations.
+        // Zero bypass flags exist in any build configuration.
+        let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+            prompt: prompt,
+            systemPrompt: systemPrompt
+        )
+        let safePrompt = scrubbed.prompt
+        let safeSystemPrompt = scrubbed.systemPrompt
+
         guard isLoaded else {
             throw LLMError.notLoaded
         }
@@ -573,15 +583,6 @@ actor MLXLLMBackend: LLMBackend {
                     workStartedAt: admissionWorkStart
                 )
             }
-
-            // Unconditional zero-trust Yooz Guard scrubbing before tokenization.
-            // Zero bypass flags exist in any build configuration.
-            let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
-                prompt: prompt,
-                systemPrompt: systemPrompt
-            )
-            let safePrompt = scrubbed.prompt
-            let safeSystemPrompt = scrubbed.systemPrompt
 
             let promptSHA256 = EngineConfig.sha256Hex(safeSystemPrompt)
             let modelId = modelType.rawValue
@@ -673,7 +674,7 @@ actor MLXLLMBackend: LLMBackend {
                             prefix: prefix,
                             modelId: modelId,
                             adapterId: adapterId,
-                            systemPrompt: systemPrompt,
+                            systemPrompt: safeSystemPrompt,
                             systemPromptSHA256: promptSHA256,
                             parameters: params
                         )
@@ -818,7 +819,9 @@ actor MLXLLMBackend: LLMBackend {
             // Raw `/v1/llm/generate` therefore opts out and receives what the
             // model actually produced, including nothing at all.
             guard postProcess else { return result.text }
-            return postProcessResponse(result.text, originalInput: prompt)
+            return postProcessResponse(result.text, originalInput: safePrompt)
+        } catch let error as GuardError {
+            throw error
         } catch is CancellationError {
             // Task cancellation (client disconnect, caller teardown) is not a
             // model fault: rethrow it typed instead of wrapping it into

@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import os.log
+import YoozGuard
 
 private let logger = Logger(subsystem: "live.yooz.engine", category: "TouchUpProcessor")
 
@@ -229,7 +230,7 @@ public enum TouchUpProcessor {
         workloadClass: MLXWorkloadClass = .background,
         adapterId: String? = nil,
         applyLegacyCommands: Bool = true
-    ) async -> ProcessResult {
+    ) async throws -> ProcessResult {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         // Step 1: Apply voice commands with regex (instant) when enabled
@@ -287,6 +288,8 @@ public enum TouchUpProcessor {
                     latencyMs: latencyMs,
                     fallbackReason: nil
                 )
+            } catch let error as GuardError {
+                throw error
             } catch is CancellationError {
                 // Cancelled while queued at the GPU admission gate or
                 // mid-generation (engine#228) — the caller went away, so
@@ -376,6 +379,8 @@ public enum TouchUpProcessor {
                     latencyMs: latencyMs,
                     fallbackReason: nil
                 )
+            } catch let error as GuardError {
+                throw error
             } catch is CancellationError {
                 // See the light-path twin above: a cancelled request is not
                 // a model fault; keep failure triage clean.

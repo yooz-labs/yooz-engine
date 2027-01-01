@@ -45,7 +45,7 @@ public struct TouchUpLocalMLXExecutor: LocalMLXExecutor {
         model: String,
         workloadClass: GPUWorkloadClass?
     ) async throws -> String {
-        let resolvedModel = LLMModelType(rawValue: model) ?? .yoozLight
+        let resolvedModel = try LLMEndpoints.resolveModel(model)
         return try await TouchUpEngine.shared.generate(
             prompt: prompt,
             systemPrompt: systemPrompt,
@@ -110,7 +110,10 @@ public enum LLMEndpoints {
                 throw WireError.invalidRequest(error)
             }
 
-            if body.provider == .localMLX && body.endpointURL == nil {
+            let hasCustomEndpoint = !(body.endpointURL?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ?? true)
+            if body.provider == .localMLX && !hasCustomEndpoint {
                 guard await ModuleRegistry.shared.isBundled("llm") else {
                     return try WireResponse.moduleNotBundled("llm")
                 }
@@ -121,6 +124,8 @@ public enum LLMEndpoints {
                 return try WireResponse.json(response)
             } catch let error as GuardError {
                 throw mapGuardError(error)
+            } catch let error as WireError {
+                throw error
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -379,7 +384,7 @@ public enum LLMEndpoints {
 
     // MARK: - Helpers
 
-    private static func resolveModel(_ id: String) throws -> LLMModelType {
+    static func resolveModel(_ id: String) throws -> LLMModelType {
         guard let modelType = LLMModelType(rawValue: id) else {
             let available = LLMModelType.allCases.map(\.rawValue).joined(separator: ", ")
             throw WireError(
