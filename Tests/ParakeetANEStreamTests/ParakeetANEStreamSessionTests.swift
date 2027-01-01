@@ -167,38 +167,56 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
         private static var count = 0
         private static var orig1: IMP?
         private static var orig2: IMP?
+        private static var orig3: IMP?
         private typealias Fn = @convention(c) (AnyObject, Selector) -> AnyObject?
+        private typealias DescFn = @convention(c) (AnyObject, Selector, AnyObject) -> AnyObject?
 
         func selfTestAndReset() -> Bool {
             Self.lock.lock()
-            if !Self.installed,
-               let device = MTLCreateSystemDefaultDevice(),
-               let queue = device.makeCommandQueue() {
+            if !Self.installed {
+                guard let device = MTLCreateSystemDefaultDevice(),
+                      let queue = device.makeCommandQueue() else {
+                    Self.lock.unlock()
+                    return false
+                }
                 let cls: AnyClass = type(of: queue)
                 let sel1 = NSSelectorFromString("commandBuffer")
-                if let m1 = class_getInstanceMethod(cls, sel1) {
-                    Self.orig1 = method_getImplementation(m1)
-                    let blk1: @convention(block) (AnyObject) -> AnyObject? = { obj in
-                        Self.lock.lock()
-                        Self.count += 1
-                        Self.lock.unlock()
-                        let fn = unsafeBitCast(Self.orig1!, to: Fn.self)
-                        return fn(obj, sel1)
-                    }
-                    method_setImplementation(m1, imp_implementationWithBlock(blk1))
-                }
                 let sel2 = NSSelectorFromString("commandBufferWithUnretainedReferences")
-                if let m2 = class_getInstanceMethod(cls, sel2) {
-                    Self.orig2 = method_getImplementation(m2)
-                    let blk2: @convention(block) (AnyObject) -> AnyObject? = { obj in
-                        Self.lock.lock()
-                        Self.count += 1
-                        Self.lock.unlock()
-                        let fn = unsafeBitCast(Self.orig2!, to: Fn.self)
-                        return fn(obj, sel2)
-                    }
-                    method_setImplementation(m2, imp_implementationWithBlock(blk2))
+                let sel3 = NSSelectorFromString("commandBufferWithDescriptor:")
+                guard let m1 = class_getInstanceMethod(cls, sel1),
+                      let m2 = class_getInstanceMethod(cls, sel2),
+                      let m3 = class_getInstanceMethod(cls, sel3) else {
+                    Self.lock.unlock()
+                    return false
                 }
+                Self.orig1 = method_getImplementation(m1)
+                Self.orig2 = method_getImplementation(m2)
+                Self.orig3 = method_getImplementation(m3)
+
+                let blk1: @convention(block) (AnyObject) -> AnyObject? = { obj in
+                    Self.lock.lock()
+                    Self.count += 1
+                    Self.lock.unlock()
+                    let fn = unsafeBitCast(Self.orig1!, to: Fn.self)
+                    return fn(obj, sel1)
+                }
+                let blk2: @convention(block) (AnyObject) -> AnyObject? = { obj in
+                    Self.lock.lock()
+                    Self.count += 1
+                    Self.lock.unlock()
+                    let fn = unsafeBitCast(Self.orig2!, to: Fn.self)
+                    return fn(obj, sel2)
+                }
+                let blk3: @convention(block) (AnyObject, AnyObject) -> AnyObject? = { obj, desc in
+                    Self.lock.lock()
+                    Self.count += 1
+                    Self.lock.unlock()
+                    let fn = unsafeBitCast(Self.orig3!, to: DescFn.self)
+                    return fn(obj, sel3, desc)
+                }
+                method_setImplementation(m1, imp_implementationWithBlock(blk1))
+                method_setImplementation(m2, imp_implementationWithBlock(blk2))
+                method_setImplementation(m3, imp_implementationWithBlock(blk3))
                 Self.installed = true
             }
             Self.count = 0
@@ -206,10 +224,21 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
 
             guard let device = MTLCreateSystemDefaultDevice(),
                   let queue = device.makeCommandQueue() else { return false }
-            _ = queue.makeCommandBuffer()
-            let seen = currentCount()
+
             reset()
-            return seen >= 1
+            _ = queue.makeCommandBuffer()
+            let c1 = currentCount()
+
+            reset()
+            _ = queue.makeCommandBufferWithUnretainedReferences()
+            let c2 = currentCount()
+
+            reset()
+            _ = queue.makeCommandBuffer(descriptor: MTLCommandBufferDescriptor())
+            let c3 = currentCount()
+
+            reset()
+            return c1 >= 1 && c2 >= 1 && c3 >= 1
         }
 
         func reset() {
@@ -226,6 +255,32 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
     }
 
     // MARK: - Tests
+
+    func testInvalidConfigurationValuesThrow() async {
+        let dummyDir = FileManager.default.temporaryDirectory
+        let badConfigs: [ParakeetANEStreamSession.Configuration] = [
+            .init(hopSeconds: .nan),
+            .init(hopSeconds: .infinity),
+            .init(commitMarginSeconds: .nan),
+            .init(maxWholeSegmentSeconds: .infinity),
+            .init(overlapDisagreementSeconds: 0),
+            .init(overlapDisagreementSeconds: .nan),
+        ]
+        for cfg in badConfigs {
+            do {
+                _ = try await ParakeetANEStreamSession(modelDirectory: dummyDir, configuration: cfg)
+                XCTFail("Expected invalidConfiguration for \(cfg)")
+            } catch let error as ParakeetANEStreamError {
+                if case .invalidConfiguration = error {
+                    // Expected
+                } else {
+                    XCTFail("Expected invalidConfiguration, got \(error)")
+                }
+            } catch {
+                XCTFail("Unexpected error type: \(error)")
+            }
+        }
+    }
 
     func testMissingModelDirectoryThrowsWithoutDownloading() async {
         let missing = FileManager.default.temporaryDirectory
@@ -382,28 +437,38 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
             withDestinationURL: modelDir.appendingPathComponent("model.safetensors")
         )
 
-        // 1. Damaged copy of the real ParakeetEncoder.mlmodelc (corrupted coremldata.bin):
+        // 1. Damaged copy of the real ParakeetEncoder.mlmodelc (or compiled .mlpackage):
         // must throw on load, never silently switch to MLX.
-        let realEncoderURL = modelDir.appendingPathComponent(CoreMLParakeetEncoder.compiledModelFilename)
-        if fm.fileExists(atPath: realEncoderURL.path) {
-            let damagedEncoder = tempDir.appendingPathComponent(CoreMLParakeetEncoder.compiledModelFilename)
-            try fm.copyItem(at: realEncoderURL, to: damagedEncoder)
-            let coremlData = damagedEncoder.appendingPathComponent("coremldata.bin")
-            if fm.fileExists(atPath: coremlData.path) {
-                try Data("corrupted-encoder-payload".utf8).write(to: coremlData)
-            }
-            do {
-                _ = try await ParakeetANEStreamSession(modelDirectory: tempDir)
-                XCTFail("Damaged copy of real encoder must throw")
-            } catch let error as ParakeetANEStreamError {
-                if case .encoderLoadFailed = error {
-                    // Expected
-                } else {
-                    XCTFail("Expected encoderLoadFailed, got \(error)")
-                }
-            }
-            try fm.removeItem(at: damagedEncoder)
+        let realCompiledURL = modelDir.appendingPathComponent(CoreMLParakeetEncoder.compiledModelFilename)
+        let realPackageURL = modelDir.appendingPathComponent(CoreMLParakeetEncoder.packageModelFilename)
+        let damagedEncoder = tempDir.appendingPathComponent(CoreMLParakeetEncoder.compiledModelFilename)
+        if fm.fileExists(atPath: realCompiledURL.path) {
+            try fm.copyItem(at: realCompiledURL, to: damagedEncoder)
+        } else if fm.fileExists(atPath: realPackageURL.path) {
+            let compiledCopy = try await MLModel.compileModel(at: realPackageURL)
+            try fm.moveItem(at: compiledCopy, to: damagedEncoder)
+        } else {
+            XCTFail("Expected ParakeetEncoder.mlmodelc or ParakeetEncoder.mlpackage in \(modelDir.path)")
+            return
         }
+        // Remove any relative symlink carried over from a snapshot copy before writing corrupted payload.
+        let coremlData = damagedEncoder.appendingPathComponent("coremldata.bin")
+        let modelMil = damagedEncoder.appendingPathComponent("model.mil")
+        try? fm.removeItem(at: coremlData)
+        try? fm.removeItem(at: modelMil)
+        try Data("corrupted-encoder-payload".utf8).write(to: coremlData)
+        try Data("corrupted-mil-payload".utf8).write(to: modelMil)
+        do {
+            _ = try await ParakeetANEStreamSession(modelDirectory: tempDir)
+            XCTFail("Damaged copy of real encoder must throw")
+        } catch let error as ParakeetANEStreamError {
+            if case .encoderLoadFailed = error {
+                // Expected
+            } else {
+                XCTFail("Expected encoderLoadFailed, got \(error)")
+            }
+        }
+        try fm.removeItem(at: damagedEncoder)
 
         // 2. Encoder error *during* an already-loaded session (real compiled Silero Core ML
         // model placed at ParakeetEncoder.mlmodelc with warmupOnInit: false): loads as a real
@@ -419,6 +484,7 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
         )
         let samples = try Self.synthesize("Testing encoder failure during a live session.")
 
+        XCTAssertTrue(TestMetalProbe.shared.selfTestAndReset(), "Metal probe self-test must pass")
         MLX.Memory.peakMemory = 0
         let mlxPeakBefore = MLX.Memory.peakMemory
         do {
@@ -431,6 +497,87 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
                 XCTFail("Expected encoderFailed, got \(error)")
             }
         }
+        XCTAssertEqual(TestMetalProbe.shared.currentCount(), 0, "Failed ANE session must create 0 Metal command buffers")
         XCTAssertEqual(MLX.Memory.peakMemory - mlxPeakBefore, 0, "Failed ANE session must not fall back to MLX")
+    }
+
+    func testLongUnbrokenSegmentOver15SecondsReconstructsFinalTextWithoutWholeRedecode() async throws {
+        let modelDir = try requireParakeetDir()
+        let session = try await ParakeetANEStreamSession(
+            modelDirectory: modelDir,
+            configuration: .init(),
+            pauseDetector: nil
+        )
+
+        let text = [
+            "The morning train arrived on time despite the heavy rain along the coast.",
+            "Scientists measured a steady drop in temperature across the northern valley.",
+            "She opened the window and listened to the distant sound of the harbor bells.",
+            "Every module in the pipeline runs locally on the laptop without network access.",
+            "A gentle breeze moved through the pine trees behind the small wooden cabin.",
+        ].joined(separator: " ")
+        let samples = try Self.synthesize(text)
+        XCTAssertGreaterThan(Double(samples.count) / 16_000.0, 15.5, "Recording must exceed 15 s")
+
+        var previousFinal = ""
+        var allFinalizedWords: [ParakeetTimedWord] = []
+        var offset = 0
+        while offset < samples.count {
+            let end = min(samples.count, offset + 8_000)
+            let updates = try await session.process(Array(samples[offset..<end]))
+            for update in updates {
+                XCTAssertTrue(update.finalText.hasPrefix(previousFinal))
+                previousFinal = update.finalText
+                allFinalizedWords.append(contentsOf: update.newlyFinalizedWords)
+            }
+            offset = end
+        }
+        let terminal = try await session.finish()
+        XCTAssertTrue(terminal.finalText.hasPrefix(previousFinal))
+        allFinalizedWords.append(contentsOf: terminal.newlyFinalizedWords)
+
+        let reconstructed = allFinalizedWords.map(\.text).joined(separator: " ")
+        XCTAssertEqual(reconstructed, terminal.finalText, "newlyFinalizedWords must reconstruct finalText verbatim")
+        let metrics = await session.metrics
+        XCTAssertEqual(metrics.wholeSegmentRedecodes, 0, "Unbroken > 15 s segment must not whole-redecode")
+        XCTAssertGreaterThan(metrics.windowsEncoded, 20)
+    }
+
+    func testInFlightCancelAndResetRaceDoesNotLeakStaleText() async throws {
+        let modelDir = try requireParakeetDir()
+        let session = try await ParakeetANEStreamSession(modelDirectory: modelDir)
+        let longSamples = try Self.synthesize(
+            "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen."
+        )
+
+        // Race 1: cancel() while process() is in flight.
+        let cancelTask = Task {
+            try? await session.process(longSamples)
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        await session.cancel()
+        _ = await cancelTask.value
+
+        do {
+            _ = try await session.finish()
+            XCTFail("Expected cancelled error after in-flight cancel()")
+        } catch let error as ParakeetANEStreamError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        // Race 2: reset() while process() is in flight must not leak stale words into the fresh stream.
+        await session.reset()
+        let staleTask = Task {
+            try? await session.process(longSamples)
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        await session.reset()
+        _ = await staleTask.value
+
+        let freshSamples = try Self.synthesize("Clear morning sky.")
+        _ = try await session.process(freshSamples)
+        let freshTerminal = try await session.finish()
+        XCTAssertTrue(freshTerminal.finalText.lowercased().contains("morning"))
+        XCTAssertFalse(freshTerminal.finalText.lowercased().contains("fifteen"))
     }
 }

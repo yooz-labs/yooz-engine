@@ -232,6 +232,9 @@ public actor ParakeetANEStreamSession {
     private let maxWholeSegmentSamples: Int
 
     private var phase: Phase = .running
+    /// Incremented on every `cancel()` and `reset()` so stale in-flight decodes
+    /// never mutate state belonging to a cancelled or subsequent generation.
+    private var generation: UInt64 = 0
     private var joiner: ParakeetANEStreamJoiner
 
     /// Total samples appended to the stream since init/reset.
@@ -251,8 +254,16 @@ public actor ParakeetANEStreamSession {
     /// Last stream sample count that was decoded in a sliding window.
     private var lastDecodedSample: Int = 0
 
-    /// True while a window encode+decode pass is executing on `pipeline.queue`.
-    private var isEncoding: Bool = false
+    /// Number of active in-flight decodes in the current generation (0 or 1).
+    private var activeDecodeCount: Int = 0
+    /// Continuations awaiting completion of the active decode (used by `finish()`).
+    private var decodeDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    /// FIFO gate serializing `pauseDetector.process` and sample ingestion across concurrent callers.
+    private var isIngesting: Bool = false
+    private var ingestWaiters: [CheckedContinuation<Void, Never>] = []
+    /// VAD `.speechEnded(sample:)` cut points received while a decode was already in flight.
+    private var pendingSpeechEnds: [Int] = []
+
     private var windowsEncoded: Int = 0
     private var wholeSegmentRedecodes: Int = 0
     private var skippedWindows: Int = 0
@@ -270,14 +281,17 @@ public actor ParakeetANEStreamSession {
                 "windowMelFrames must be in 8...\(CoreMLParakeetEncoder.maxMelFrames)"
             )
         }
-        guard configuration.hopSeconds > 0 else {
-            throw ParakeetANEStreamError.invalidConfiguration("hopSeconds must be positive")
+        guard configuration.hopSeconds.isFinite, configuration.hopSeconds > 0 else {
+            throw ParakeetANEStreamError.invalidConfiguration("hopSeconds must be finite and positive")
         }
-        guard configuration.commitMarginSeconds >= 0 else {
-            throw ParakeetANEStreamError.invalidConfiguration("commitMarginSeconds must be non-negative")
+        guard configuration.commitMarginSeconds.isFinite, configuration.commitMarginSeconds >= 0 else {
+            throw ParakeetANEStreamError.invalidConfiguration("commitMarginSeconds must be finite and non-negative")
         }
-        guard configuration.maxWholeSegmentSeconds > 0 else {
-            throw ParakeetANEStreamError.invalidConfiguration("maxWholeSegmentSeconds must be positive")
+        guard configuration.maxWholeSegmentSeconds.isFinite, configuration.maxWholeSegmentSeconds > 0 else {
+            throw ParakeetANEStreamError.invalidConfiguration("maxWholeSegmentSeconds must be finite and positive")
+        }
+        guard configuration.overlapDisagreementSeconds.isFinite, configuration.overlapDisagreementSeconds > 0 else {
+            throw ParakeetANEStreamError.invalidConfiguration("overlapDisagreementSeconds must be finite and positive")
         }
 
         var isDir: ObjCBool = false
@@ -367,86 +381,100 @@ public actor ParakeetANEStreamSession {
 
     /// Feed the next audio samples (16 kHz mono Float in `-1...1`) of any length.
     ///
-    /// If a window encode is already in flight, samples are buffered and any due
-    /// hops that arrive before the active window completes are skipped and counted
-    /// so work never piles up.
+    /// Sample ingestion and pause detection are strictly serialized in arrival order.
+    /// If a window decode is already in flight, samples are buffered, any VAD pause
+    /// boundaries are queued for processing once the active decode finishes, and any
+    /// due hops that arrive while busy are skipped and counted so work never piles up.
     public func process(_ samples: [Float]) async throws -> [ParakeetANEStreamResult] {
         try checkRunning()
         guard !samples.isEmpty else { return [] }
 
-        let boundaryEvents: [ParakeetSpeechBoundaryEvent]
-        if let pauseDetector {
-            boundaryEvents = try await pauseDetector.process(samples)
+        let runGeneration = generation
+        await acquireIngestLock()
+        let pieceStartSample: Int
+        let speechEnds: [Int]
+        do {
+            guard generation == runGeneration else {
+                releaseIngestLock()
+                return []
+            }
             try checkRunning()
-        } else {
-            boundaryEvents = []
+            pieceStartSample = totalSamples
+            if let pauseDetector {
+                let events = try await pauseDetector.process(samples)
+                guard generation == runGeneration else {
+                    releaseIngestLock()
+                    return []
+                }
+                try checkRunning()
+                speechEnds = events.compactMap { event -> Int? in
+                    if case .speechEnded(let sample) = event { return sample }
+                    return nil
+                }
+            } else {
+                speechEnds = []
+            }
+
+            if activeDecodeCount > 0 {
+                appendToSegmentBuffers(samples)
+                enqueuePendingSpeechEnds(speechEnds)
+                skipDueHopsWhileBusy()
+                releaseIngestLock()
+                return []
+            }
+        } catch {
+            releaseIngestLock()
+            throw error
         }
 
-        if isEncoding {
+        // Fast path: no decode is active; release the ingest lock before decoding so
+        // concurrent callers can still buffer audio and skip due hops while we encode.
+        if speechEnds.isEmpty && pendingSpeechEnds.isEmpty && samples.count <= hopSamples {
             appendToSegmentBuffers(samples)
-            skipDueHopsWhileBusy()
-            return []
+            releaseIngestLock()
+            return try await drainPendingAndDueHops(runGeneration: runGeneration)
         }
 
-        let speechEnds = boundaryEvents.compactMap { event -> Int? in
-            if case .speechEnded(let sample) = event { return sample }
-            return nil
-        }
-
-        if speechEnds.isEmpty {
-            return try await ingestAndRunHops(samples)
-        }
-
-        // Split incoming piece at any VAD pause boundaries so each segment closes
-        // at the exact sample the detector reported.
+        // Multi-hop or pause-bearing piece: process slices in strict order while holding
+        // the ingest lock only around buffer mutations, releasing around ANE decodes.
         var results: [ParakeetANEStreamResult] = []
-        let pieceStartSample = totalSamples
         var consumedInPiece = 0
 
         for endSample in speechEnds {
             let cutInPiece = max(consumedInPiece, min(samples.count, endSample - pieceStartSample))
             if cutInPiece > consumedInPiece {
                 let slice = Array(samples[consumedInPiece..<cutInPiece])
-                results.append(contentsOf: try await ingestAndRunHops(slice))
                 consumedInPiece = cutInPiece
+                results.append(contentsOf: try await ingestSliceAndDecode(slice, runGeneration: runGeneration))
+                guard generation == runGeneration else {
+                    releaseIngestLock()
+                    return []
+                }
             }
             try checkRunning()
-            if let segmentResult = try await closeCurrentSegment(isStreamFinal: false) {
-                results.append(segmentResult)
+            if activeDecodeCount > 0 {
+                enqueuePendingSpeechEnds([endSample])
+            } else {
+                releaseIngestLock()
+                if let closed = try await closeCurrentSegment(cutAtSample: endSample, isStreamFinal: false, runGeneration: runGeneration) {
+                    results.append(closed)
+                }
+                await acquireIngestLock()
+                guard generation == runGeneration else {
+                    releaseIngestLock()
+                    return []
+                }
             }
         }
 
         if consumedInPiece < samples.count {
             let tail = Array(samples[consumedInPiece..<samples.count])
-            results.append(contentsOf: try await ingestAndRunHops(tail))
+            results.append(contentsOf: try await ingestSliceAndDecode(tail, runGeneration: runGeneration))
         }
 
-        return results
-    }
-
-    private func ingestAndRunHops(_ samples: [Float]) async throws -> [ParakeetANEStreamResult] {
-        guard !samples.isEmpty else { return [] }
-        if samples.count <= hopSamples {
-            appendToSegmentBuffers(samples)
-            if isEncoding {
-                skipDueHopsWhileBusy()
-                return []
-            }
-            return try await runDueHops()
-        }
-
-        var results: [ParakeetANEStreamResult] = []
-        var offset = 0
-        while offset < samples.count {
-            try checkRunning()
-            let step = min(hopSamples, samples.count - offset)
-            appendToSegmentBuffers(Array(samples[offset..<(offset + step)]))
-            offset += step
-            if isEncoding {
-                skipDueHopsWhileBusy()
-                break
-            }
-            results.append(contentsOf: try await runDueHops())
+        releaseIngestLock()
+        if generation == runGeneration && activeDecodeCount == 0 {
+            results.append(contentsOf: try await drainPendingSpeechEnds(runGeneration: runGeneration))
         }
         return results
     }
@@ -454,17 +482,61 @@ public actor ParakeetANEStreamSession {
     /// End the stream, finalizing any open segment and returning the terminal result.
     public func finish() async throws -> ParakeetANEStreamResult {
         try checkRunning()
+        let runGeneration = generation
 
-        if let pauseDetector {
-            _ = try await pauseDetector.finish()
-            try checkRunning()
+        // Wait for any in-flight ingest and active decode to settle cleanly before closing.
+        await acquireIngestLock()
+        guard generation == runGeneration else {
+            releaseIngestLock()
+            throw ParakeetANEStreamError.cancelled
         }
+        do {
+            try checkRunning()
+            if let pauseDetector {
+                let lastEvent = try await pauseDetector.finish()
+                guard generation == runGeneration else {
+                    releaseIngestLock()
+                    throw ParakeetANEStreamError.cancelled
+                }
+                try checkRunning()
+                if case .speechEnded(let sample) = lastEvent {
+                    enqueuePendingSpeechEnds([sample])
+                }
+            }
+        } catch {
+            releaseIngestLock()
+            throw error
+        }
+        releaseIngestLock()
 
-        if let closed = try await closeCurrentSegment(isStreamFinal: true) {
+        await waitForActiveDecodeToDrain()
+        guard generation == runGeneration else {
+            throw ParakeetANEStreamError.cancelled
+        }
+        try checkRunning()
+
+        // Drain any queued VAD pauses before closing the final segment.
+        _ = try await drainPendingSpeechEnds(runGeneration: runGeneration)
+        guard generation == runGeneration else {
+            throw ParakeetANEStreamError.cancelled
+        }
+        try checkRunning()
+
+        if let closed = try await closeCurrentSegment(
+            cutAtSample: totalSamples,
+            isStreamFinal: true,
+            runGeneration: runGeneration
+        ) {
+            guard generation == runGeneration else {
+                throw ParakeetANEStreamError.cancelled
+            }
             phase = .finished
             return closed
         }
 
+        guard generation == runGeneration else {
+            throw ParakeetANEStreamError.cancelled
+        }
         phase = .finished
         return makeResult(
             newlyFinalized: [],
@@ -477,30 +549,72 @@ public actor ParakeetANEStreamSession {
     /// Cancel the session immediately. If a window is currently in flight, it ends
     /// within that window and produces no more text.
     public func cancel() {
+        generation &+= 1
         phase = .cancelled
+        activeDecodeCount = 0
+        pendingSpeechEnds.removeAll(keepingCapacity: true)
         joiner.reset()
         clearSegmentBuffers()
+        resumeAllDecodeWaiters()
     }
 
     /// Reset all state to start a fresh stream on the same loaded model.
     public func reset() async {
+        generation &+= 1
         phase = .running
+        activeDecodeCount = 0
+        pendingSpeechEnds.removeAll(keepingCapacity: true)
         joiner.reset()
         totalSamples = 0
         segmentStartSample = 0
         clearSegmentBuffers()
         nextHopSample = hopSamples
         lastDecodedSample = 0
-        isEncoding = false
         windowsEncoded = 0
         wholeSegmentRedecodes = 0
         skippedWindows = 0
+        resumeAllDecodeWaiters()
         if let pauseDetector {
             await pauseDetector.reset()
         }
     }
 
-    // MARK: - Private
+    // MARK: - Private Synchronization
+
+    private func acquireIngestLock() async {
+        if !isIngesting {
+            isIngesting = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            ingestWaiters.append(continuation)
+        }
+    }
+
+    private func releaseIngestLock() {
+        if !ingestWaiters.isEmpty {
+            let next = ingestWaiters.removeFirst()
+            next.resume()
+        } else {
+            isIngesting = false
+        }
+    }
+
+    private func waitForActiveDecodeToDrain() async {
+        guard activeDecodeCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            decodeDrainWaiters.append(continuation)
+        }
+    }
+
+    private func resumeAllDecodeWaiters() {
+        guard !decodeDrainWaiters.isEmpty else { return }
+        let waiters = decodeDrainWaiters
+        decodeDrainWaiters.removeAll(keepingCapacity: true)
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
 
     private func checkRunning() throws {
         switch phase {
@@ -510,6 +624,17 @@ public actor ParakeetANEStreamSession {
         case .failed(let error): throw error
         }
     }
+
+    private func enqueuePendingSpeechEnds(_ ends: [Int]) {
+        for sample in ends where sample > segmentStartSample {
+            if !pendingSpeechEnds.contains(sample) {
+                pendingSpeechEnds.append(sample)
+            }
+        }
+        pendingSpeechEnds.sort()
+    }
+
+    // MARK: - Private Buffering & Decoding
 
     private func appendToSegmentBuffers(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
@@ -557,10 +682,67 @@ public actor ParakeetANEStreamSession {
         }
     }
 
-    private func runDueHops() async throws -> [ParakeetANEStreamResult] {
+    /// Called while holding the ingest lock; releases around each decode pass and re-acquires.
+    private func ingestSliceAndDecode(
+        _ slice: [Float],
+        runGeneration: UInt64
+    ) async throws -> [ParakeetANEStreamResult] {
+        guard !slice.isEmpty else { return [] }
+        var results: [ParakeetANEStreamResult] = []
+        var offset = 0
+        while offset < slice.count {
+            guard generation == runGeneration else { return [] }
+            try checkRunning()
+            let step = min(hopSamples, slice.count - offset)
+            appendToSegmentBuffers(Array(slice[offset..<(offset + step)]))
+            offset += step
+            if activeDecodeCount > 0 {
+                skipDueHopsWhileBusy()
+                break
+            }
+            releaseIngestLock()
+            let hopUpdates = try await runDueHops(runGeneration: runGeneration)
+            results.append(contentsOf: hopUpdates)
+            await acquireIngestLock()
+        }
+        return results
+    }
+
+    private func drainPendingAndDueHops(runGeneration: UInt64) async throws -> [ParakeetANEStreamResult] {
+        var results = try await runDueHops(runGeneration: runGeneration)
+        if generation == runGeneration && activeDecodeCount == 0 {
+            results.append(contentsOf: try await drainPendingSpeechEnds(runGeneration: runGeneration))
+        }
+        return results
+    }
+
+    private func drainPendingSpeechEnds(runGeneration: UInt64) async throws -> [ParakeetANEStreamResult] {
+        var results: [ParakeetANEStreamResult] = []
+        while !pendingSpeechEnds.isEmpty {
+            guard generation == runGeneration else { return [] }
+            try checkRunning()
+            let cutSample = pendingSpeechEnds.removeFirst()
+            guard cutSample > segmentStartSample else { continue }
+            if let closed = try await closeCurrentSegment(
+                cutAtSample: min(cutSample, totalSamples),
+                isStreamFinal: false,
+                runGeneration: runGeneration
+            ) {
+                results.append(closed)
+            }
+        }
+        return results
+    }
+
+    private func runDueHops(runGeneration: UInt64) async throws -> [ParakeetANEStreamResult] {
         var results: [ParakeetANEStreamResult] = []
         while totalSamples >= nextHopSample {
+            guard generation == runGeneration else { return [] }
             try checkRunning()
+            guard activeDecodeCount == 0 else {
+                skipDueHopsWhileBusy()
+                break
+            }
             guard !slidingBuffer.isEmpty else {
                 nextHopSample += hopSamples
                 continue
@@ -571,8 +753,6 @@ public actor ParakeetANEStreamSession {
             let windowStartSample: Int
             let windowEndSample: Int
 
-            // Slice up to `targetHopEnd` when a single caller piece spanned multiple hops
-            // so the 0.5 s hop cadence is preserved cleanly.
             let availableEnd = slidingBufferStartSample + slidingBuffer.count
             if targetHopEnd < availableEnd && targetHopEnd > slidingBufferStartSample {
                 let count = targetHopEnd - slidingBufferStartSample
@@ -590,7 +770,8 @@ public actor ParakeetANEStreamSession {
             guard let update = try await encodeSlidingWindow(
                 samples: windowSamples,
                 windowStartSample: windowStartSample,
-                windowEndSample: windowEndSample
+                windowEndSample: windowEndSample,
+                runGeneration: runGeneration
             ) else {
                 break
             }
@@ -602,8 +783,10 @@ public actor ParakeetANEStreamSession {
     private func encodeSlidingWindow(
         samples: [Float],
         windowStartSample: Int,
-        windowEndSample: Int
+        windowEndSample: Int,
+        runGeneration: UInt64
     ) async throws -> ParakeetANEStreamResult? {
+        guard generation == runGeneration else { return nil }
         try checkRunning()
         guard !samples.isEmpty else { return nil }
 
@@ -611,7 +794,16 @@ public actor ParakeetANEStreamSession {
         let windowEndTime = Double(windowEndSample) / Double(sampleRate)
         let isLeftEdgeTruncated = windowStartSample > segmentStartSample
 
-        isEncoding = true
+        activeDecodeCount += 1
+        defer {
+            if generation == runGeneration {
+                activeDecodeCount = max(0, activeDecodeCount - 1)
+                if activeDecodeCount == 0 {
+                    resumeAllDecodeWaiters()
+                }
+            }
+        }
+
         let decoded: (words: [ParakeetTimedWord], durationMs: Double)
         do {
             decoded = try await pipeline.decode(
@@ -619,27 +811,17 @@ public actor ParakeetANEStreamSession {
                 windowStartTime: windowStartTime
             )
         } catch let error as ParakeetANEStreamError {
-            isEncoding = false
-            if case .cancelled = phase {
-                return nil
-            }
+            guard generation == runGeneration else { return nil }
             phase = .failed(error)
             throw error
         } catch {
-            isEncoding = false
-            if case .cancelled = phase {
-                return nil
-            }
+            guard generation == runGeneration else { return nil }
             let wrapped = ParakeetANEStreamError.encoderFailed(reason: error.localizedDescription)
             phase = .failed(wrapped)
             throw wrapped
         }
-        isEncoding = false
 
-        // If cancelled while this window was in flight, discard its result and emit nothing.
-        if case .cancelled = phase {
-            return nil
-        }
+        guard generation == runGeneration else { return nil }
 
         windowsEncoded += 1
         lastDecodedSample = windowEndSample
@@ -659,22 +841,45 @@ public actor ParakeetANEStreamSession {
         )
     }
 
-    private func closeCurrentSegment(isStreamFinal: Bool) async throws -> ParakeetANEStreamResult? {
+    private func closeCurrentSegment(
+        cutAtSample: Int,
+        isStreamFinal: Bool,
+        runGeneration: UInt64
+    ) async throws -> ParakeetANEStreamResult? {
+        guard generation == runGeneration else { return nil }
         try checkRunning()
-        let segmentLength = totalSamples - segmentStartSample
+
+        let effectiveCut = max(segmentStartSample, min(cutAtSample, totalSamples))
+        let segmentLength = effectiveCut - segmentStartSample
         guard segmentLength > 0 || !joiner.draftWords.isEmpty else {
             return nil
         }
 
-        let segmentEndTime = Double(totalSamples) / Double(sampleRate)
+        let segmentEndTime = Double(effectiveCut) / Double(sampleRate)
         var durationMs: Double?
         let newlyFinalized: [ParakeetTimedWord]
 
+        // Preserve any post-pause samples that arrived while a decode was active so they
+        // belong to the next segment rather than being folded into the closing segment.
+        let postPauseCount = max(0, totalSamples - effectiveCut)
+
         if !segmentExceededWholeLimit && !segmentBuffer.isEmpty {
-            // Segment <= 15 s: re-decode once as a whole on ANE, and draft words take this result.
+            let takeCount = min(segmentBuffer.count, segmentLength)
+            let samplesToDecode = takeCount == segmentBuffer.count
+                ? segmentBuffer
+                : Array(segmentBuffer[0..<takeCount])
             let segStartTime = Double(segmentStartSample) / Double(sampleRate)
-            let samplesToDecode = segmentBuffer
-            isEncoding = true
+
+            activeDecodeCount += 1
+            defer {
+                if generation == runGeneration {
+                    activeDecodeCount = max(0, activeDecodeCount - 1)
+                    if activeDecodeCount == 0 {
+                        resumeAllDecodeWaiters()
+                    }
+                }
+            }
+
             let decoded: (words: [ParakeetTimedWord], durationMs: Double)
             do {
                 decoded = try await pipeline.decode(
@@ -682,19 +887,17 @@ public actor ParakeetANEStreamSession {
                     windowStartTime: segStartTime
                 )
             } catch let error as ParakeetANEStreamError {
-                isEncoding = false
-                if case .cancelled = phase { return nil }
+                guard generation == runGeneration else { return nil }
                 phase = .failed(error)
                 throw error
             } catch {
-                isEncoding = false
-                if case .cancelled = phase { return nil }
+                guard generation == runGeneration else { return nil }
                 let wrapped = ParakeetANEStreamError.encoderFailed(reason: error.localizedDescription)
                 phase = .failed(wrapped)
                 throw wrapped
             }
-            isEncoding = false
-            if case .cancelled = phase { return nil }
+
+            guard generation == runGeneration else { return nil }
 
             wholeSegmentRedecodes += 1
             durationMs = decoded.durationMs
@@ -703,22 +906,50 @@ public actor ParakeetANEStreamSession {
                 segmentEndTime: segmentEndTime
             )
         } else {
-            // Segment > 15 s: encode any undecoded tail window, then keep joined sliding-window text.
-            if totalSamples > lastDecodedSample && !slidingBuffer.isEmpty {
-                _ = try await encodeSlidingWindow(
-                    samples: slidingBuffer,
-                    windowStartSample: slidingBufferStartSample,
-                    windowEndSample: totalSamples
-                )
-                if case .cancelled = phase { return nil }
+            var tailFinalized: [ParakeetTimedWord] = []
+            if effectiveCut > lastDecodedSample && !slidingBuffer.isEmpty {
+                let tailEndInSliding = min(slidingBuffer.count, max(0, effectiveCut - slidingBufferStartSample))
+                if tailEndInSliding > 0 {
+                    let tailSlice = tailEndInSliding == slidingBuffer.count
+                        ? slidingBuffer
+                        : Array(slidingBuffer[0..<tailEndInSliding])
+                    if let tailUpdate = try await encodeSlidingWindow(
+                        samples: tailSlice,
+                        windowStartSample: slidingBufferStartSample,
+                        windowEndSample: slidingBufferStartSample + tailEndInSliding,
+                        runGeneration: runGeneration
+                    ) {
+                        tailFinalized = tailUpdate.newlyFinalizedWords
+                        durationMs = tailUpdate.windowDurationMilliseconds
+                    }
+                    guard generation == runGeneration else { return nil }
+                }
             }
-            newlyFinalized = joiner.closeSegmentKeepingJoined(segmentEndTime: segmentEndTime)
+            newlyFinalized = tailFinalized + joiner.closeSegmentKeepingJoined(segmentEndTime: segmentEndTime)
         }
 
-        segmentStartSample = totalSamples
+        // Carry over any post-pause samples into the new segment cleanly.
+        let carryoverSamples: [Float]
+        if postPauseCount > 0 {
+            let startInSliding = max(0, slidingBuffer.count - postPauseCount)
+            carryoverSamples = Array(slidingBuffer[startInSliding...])
+        } else {
+            carryoverSamples = []
+        }
+
+        segmentStartSample = effectiveCut
         clearSegmentBuffers()
-        nextHopSample = totalSamples + hopSamples
-        lastDecodedSample = totalSamples
+        if !carryoverSamples.isEmpty {
+            slidingBuffer = carryoverSamples
+            slidingBufferStartSample = totalSamples - carryoverSamples.count
+            if carryoverSamples.count <= maxWholeSegmentSamples {
+                segmentBuffer = carryoverSamples
+            } else {
+                segmentExceededWholeLimit = true
+            }
+        }
+        nextHopSample = max(totalSamples, effectiveCut) + hopSamples
+        lastDecodedSample = effectiveCut
 
         return makeResult(
             newlyFinalized: newlyFinalized,

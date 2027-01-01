@@ -93,6 +93,8 @@ struct StreamReceipt: Encodable {
     struct JointCheck: Encodable {
         let longUnbrokenCount: Int
         let totalAudioSeconds: Double
+        let windowsEncoded: Int
+        let wholeSegmentRedecodes: Int
         let aneWer: Double
         let wholeRecordingWer: Double?
         let doubledWordsAtJoints: Int
@@ -103,6 +105,8 @@ struct StreamReceipt: Encodable {
     struct StabilityCheck: Encodable {
         let durationSeconds: Double
         let totalWindows: Int
+        let windowsEncoded: Int
+        let wholeSegmentRedecodes: Int
         let firstTenthMedianMilliseconds: Double
         let lastTenthMedianMilliseconds: Double
         let lastToFirstRatio: Double
@@ -139,8 +143,10 @@ final class MetalCommandBufferProbe {
     private static var count: Int = 0
     private static var origCommandBuffer: IMP?
     private static var origCommandBufferUnretained: IMP?
+    private static var origCommandBufferDescriptor: IMP?
 
     private typealias CommandBufferFn = @convention(c) (AnyObject, Selector) -> AnyObject?
+    private typealias CommandBufferDescFn = @convention(c) (AnyObject, Selector, AnyObject) -> AnyObject?
 
     func installIfNeeded() -> Bool {
         Self.lock.lock()
@@ -153,28 +159,40 @@ final class MetalCommandBufferProbe {
         let queueClass: AnyClass = type(of: queue)
 
         let sel1 = NSSelectorFromString("commandBuffer")
-        if let method1 = class_getInstanceMethod(queueClass, sel1) {
-            Self.origCommandBuffer = method_getImplementation(method1)
-            let block1: @convention(block) (AnyObject) -> AnyObject? = { obj in
-                Self.increment()
-                guard let imp = Self.origCommandBuffer else { return nil }
-                let fn = unsafeBitCast(imp, to: CommandBufferFn.self)
-                return fn(obj, sel1)
-            }
-            method_setImplementation(method1, imp_implementationWithBlock(block1))
+        let sel2 = NSSelectorFromString("commandBufferWithUnretainedReferences")
+        let sel3 = NSSelectorFromString("commandBufferWithDescriptor:")
+        guard let method1 = class_getInstanceMethod(queueClass, sel1),
+              let method2 = class_getInstanceMethod(queueClass, sel2),
+              let method3 = class_getInstanceMethod(queueClass, sel3) else {
+            return false
         }
 
-        let sel2 = NSSelectorFromString("commandBufferWithUnretainedReferences")
-        if let method2 = class_getInstanceMethod(queueClass, sel2) {
-            Self.origCommandBufferUnretained = method_getImplementation(method2)
-            let block2: @convention(block) (AnyObject) -> AnyObject? = { obj in
-                Self.increment()
-                guard let imp = Self.origCommandBufferUnretained else { return nil }
-                let fn = unsafeBitCast(imp, to: CommandBufferFn.self)
-                return fn(obj, sel2)
-            }
-            method_setImplementation(method2, imp_implementationWithBlock(block2))
+        Self.origCommandBuffer = method_getImplementation(method1)
+        Self.origCommandBufferUnretained = method_getImplementation(method2)
+        Self.origCommandBufferDescriptor = method_getImplementation(method3)
+
+        let block1: @convention(block) (AnyObject) -> AnyObject? = { obj in
+            Self.increment()
+            guard let imp = Self.origCommandBuffer else { return nil }
+            let fn = unsafeBitCast(imp, to: CommandBufferFn.self)
+            return fn(obj, sel1)
         }
+        let block2: @convention(block) (AnyObject) -> AnyObject? = { obj in
+            Self.increment()
+            guard let imp = Self.origCommandBufferUnretained else { return nil }
+            let fn = unsafeBitCast(imp, to: CommandBufferFn.self)
+            return fn(obj, sel2)
+        }
+        let block3: @convention(block) (AnyObject, AnyObject) -> AnyObject? = { obj, desc in
+            Self.increment()
+            guard let imp = Self.origCommandBufferDescriptor else { return nil }
+            let fn = unsafeBitCast(imp, to: CommandBufferDescFn.self)
+            return fn(obj, sel3, desc)
+        }
+
+        method_setImplementation(method1, imp_implementationWithBlock(block1))
+        method_setImplementation(method2, imp_implementationWithBlock(block2))
+        method_setImplementation(method3, imp_implementationWithBlock(block3))
 
         Self.installed = true
         return true
@@ -186,11 +204,21 @@ final class MetalCommandBufferProbe {
               let queue = device.makeCommandQueue() else {
             return false
         }
+
         reset()
         _ = queue.makeCommandBuffer()
-        let observed = currentCount()
+        let c1 = currentCount()
+
         reset()
-        return observed >= 1
+        _ = queue.makeCommandBufferWithUnretainedReferences()
+        let c2 = currentCount()
+
+        reset()
+        _ = queue.makeCommandBuffer(descriptor: MTLCommandBufferDescriptor())
+        let c3 = currentCount()
+
+        reset()
+        return c1 >= 1 && c2 >= 1 && c3 >= 1
     }
 
     func reset() {
@@ -570,6 +598,7 @@ let synthesizedSentences: [String] = [
 
 func buildCorpus(
     corpusDir: URL?,
+    longMinutes: Int,
     tempDir: URL
 ) throws -> (mainCorpus: [RecordingItem], longUnbroken: [RecordingItem], tenMinuteSamples: [Float]) {
     var mainCorpus: [RecordingItem] = []
@@ -669,9 +698,8 @@ func buildCorpus(
         synthIdx += 1
     }
 
-    // Build 10-minute (600 s) recording by concatenating longUnbroken recordings.
-    let minutesArg = (try? argument("--long-minutes")).flatMap(Int.init) ?? 10
-    let targetSamples = max(60, minutesArg * 60) * 16_000
+    // Build long unbroken stream (default 10 minutes = 600 s) by tiling longUnbroken recordings.
+    let targetSamples = longMinutes * 60 * 16_000
     var tenMin: [Float] = []
     tenMin.reserveCapacity(targetSamples + 16_000)
     var tileIdx = 0
@@ -700,13 +728,30 @@ func run() async throws {
     let corpusDir = (try argument("--corpus") ?? ProcessInfo.processInfo.environment["PARAKEET_CORPUS_DIR"])
         .map { URL(fileURLWithPath: $0) }
 
+    let longMinutes: Int
+    if let rawMinutes = try argument("--long-minutes") {
+        guard let parsed = Int(rawMinutes), parsed > 0 else {
+            throw UsageError(errorDescription: "--long-minutes must be a positive integer")
+        }
+        longMinutes = parsed
+    } else {
+        longMinutes = 10
+    }
+
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("stream-receipt-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let probeSelfTestPassed = MetalCommandBufferProbe.shared.selfTest()
-    let (mainCorpus, longUnbroken, tenMinSamples) = try buildCorpus(corpusDir: corpusDir, tempDir: tempDir)
+    guard probeSelfTestPassed else {
+        throw UsageError(errorDescription: "Metal command-buffer probe self-test failed")
+    }
+    let (mainCorpus, longUnbroken, tenMinSamples) = try buildCorpus(
+        corpusDir: corpusDir,
+        longMinutes: longMinutes,
+        tempDir: tempDir
+    )
 
     let loadAtStart = loadAverages()
     let clock = ContinuousClock()
@@ -720,6 +765,13 @@ func run() async throws {
         pauseDetector: pauseDetector
     )
     let aneLoadMs = ms(clock.now - aneLoadStart)
+    // Dedicated session without pauseDetector so unbroken joint and 10-minute stability
+    // checks strictly exercise sliding-window joining with zero whole-segment redecodes.
+    let unbrokenSession = try await ParakeetANEStreamSession(
+        modelDirectory: modelDir,
+        configuration: .init(),
+        pauseDetector: nil
+    )
     let plan = try await encoderComputePlan(of: session.encoderModelURL)
 
     // Arm in-process zero-MLX and zero-Metal probes strictly for the live ANE pass.
@@ -795,22 +847,24 @@ func run() async throws {
         totalAudioSec += item.durationSeconds
     }
 
-    // 20 long unbroken recordings joint check (still zero-MLX / zero-Metal!).
+    // 20 long unbroken recordings joint check (pauseDetector disabled, still zero-MLX / zero-Metal!).
     var longANEHypotheses: [[String]] = []
     var longJointIndexSets: [Set<Int>] = []
     var longANERefWords = 0
     var longANEEditDist = 0
     var longMonotonic = true
     var longTotalAudioSec = 0.0
+    var longTotalWindows = 0
+    var longTotalRedecodes = 0
 
     for item in longUnbroken {
-        await session.reset()
+        await unbrokenSession.reset()
         var previousFinal = ""
         var finalizedWords: [ParakeetTimedWord] = []
         var offset = 0
         while offset < item.samples.count {
             let end = min(item.samples.count, offset + pieceSize)
-            let updates = try await session.process(Array(item.samples[offset..<end]))
+            let updates = try await unbrokenSession.process(Array(item.samples[offset..<end]))
             for update in updates {
                 if !update.finalText.hasPrefix(previousFinal) { longMonotonic = false }
                 previousFinal = update.finalText
@@ -818,9 +872,13 @@ func run() async throws {
             }
             offset = end
         }
-        let terminal = try await session.finish()
+        let terminal = try await unbrokenSession.finish()
         if !terminal.finalText.hasPrefix(previousFinal) { longMonotonic = false }
         finalizedWords.append(contentsOf: terminal.newlyFinalizedWords)
+
+        let lm = await unbrokenSession.metrics
+        longTotalWindows += lm.windowsEncoded
+        longTotalRedecodes += lm.wholeSegmentRedecodes
 
         let hypNorm = normalizeForWER(terminal.finalText)
         let refNorm = normalizeForWER(item.referenceText)
@@ -837,14 +895,14 @@ func run() async throws {
         longJointIndexSets.append(joints)
     }
 
-    // 10-minute stability check (still zero-MLX / zero-Metal!).
-    await session.reset()
+    // 10-minute stability check (pauseDetector disabled, still zero-MLX / zero-Metal!).
+    await unbrokenSession.reset()
     let memBeforeTenMin = residentMemoryBytes()
     var tenMinWindowMs: [Double] = []
     var tenOffset = 0
     while tenOffset < tenMinSamples.count {
         let end = min(tenMinSamples.count, tenOffset + pieceSize)
-        let updates = try await session.process(Array(tenMinSamples[tenOffset..<end]))
+        let updates = try await unbrokenSession.process(Array(tenMinSamples[tenOffset..<end]))
         for update in updates {
             if let dur = update.windowDurationMilliseconds {
                 tenMinWindowMs.append(dur)
@@ -852,8 +910,8 @@ func run() async throws {
         }
         tenOffset = end
     }
-    _ = try await session.finish()
-    let tenMinMetrics = await session.metrics
+    _ = try await unbrokenSession.finish()
+    let tenMinMetrics = await unbrokenSession.metrics
     let memAfterTenMin = residentMemoryBytes()
 
     // Snapshot in-process zero-MLX / zero-Metal counters before any MLX comparison.
@@ -1016,6 +1074,8 @@ func run() async throws {
         longUnbrokenJointCheck: .init(
             longUnbrokenCount: longUnbroken.count,
             totalAudioSeconds: longTotalAudioSec,
+            windowsEncoded: longTotalWindows,
+            wholeSegmentRedecodes: longTotalRedecodes,
             aneWer: longANEWER,
             wholeRecordingWer: longWholeWER,
             doubledWordsAtJoints: totalDoubledAtJoints,
@@ -1025,6 +1085,8 @@ func run() async throws {
         longStreamStability: .init(
             durationSeconds: Double(tenMinSamples.count) / 16_000.0,
             totalWindows: tenMinWindowMs.count,
+            windowsEncoded: tenMinMetrics.windowsEncoded,
+            wholeSegmentRedecodes: tenMinMetrics.wholeSegmentRedecodes,
             firstTenthMedianMilliseconds: firstTenthMedian,
             lastTenthMedianMilliseconds: lastTenthMedian,
             lastToFirstRatio: stabilityRatio,
