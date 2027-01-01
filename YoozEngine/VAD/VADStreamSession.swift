@@ -349,16 +349,50 @@ final class SileroModel {
         state.withUnsafeBufferPointer(ofType: Float.self) { $0.allSatisfy(\.isFinite) }
     }
 
+    private static func dataTypeName(_ dataType: MLMultiArrayDataType) -> String {
+        switch dataType {
+        case .float32: return "float32"
+        case .float16: return "float16"
+        case .double: return "double"
+        case .int32: return "int32"
+        default: return "rawValue \(dataType.rawValue)"
+        }
+    }
+
     private func checkInterface(path: String) throws {
         let inputs = ["audio_input": Self.inputLength, "hidden_state": Self.stateLength, "cell_state": Self.stateLength]
         let outputs = ["vad_output": 1, "new_hidden_state": Self.stateLength, "new_cell_state": Self.stateLength]
         let described = model.modelDescription
         for (expected, found) in [(inputs, described.inputDescriptionsByName), (outputs, described.outputDescriptionsByName)] {
             for (name, length) in expected.sorted(by: { $0.key < $1.key }) {
-                guard let array = found[name]?.multiArrayConstraint, array.dataType == .float32,
-                      array.shape.reduce(1, { $0 * $1.intValue }) == length else {
-                    throw VADStreamError.unexpectedModel(path: path, reason: "it has no \"\(name)\" with \(length) values")
+                guard let feature = found[name] else {
+                    throw VADStreamError.unexpectedModel(path: path, reason: "it is missing \"\(name)\"")
                 }
+                guard let array = feature.multiArrayConstraint else {
+                    throw VADStreamError.unexpectedModel(path: path, reason: "\"\(name)\" is not a multi-array")
+                }
+                guard array.dataType == .float32 else {
+                    throw VADStreamError.unexpectedModel(
+                        path: path,
+                        reason: "\"\(name)\" has dataType \(Self.dataTypeName(array.dataType)) instead of float32"
+                    )
+                }
+                let shape = array.shape.map(\.intValue)
+                let elementCount = shape.reduce(1) { product, dimension in
+                    let result = product.multipliedReportingOverflow(by: dimension)
+                    return result.overflow ? 0 : result.partialValue
+                }
+                guard shape.allSatisfy({ $0 > 0 }), elementCount == length else {
+                    throw VADStreamError.unexpectedModel(
+                        path: path,
+                        reason: "\"\(name)\" has shape \(shape) instead of \(length) float32 values"
+                    )
+                }
+            }
+        }
+        for (name, feature) in described.inputDescriptionsByName.sorted(by: { $0.key < $1.key }) {
+            if inputs[name] == nil, !feature.isOptional {
+                throw VADStreamError.unexpectedModel(path: path, reason: "it requires an unexpected input \"\(name)\"")
             }
         }
     }

@@ -69,14 +69,16 @@ struct UsageError: LocalizedError {
     let errorDescription: String?
 }
 
-func argument(_ name: String) -> String? {
-    guard let index = CommandLine.arguments.firstIndex(of: name),
-          index + 1 < CommandLine.arguments.count else { return nil }
+func argument(_ name: String) throws -> String? {
+    guard let index = CommandLine.arguments.firstIndex(of: name) else { return nil }
+    guard index + 1 < CommandLine.arguments.count else {
+        throw UsageError(errorDescription: "\(name) requires a value")
+    }
     return CommandLine.arguments[index + 1]
 }
 
 func requiredURL(_ name: String) throws -> URL {
-    guard let path = argument(name) else { throw UsageError(errorDescription: "\(name) is missing") }
+    guard let path = try argument(name) else { throw UsageError(errorDescription: "\(name) is missing") }
     return URL(fileURLWithPath: path)
 }
 
@@ -96,12 +98,21 @@ func loadAverages() -> [Double] {
 
 func readAudio(_ url: URL) throws -> [Float] {
     let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-    guard file.fileFormat.sampleRate == Double(VADStreamSession.sampleRate), file.fileFormat.channelCount == 1,
-          let buffer = AVAudioPCMBuffer(
-              pcmFormat: file.processingFormat,
-              frameCapacity: AVAudioFrameCount(file.length)
-          ) else {
+    guard file.fileFormat.sampleRate == Double(VADStreamSession.sampleRate),
+          file.fileFormat.channelCount == 1 else {
         throw UsageError(errorDescription: "the audio must be mono at 16 kHz")
+    }
+    guard file.length >= Int64(VADStreamSession.frameLength) else {
+        throw UsageError(errorDescription: "the audio is shorter than one frame")
+    }
+    guard file.length <= Int64(AVAudioFrameCount.max) else {
+        throw UsageError(errorDescription: "the audio is too long to read into memory")
+    }
+    guard let buffer = AVAudioPCMBuffer(
+        pcmFormat: file.processingFormat,
+        frameCapacity: AVAudioFrameCount(file.length)
+    ) else {
+        throw UsageError(errorDescription: "could not allocate audio buffer")
     }
     try file.read(into: buffer)
     guard let channel = buffer.floatChannelData?[0], buffer.frameLength >= VADStreamSession.frameLength else {
@@ -117,8 +128,20 @@ func percentile(_ share: Double, of sorted: [Double]) -> Double {
 
 @available(macOS 14.4, *)
 func computePlan(of modelURL: URL) async throws -> Receipt.Plan {
-    let compiled = try await MLModel.compileModel(at: modelURL)
-    defer { try? FileManager.default.removeItem(at: compiled) }
+    let compiled: URL
+    let temporaryCompiled: URL?
+    if modelURL.pathExtension == "mlmodelc" {
+        compiled = modelURL
+        temporaryCompiled = nil
+    } else {
+        compiled = try await MLModel.compileModel(at: modelURL)
+        temporaryCompiled = compiled
+    }
+    defer {
+        if let temporaryCompiled {
+            try? FileManager.default.removeItem(at: temporaryCompiled)
+        }
+    }
     let configuration = MLModelConfiguration()
     configuration.computeUnits = .cpuAndNeuralEngine
     let plan = try await MLComputePlan.load(contentsOf: compiled, configuration: configuration)
@@ -165,7 +188,8 @@ func measure() async throws {
     let modelURL = try requiredURL("--model")
     let outputURL = try requiredURL("--out")
     let audio = try readAudio(requiredURL("--audio"))
-    guard let frameCount = Int(argument("--frames") ?? "1000"), frameCount > 0 else {
+    let framesArgument = try argument("--frames")
+    guard let frameCount = Int(framesArgument ?? "1000"), frameCount > 0 else {
         throw UsageError(errorDescription: "--frames must be a positive number")
     }
     let plan = try await computePlan(of: modelURL)
@@ -181,15 +205,19 @@ func measure() async throws {
     // the first one included.
     let length = VADStreamSession.frameLength
     var times: [Double] = []
+    times.reserveCapacity(frameCount)
     var events = 0
-    let processorStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+    var processorTime: UInt64 = 0
     for index in 0..<frameCount {
         let frame = (0..<length).map { audio[(index * length + $0) % audio.count] }
+        let cpuStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
         let start = clock.now
-        events += try await session.process(frame).count
-        times.append(milliseconds(clock.now - start))
+        let frameEvents = try await session.process(frame)
+        let elapsed = clock.now - start
+        processorTime += clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - cpuStart
+        events += frameEvents.count
+        times.append(milliseconds(elapsed))
     }
-    let processorTime = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - processorStart
     if try await session.finish() != nil { events += 1 }
     let loadAtEnd = loadAverages()
     times.sort()

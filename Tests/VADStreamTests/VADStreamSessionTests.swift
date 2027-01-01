@@ -425,7 +425,7 @@ final class VADStreamSessionTests: XCTestCase {
     }
 
     func testUnusableConfigurationThrows() async throws {
-        let url = try modelURL()
+        let url = try temporaryFolder().appendingPathComponent("unused.mlpackage")
         for configuration: VADStreamSession.Configuration in [
             .init(threshold: -0.1), .init(threshold: 1), .init(threshold: .nan),
             .init(startFrames: 0), .init(endFrames: 0),
