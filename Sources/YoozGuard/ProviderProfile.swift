@@ -49,6 +49,19 @@ public struct ProviderCredentials: Sendable, CustomStringConvertible, CustomDebu
         return false
     }
 
+    /// Provider-specific credential completeness check.
+    public func hasRequiredAuth(for provider: GuardProviderID) -> Bool {
+        switch provider {
+        case .localMLX:
+            return true
+        case .awsBedrock:
+            return hasRequiredAuthForCloud
+        case .anthropic, .openai, .cerebras, .openrouter:
+            if let apiKey, !apiKey.isEmpty { return true }
+            return false
+        }
+    }
+
     public var description: String { "ProviderCredentials(<redacted>)" }
     public var debugDescription: String { "ProviderCredentials(<redacted>)" }
 }
@@ -146,23 +159,75 @@ public struct ProviderProfile: Sendable, Equatable {
         return litellmPrefix + model
     }
 
-    /// Build the concrete HTTP endpoint URL for this profile and model.
+    /// True if `host` matches this provider's canonical production API host.
+    public func isCanonicalHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        switch provider {
+        case .anthropic:
+            return lower == "api.anthropic.com"
+        case .openai:
+            return lower == "api.openai.com"
+        case .awsBedrock:
+            guard lower.hasPrefix("bedrock-runtime."),
+                  lower.hasSuffix(".amazonaws.com")
+            else { return false }
+            let middle = lower.dropFirst("bedrock-runtime.".count)
+                .dropLast(".amazonaws.com".count)
+            return !middle.isEmpty && middle.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")
+            }
+        case .cerebras:
+            return lower == "api.cerebras.ai"
+        case .openrouter:
+            return lower == "openrouter.ai"
+        case .localMLX:
+            return lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+        }
+    }
+
+    /// Build the concrete HTTP endpoint URL for this profile and model,
+    /// preserving any path prefix configured on `baseURL`.
     public func endpointURL(for model: String, stream: Bool) throws -> URL {
         switch wireFormat {
         case .anthropicMessages:
-            return baseURL.appendingPathComponent("v1/messages")
+            return try appendPercentEncodedSuffix("/v1/messages", to: baseURL)
         case .openAIChat:
-            return baseURL.appendingPathComponent("v1/chat/completions")
+            return try appendPercentEncodedSuffix("/v1/chat/completions", to: baseURL)
         case .bedrockConverse:
-            let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
-            let suffix = stream ? "converse-stream" : "converse"
-            guard let url = URL(string: "model/\(encodedModel)/\(suffix)", relativeTo: baseURL)?.absoluteURL else {
-                throw GuardError.invalidEndpoint("Unable to construct Bedrock URL for model '\(model)'")
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed != ".",
+                  trimmed != "..",
+                  !trimmed.split(separator: "/").contains("..")
+            else {
+                throw GuardError.invalidEndpoint("Invalid Bedrock model identifier '\(model)'")
             }
-            return url
+            let allowed = CharacterSet(
+                charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+            )
+            guard let encodedModel = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                throw GuardError.invalidEndpoint("Unable to percent-encode Bedrock model '\(model)'")
+            }
+            let suffix = stream ? "converse-stream" : "converse"
+            return try appendPercentEncodedSuffix("/model/\(encodedModel)/\(suffix)", to: baseURL)
         case .localMLX:
-            return baseURL.appendingPathComponent("v1/llm/generate")
+            return try appendPercentEncodedSuffix("/v1/llm/generate", to: baseURL)
         }
+    }
+
+    private func appendPercentEncodedSuffix(_ suffix: String, to base: URL) throws -> URL {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: true) else {
+            throw GuardError.invalidEndpoint("Invalid base URL '\(base.absoluteString)'")
+        }
+        let existingPath = components.percentEncodedPath
+        let trimmedBase = existingPath.hasSuffix("/")
+            ? String(existingPath.dropLast())
+            : existingPath
+        components.percentEncodedPath = trimmedBase + suffix
+        guard let url = components.url else {
+            throw GuardError.invalidEndpoint("Unable to construct endpoint URL from '\(base.absoluteString)'")
+        }
+        return url
     }
 
     /// True if `url` targets a strictly local loopback interface.

@@ -62,16 +62,17 @@ public struct ScrubbedLocalPrompt: Sendable, Equatable {
 ///      if any residual secret remains (or redaction fails to converge), throws
 ///      `GuardError.secretBlocked` (`guard_secret_blocked`).
 public struct SecretScrubber: Sendable {
-    private static let invisibleScalars: Set<Unicode.Scalar> = [
-        "\u{200B}", // ZERO WIDTH SPACE
-        "\u{200C}", // ZERO WIDTH NON-JOINER
-        "\u{200D}", // ZERO WIDTH JOINER
-        "\u{200E}", // LEFT-TO-RIGHT MARK
-        "\u{200F}", // RIGHT-TO-LEFT MARK
-        "\u{2060}", // WORD JOINER
-        "\u{FEFF}", // ZERO WIDTH NO-BREAK SPACE / BOM
-        "\u{00AD}", // SOFT HYPHEN
-    ]
+    private static func isInvisibleOrIgnorable(_ scalar: Unicode.Scalar) -> Bool {
+        let props = scalar.properties
+        if props.generalCategory == .format || props.isDefaultIgnorableCodePoint {
+            return true
+        }
+        if props.generalCategory == .control
+            && scalar != "\n" && scalar != "\r" && scalar != "\t" {
+            return true
+        }
+        return false
+    }
 
     public init() {}
 
@@ -132,17 +133,20 @@ public struct SecretScrubber: Sendable {
     }
 
     /// Scrub every message (system, user, assistant, tool) and metadata field
-    /// in a `GuardChatRequest`, then verify no secret is split across message
-    /// boundaries.
+    /// (`model`, `requestId`, `name`, `toolCallId`) in a `GuardChatRequest`,
+    /// then verify no secret is split across field or message boundaries.
     public func scrub(
         _ request: GuardChatRequest,
         policy: GuardPolicy = .default
     ) throws -> (request: GuardChatRequest, summary: GuardRedactionSummary) {
-        let totalBytes = request.messages.reduce(into: 0) { partial, message in
+        let messageBytes = request.messages.reduce(into: 0) { partial, message in
             partial += message.content.utf8.count
             partial += message.name?.utf8.count ?? 0
             partial += message.toolCallId?.utf8.count ?? 0
         }
+        let totalBytes = messageBytes
+            + request.model.utf8.count
+            + (request.requestId?.utf8.count ?? 0)
         guard totalBytes <= policy.maxInputBytes else {
             throw GuardError.payloadTooLarge(byteCount: totalBytes, limitBytes: policy.maxInputBytes)
         }
@@ -153,6 +157,29 @@ public struct SecretScrubber: Sendable {
         var seenKinds: Set<SecretKind> = []
         var maxPassesRun = 0
         var digestBuilder = SHA256()
+
+        let modelOutcome = try scrub(request.model, policy: policy)
+        totalRedactions += modelOutcome.redactionCount
+        seenKinds.formUnion(modelOutcome.redactions)
+        maxPassesRun = max(maxPassesRun, modelOutcome.passesRun)
+        digestBuilder.update(data: Data(modelOutcome.scrubbedText.utf8))
+        digestBuilder.update(data: Data([0x1D]))
+
+        let scrubbedRequestId: String?
+        if let requestId = request.requestId {
+            let reqIdOutcome = try scrub(requestId, policy: policy)
+            scrubbedRequestId = reqIdOutcome.scrubbedText
+            totalRedactions += reqIdOutcome.redactionCount
+            seenKinds.formUnion(reqIdOutcome.redactions)
+            maxPassesRun = max(maxPassesRun, reqIdOutcome.passesRun)
+            digestBuilder.update(data: Data(reqIdOutcome.scrubbedText.utf8))
+            digestBuilder.update(data: Data([0x1D]))
+        } else {
+            scrubbedRequestId = nil
+        }
+
+        var boundaryFragments: [String] = []
+        boundaryFragments.reserveCapacity(request.messages.count * 2)
 
         for message in request.messages {
             let contentOutcome = try scrub(message.content, policy: policy)
@@ -167,6 +194,7 @@ public struct SecretScrubber: Sendable {
                 totalRedactions += nameOutcome.redactionCount
                 seenKinds.formUnion(nameOutcome.redactions)
                 maxPassesRun = max(maxPassesRun, nameOutcome.passesRun)
+                boundaryFragments.append(nameOutcome.scrubbedText)
             } else {
                 scrubbedName = nil
             }
@@ -178,9 +206,12 @@ public struct SecretScrubber: Sendable {
                 totalRedactions += idOutcome.redactionCount
                 seenKinds.formUnion(idOutcome.redactions)
                 maxPassesRun = max(maxPassesRun, idOutcome.passesRun)
+                boundaryFragments.append(idOutcome.scrubbedText)
             } else {
                 scrubbedToolCallId = nil
             }
+
+            boundaryFragments.append(contentOutcome.scrubbedText)
 
             let scrubbedMessage = GuardChatMessage(
                 role: message.role,
@@ -195,10 +226,10 @@ public struct SecretScrubber: Sendable {
             digestBuilder.update(data: Data([0x1E]))
         }
 
-        // Cross-message boundary residual scan: blocks secrets split across
-        // adjacent messages (e.g. prefix in message N, suffix in message N+1).
-        if scrubbedMessages.count > 1 {
-            let joinedDirect = scrubbedMessages.map(\.content).joined()
+        // Cross-message & metadata boundary residual scan: blocks secrets split
+        // across adjacent messages, tool metadata, or invisible characters.
+        if boundaryFragments.count > 1 {
+            let joinedDirect = boundaryFragments.joined()
             let crossDirect = detectBoundarySplitSecrets(in: joinedDirect)
             if !crossDirect.isEmpty {
                 throw GuardError.secretBlocked(
@@ -206,7 +237,7 @@ public struct SecretScrubber: Sendable {
                     reason: "Split secret detected across message boundaries"
                 )
             }
-            let joinedNewline = scrubbedMessages.map(\.content).joined(separator: "\n")
+            let joinedNewline = boundaryFragments.joined(separator: "\n")
             let crossNewline = detectBoundarySplitSecrets(in: joinedNewline)
             if !crossNewline.isEmpty {
                 throw GuardError.secretBlocked(
@@ -218,14 +249,14 @@ public struct SecretScrubber: Sendable {
 
         let scrubbedRequest = GuardChatRequest(
             provider: request.provider,
-            model: request.model,
+            model: modelOutcome.scrubbedText,
             messages: scrubbedMessages,
             temperature: request.temperature,
             maxTokens: request.maxTokens,
             stream: request.stream,
             endpointURL: request.endpointURL,
             workloadClass: request.workloadClass,
-            requestId: request.requestId
+            requestId: scrubbedRequestId
         )
         let digest = Self.hexString(digestBuilder.finalize())
         let summary = GuardRedactionSummary(
@@ -408,7 +439,7 @@ public struct SecretScrubber: Sendable {
     // MARK: - Obfuscated & Encoded Secret Detection
 
     private func findInvisibleObfuscatedMatches(in text: String) -> [SpanMatch] {
-        guard text.unicodeScalars.contains(where: { Self.invisibleScalars.contains($0) }) else {
+        guard text.unicodeScalars.contains(where: { Self.isInvisibleOrIgnorable($0) }) else {
             return []
         }
         let (stripped, utf16Map) = stripInvisibleWithUTF16Map(text)
@@ -424,6 +455,14 @@ public struct SecretScrubber: Sendable {
                 let snippet = nsStripped.substring(with: targetRange)
                 if SecretRules.validPlaceholders.contains(snippet) { continue }
                 results.append(SpanMatch(range: mapped, kind: rule.kind, priority: 300 + idx))
+            }
+        }
+
+        for (idx, rule) in SecretRules.residualOnlyRules.enumerated() {
+            for match in rule.pattern.matches(in: stripped) {
+                let targetRange = match.range(at: rule.captureGroup)
+                guard let mapped = mapRange(targetRange, using: utf16Map) else { continue }
+                results.append(SpanMatch(range: mapped, kind: rule.kind, priority: 330 + idx))
             }
         }
 
@@ -493,12 +532,12 @@ public struct SecretScrubber: Sendable {
         var results: [SpanMatch] = []
         let nsText = text as NSString
 
-        // Percent-encoded payloads (supports single and double percent-encoding).
+        // Percent-encoded payloads (supports single, double, and mixed nested encodings).
         for match in SecretRules.percentEncodedCandidatePattern.matches(in: text) {
             let raw = nsText.substring(with: match.range)
             if let decoded = decodePercentIteratively(raw, maxDepth: 3),
                decoded != raw,
-               containsDirectOrLabeledSecret(in: decoded) {
+               containsEncodedOrDirectSecret(in: decoded, remainingDepth: 3) {
                 results.append(SpanMatch(range: match.range, kind: .encodedSecret, priority: 400))
             }
         }
@@ -508,16 +547,22 @@ public struct SecretScrubber: Sendable {
             let raw = nsText.substring(with: match.range)
             if let decoded = decodeEscapeSequences(raw),
                decoded != raw,
-               containsDirectOrLabeledSecret(in: decoded) {
+               containsEncodedOrDirectSecret(in: decoded, remainingDepth: 3) {
                 results.append(SpanMatch(range: match.range, kind: .encodedSecret, priority: 410))
             }
         }
 
-        // Base64 / Base64URL payloads (supports nested encoding up to depth 3).
+        // Base64 / Base64URL payloads (full blobs and slash-free path segments).
         for match in SecretRules.base64CandidatePattern.matches(in: text) {
             let raw = nsText.substring(with: match.range)
-            if containsNestedBase64Secret(raw, remainingDepth: 3) {
+            if containsNestedBase64Secret(raw, remainingDepth: 4) {
                 results.append(SpanMatch(range: match.range, kind: .encodedSecret, priority: 420))
+            }
+        }
+        for match in SecretRules.base64SegmentPattern.matches(in: text) {
+            let raw = nsText.substring(with: match.range)
+            if containsNestedBase64Secret(raw, remainingDepth: 4) {
+                results.append(SpanMatch(range: match.range, kind: .encodedSecret, priority: 425))
             }
         }
 
@@ -525,7 +570,7 @@ public struct SecretScrubber: Sendable {
         for match in SecretRules.hexCandidatePattern.matches(in: text) {
             let raw = nsText.substring(with: match.range)
             if let decoded = decodeHexUTF8(raw),
-               containsDirectOrLabeledSecret(in: decoded) {
+               containsEncodedOrDirectSecret(in: decoded, remainingDepth: 2) {
                 results.append(SpanMatch(range: match.range, kind: .encodedSecret, priority: 430))
             }
         }
@@ -612,11 +657,62 @@ public struct SecretScrubber: Sendable {
             found.insert(.paymentCard)
         }
 
+        if !findInvisibleObfuscatedMatches(in: joined).isEmpty {
+            found.insert(.encodedSecret)
+        }
+
+        for bridged in findPlaceholderBridgedMatches(in: joined) {
+            found.insert(bridged.kind)
+        }
+
         if !findEncodedMatches(in: joined).isEmpty {
             found.insert(.encodedSecret)
         }
 
         return Array(found).sorted { $0.rawValue < $1.rawValue }
+    }
+
+    private func containsEncodedOrDirectSecret(
+        in text: String,
+        remainingDepth: Int
+    ) -> Bool {
+        if containsDirectOrLabeledSecret(in: text) {
+            return true
+        }
+        guard remainingDepth > 0 else { return false }
+
+        if let pct = decodePercentIteratively(text, maxDepth: 2),
+           pct != text,
+           containsEncodedOrDirectSecret(in: pct, remainingDepth: remainingDepth - 1) {
+            return true
+        }
+        if let esc = decodeEscapeSequences(text),
+           esc != text,
+           containsEncodedOrDirectSecret(in: esc, remainingDepth: remainingDepth - 1) {
+            return true
+        }
+
+        let nsText = text as NSString
+        for match in SecretRules.base64CandidatePattern.matches(in: text) {
+            let sub = nsText.substring(with: match.range)
+            if containsNestedBase64Secret(sub, remainingDepth: remainingDepth) {
+                return true
+            }
+        }
+        for match in SecretRules.base64SegmentPattern.matches(in: text) {
+            let sub = nsText.substring(with: match.range)
+            if containsNestedBase64Secret(sub, remainingDepth: remainingDepth) {
+                return true
+            }
+        }
+        for match in SecretRules.hexCandidatePattern.matches(in: text) {
+            let sub = nsText.substring(with: match.range)
+            if let decoded = decodeHexUTF8(sub),
+               containsEncodedOrDirectSecret(in: decoded, remainingDepth: remainingDepth - 1) {
+                return true
+            }
+        }
+        return false
     }
 
     private func containsDirectOrLabeledSecret(in text: String) -> Bool {
@@ -650,6 +746,9 @@ public struct SecretScrubber: Sendable {
             for rule in SecretRules.directRules where rule.pattern.firstMatch(in: stripped) != nil {
                 return true
             }
+            for rule in SecretRules.residualOnlyRules where rule.pattern.firstMatch(in: stripped) != nil {
+                return true
+            }
         }
         return false
     }
@@ -658,12 +757,7 @@ public struct SecretScrubber: Sendable {
         guard remainingDepth > 0, let decoded = decodeBase64UTF8(candidate) else {
             return false
         }
-        if containsDirectOrLabeledSecret(in: decoded) {
-            return true
-        }
-        if let pct = decodePercentIteratively(decoded, maxDepth: 2),
-           pct != decoded,
-           containsDirectOrLabeledSecret(in: pct) {
+        if containsEncodedOrDirectSecret(in: decoded, remainingDepth: remainingDepth - 1) {
             return true
         }
         let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -683,7 +777,7 @@ public struct SecretScrubber: Sendable {
         var utf16Offset = 0
         for scalar in text.unicodeScalars {
             let unitCount = scalar.utf16.count
-            if !Self.invisibleScalars.contains(scalar) {
+            if !Self.isInvisibleOrIgnorable(scalar) {
                 stripped.unicodeScalars.append(scalar)
                 for step in 0..<unitCount {
                     map.append(utf16Offset + step)

@@ -32,17 +32,28 @@ public struct GuardPolicy: Sendable, Equatable {
     /// (`127.0.0.1`, `::1`, `localhost`) for local gateways or integration tests.
     /// Does NOT waive `approvedCloudProviders` membership for cloud providers.
     public let allowLoopbackEndpoints: Bool
+    /// Explicit per-provider allowlist of non-canonical HTTPS hosts permitted
+    /// when a caller supplies a custom `endpointURL` (e.g. a private enterprise
+    /// gateway). Defaults to empty so arbitrary caller-supplied hosts cannot
+    /// steal injected credentials.
+    public let allowedCustomHosts: [GuardProviderID: Set<String>]
 
     public init(
         maxPasses: Int = GuardPolicy.defaultMaxPasses,
         maxInputBytes: Int = GuardPolicy.defaultMaxInputBytes,
         approvedCloudProviders: Set<GuardProviderID> = [],
-        allowLoopbackEndpoints: Bool = false
+        allowLoopbackEndpoints: Bool = false,
+        allowedCustomHosts: [GuardProviderID: Set<String>] = [:]
     ) {
         self.maxPasses = min(max(1, maxPasses), GuardPolicy.defaultMaxPasses)
         self.maxInputBytes = min(max(1, maxInputBytes), GuardPolicy.defaultMaxInputBytes)
         self.approvedCloudProviders = approvedCloudProviders.filter(\.isCloud)
         self.allowLoopbackEndpoints = allowLoopbackEndpoints
+        var normalizedHosts: [GuardProviderID: Set<String>] = [:]
+        for (provider, hosts) in allowedCustomHosts where provider.isCloud {
+            normalizedHosts[provider] = Set(hosts.map { $0.lowercased() })
+        }
+        self.allowedCustomHosts = normalizedHosts
     }
 
     /// True if at least one cloud provider is explicitly approved.
@@ -51,8 +62,8 @@ public struct GuardPolicy: Sendable, Equatable {
     }
 
     /// Validate that dispatching to `profile` is permitted by this policy.
-    /// Fails closed (`providerNotApproved`) before any socket or credential
-    /// lookup occurs.
+    /// Fails closed (`providerNotApproved` / `invalidEndpoint`) before any
+    /// socket or credential lookup occurs.
     public func validateEgress(for profile: ProviderProfile) throws {
         if profile.provider == .localMLX {
             if let overrideURL = profile.customEndpointURL, !ProviderProfile.isLoopbackURL(overrideURL) {
@@ -78,7 +89,28 @@ public struct GuardPolicy: Sendable, Equatable {
                         "Cloud provider endpoints must use HTTPS"
                     )
                 }
+                guard let host = overrideURL.host?.lowercased(), !host.isEmpty else {
+                    throw GuardError.invalidEndpoint("Cloud provider endpoint missing host")
+                }
+                let allowedForProvider = allowedCustomHosts[profile.provider] ?? []
+                guard profile.isCanonicalHost(host) || allowedForProvider.contains(host) else {
+                    throw GuardError.invalidEndpoint(
+                        "Host '\(host)' is not allowlisted for provider '\(profile.provider.rawValue)'"
+                    )
+                }
             }
+        }
+    }
+
+    /// Validate that required credentials exist before opening any outbound
+    /// cloud connection. Fails closed with `missingCredentials` and 0 bytes sent.
+    public func validateCredentials(
+        _ credentials: ProviderCredentials?,
+        for provider: GuardProviderID
+    ) throws {
+        guard provider.isCloud else { return }
+        guard let credentials, credentials.hasRequiredAuth(for: provider) else {
+            throw GuardError.missingCredentials(provider)
         }
     }
 }

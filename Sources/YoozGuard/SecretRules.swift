@@ -92,22 +92,22 @@ public enum SecretRules {
         // Anthropic API keys (`sk-ant-...`).
         SecretRule(
             kind: .anthropicKey,
-            pattern: #"(?<![A-Za-z0-9_-])sk-ant-(?:api\d{2}-|admin\d{2}-|oat\d{2}-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
+            pattern: #"(?<![A-Za-z0-9])sk-ant-(?:api\d{2}-|admin\d{2}-|oat\d{2}-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
         ),
         // OpenRouter API keys (`sk-or-...`).
         SecretRule(
             kind: .openRouterKey,
-            pattern: #"(?<![A-Za-z0-9_-])sk-or-(?:v1-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
+            pattern: #"(?<![A-Za-z0-9])sk-or-(?:v1-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
         ),
         // OpenAI API keys (`sk-...`, `sk-proj-...`, `sk-svcacct-...`, etc.).
         SecretRule(
             kind: .openAIKey,
-            pattern: #"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|live-|test-|admin-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#
+            pattern: #"(?<![A-Za-z0-9])sk-(?:proj-|svcacct-|live-|test-|admin-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#
         ),
         // Cerebras API keys (`csk-...`).
         SecretRule(
             kind: .cerebrasKey,
-            pattern: #"(?<![A-Za-z0-9_-])csk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
+            pattern: #"(?<![A-Za-z0-9])csk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#
         ),
         // AWS access key IDs (`AKIA`, `ASIA`, `ABIA`, `ACCA`).
         SecretRule(
@@ -146,13 +146,14 @@ public enum SecretRules {
     ]
 
     /// Labeled secret pattern matching `password:`, `token:`, `secret:`,
-    /// `api_key:`, etc. Captures the value group so the label stays readable.
+    /// `api_key:`, JSON `"password": "..."`, etc. Captures the value group so
+    /// the label stays readable.
     static let labeledSecretPattern = CompiledPattern(
         #"(?i)(?<![A-Za-z0-9_])(?:"#
             + #"password|passwd|pwd|passphrase|secret|client[_-]?secret|secret[_-]?key|"#
             + #"private[_-]?key|api[_-]?key|apikey|x-api-key|access[_-]?token|"#
             + #"refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|"#
-            + #"token|authorization)[ \t]*[:=][ \t]*(?:"#
+            + #"token|authorization)["']?[ \t]*[:=][ \t]*(?:"#
             + #""([^"\r\n]{4,})"|'([^'\r\n]{4,})'|"#
             + #"(\[redacted:[ \t]*[a-z0-9_]+\]|(?:Basic|Bearer|Token|Digest)[ \t]+[^\s,;'"`}\])<>]{4,}|[^\s,;'"`}\])<>]{4,}))"#
     )
@@ -181,31 +182,38 @@ public enum SecretRules {
         ),
         SecretRule(
             kind: .anthropicKey,
-            pattern: #"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}"#
+            pattern: #"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{8,}"#
         ),
         SecretRule(
             kind: .openRouterKey,
-            pattern: #"(?<![A-Za-z0-9_-])sk-or-[A-Za-z0-9_-]{8,}"#
+            pattern: #"(?<![A-Za-z0-9])sk-or-[A-Za-z0-9_-]{8,}"#
         ),
         SecretRule(
             kind: .cerebrasKey,
-            pattern: #"(?<![A-Za-z0-9_-])csk-[A-Za-z0-9_-]{8,}"#
+            pattern: #"(?<![A-Za-z0-9])csk-[A-Za-z0-9_-]{8,}"#
         ),
     ]
 
     /// Candidate base64 / base64url blob pattern for nested encoded secret checks.
+    /// Allows `=`, `/`, and `-` immediately before the blob so query params
+    /// (`data=<b64>`, `?payload=<b64>`) and URL path segments are detected.
     static let base64CandidatePattern = CompiledPattern(
-        #"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])"#
+        #"(?<![A-Za-z0-9+_])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+_=])"#
     )
 
-    /// Candidate percent-encoded token containing at least 3 `%XX` escapes.
+    /// Candidate base64 segment without `/` for URL path segments (`/seg/<b64>`).
+    static let base64SegmentPattern = CompiledPattern(
+        #"(?<![A-Za-z0-9+_])[A-Za-z0-9+_-]{24,}={0,2}(?![A-Za-z0-9+_=])"#
+    )
+
+    /// Candidate percent-encoded token containing at least 1 `%XX` escape.
     static let percentEncodedCandidatePattern = CompiledPattern(
-        #"(?:[^\s"'<>]*%[0-9A-Fa-f]{2}){3,}[^\s"'<>]*"#
+        #"(?:[^\s"'<>]*%[0-9A-Fa-f]{2}){1,}[^\s"'<>]*"#
     )
 
-    /// Candidate unicode (`\uXXXX`) or hex (`\xXX`) escaped token.
+    /// Candidate unicode (`\uXXXX`) or hex (`\xXX`) escaped token (>= 1 escape).
     static let escapeEncodedCandidatePattern = CompiledPattern(
-        #"(?:[^\s"'<>]*(?:\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2})){2,}[^\s"'<>]*"#
+        #"(?:[^\s"'<>]*(?:\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2})){1,}[^\s"'<>]*"#
     )
 
     /// Candidate contiguous hex-encoded ASCII secret (>= 40 hex chars).

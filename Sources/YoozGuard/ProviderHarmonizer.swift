@@ -25,8 +25,8 @@ public protocol GuardCredentialProvider: Sendable {
 }
 
 /// Configuration for the optional isolated Python `litellm-core` bridge worker
-/// (`YoozEngine/Guard/bridge/guard_bridge.py`), always launched with `-I -S`
-/// and zero ambient credentials or Keychain access.
+/// (`YoozEngine/Guard/bridge/guard_bridge.py`), always launched with `-I -S`,
+/// a scrubbed minimal environment, and a fresh empty temporary `HOME` directory.
 public struct GuardBridgeConfiguration: Sendable, Equatable {
     public let pythonExecutable: URL
     public let bridgeScriptURL: URL
@@ -90,7 +90,9 @@ public enum YoozGuardMiddleware {
         let resolvedOverride: URL?
         if let explicit = endpointOverride {
             resolvedOverride = explicit
-        } else if let rawURL = request.endpointURL, !rawURL.isEmpty {
+        } else if let rawURL = request.endpointURL?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty {
             guard let parsed = URL(string: rawURL), parsed.scheme != nil, parsed.host != nil else {
                 throw GuardError.invalidEndpoint("Malformed endpointURL '\(rawURL)'")
             }
@@ -117,6 +119,53 @@ public enum YoozGuardMiddleware {
     }
 }
 
+/// Refuses HTTP redirects so injected cloud credentials (`Authorization`,
+/// `x-api-key`, `X-Amz-Security-Token`) can never be forwarded to a redirect target.
+private final class GuardRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Synchronized stdin pipe writer preventing concurrent write/close races.
+private final class LockedStdinWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private var isClosed = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    func write(_ data: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        try handle.write(contentsOf: data)
+    }
+
+    func writeBestEffort(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        try? handle.write(contentsOf: data)
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        try? handle.close()
+    }
+}
+
 /// Unified zero-trust provider harmonizer normalizing Anthropic, OpenAI,
 /// AWS Bedrock, Cerebras, OpenRouter, and local MLX / OpenAI-compatible
 /// endpoints under one `GuardChatRequest` / `GuardStreamEvent` contract.
@@ -127,6 +176,7 @@ public actor ProviderHarmonizer {
     private let profileOverrides: [GuardProviderID: URL]
     private let bridgeConfiguration: GuardBridgeConfiguration?
     private let session: URLSession
+    private let redirectDelegate = GuardRedirectBlockingDelegate()
 
     public init(
         policy: GuardPolicy = .default,
@@ -193,8 +243,9 @@ public actor ProviderHarmonizer {
                 model: scrubbed.model,
                 workloadClass: scrubbed.workloadClass
             )
-            let elapsedMs = Int(start.duration(to: .now).components.seconds * 1_000)
-                + Int(start.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
+            let elapsed = start.duration(to: .now)
+            let elapsedMs = Int(elapsed.components.seconds * 1_000)
+                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             return GuardChatResponse(
                 provider: .localMLX,
                 model: scrubbed.model,
@@ -206,8 +257,9 @@ public actor ProviderHarmonizer {
             )
         }
 
-        // Credentials fetched strictly AFTER egress approval + scrubbing succeed.
+        // Credentials fetched and validated strictly AFTER egress approval + scrubbing succeed.
         let credentials = await resolveCredentials(for: profile.provider)
+        try policy.validateCredentials(credentials, for: profile.provider)
 
         if let bridgeConfiguration {
             let invocation = BridgeInvocation(
@@ -226,7 +278,10 @@ public actor ProviderHarmonizer {
             credentials: credentials,
             stream: false
         )
-        let (data, response) = try await session.data(for: urlRequest)
+        let (data, response) = try await session.data(
+            for: urlRequest,
+            delegate: redirectDelegate
+        )
         guard let http = response as? HTTPURLResponse else {
             throw GuardError.upstreamFailed(
                 provider: profile.provider,
@@ -243,7 +298,11 @@ public actor ProviderHarmonizer {
             )
         }
 
-        let parsed = try Self.parseNonStreamingResponse(data: data, wireFormat: profile.wireFormat)
+        let parsed = try Self.parseNonStreamingResponse(
+            data: data,
+            wireFormat: profile.wireFormat,
+            provider: profile.provider
+        )
         let elapsed = start.duration(to: .now)
         let elapsedMs = Int(elapsed.components.seconds * 1_000)
             + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
@@ -333,6 +392,7 @@ public actor ProviderHarmonizer {
         }
 
         let credentials = await resolveCredentials(for: profile.provider)
+        try policy.validateCredentials(credentials, for: profile.provider)
 
         if let bridgeConfiguration {
             let invocation = BridgeInvocation(
@@ -352,7 +412,10 @@ public actor ProviderHarmonizer {
             credentials: credentials,
             stream: true
         )
-        let (bytes, response) = try await session.bytes(for: urlRequest)
+        let (bytes, response) = try await session.bytes(
+            for: urlRequest,
+            delegate: redirectDelegate
+        )
         guard let http = response as? HTTPURLResponse else {
             throw GuardError.upstreamFailed(
                 provider: profile.provider,
@@ -376,6 +439,7 @@ public actor ProviderHarmonizer {
 
         var finalFinishReason: GuardFinishReason = .stop
         var finalUsage: GuardTokenUsage?
+        var sawTerminalSignal = false
 
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -390,11 +454,26 @@ public actor ProviderHarmonizer {
                 payloadStr = trimmed
             }
             if payloadStr == "[DONE]" {
+                sawTerminalSignal = true
                 break
             }
             guard let payloadData = payloadStr.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]
-            else { continue }
+            else {
+                throw GuardError.upstreamFailed(
+                    provider: profile.provider,
+                    statusCode: http.statusCode,
+                    message: "Malformed SSE JSON frame from upstream"
+                )
+            }
+
+            if let errMsg = Self.extractStreamError(from: obj) {
+                throw GuardError.upstreamFailed(
+                    provider: profile.provider,
+                    statusCode: http.statusCode,
+                    message: errMsg
+                )
+            }
 
             let parsed = Self.parseStreamChunk(obj, wireFormat: profile.wireFormat)
             if let delta = parsed.delta, !delta.isEmpty {
@@ -406,10 +485,21 @@ public actor ProviderHarmonizer {
             }
             if let reason = parsed.finishReason {
                 finalFinishReason = reason
+                sawTerminalSignal = true
+            }
+            if parsed.isStopFrame {
+                sawTerminalSignal = true
             }
         }
 
         try Task.checkCancellation()
+        guard sawTerminalSignal else {
+            throw GuardError.upstreamFailed(
+                provider: profile.provider,
+                statusCode: http.statusCode,
+                message: "Upstream stream closed prematurely before completion signal"
+            )
+        }
         continuation.yield(GuardStreamEvent(
             kind: .done,
             finishReason: finalFinishReason,
@@ -440,8 +530,19 @@ public actor ProviderHarmonizer {
             urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         }
 
+        let bodyObject = Self.buildWireBody(
+            wireFormat: profile.wireFormat,
+            request: request,
+            stream: stream
+        )
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObject, options: [])
+        urlRequest.httpBody = bodyData
+
         // Inject credentials strictly on the approved target profile.
-        if profile.provider.isCloud, let credentials {
+        if profile.provider.isCloud {
+            guard let credentials, credentials.hasRequiredAuth(for: profile.provider) else {
+                throw GuardError.missingCredentials(profile.provider)
+            }
             switch profile.provider {
             case .anthropic:
                 if let key = credentials.apiKey, !key.isEmpty {
@@ -458,30 +559,116 @@ public actor ProviderHarmonizer {
             case .awsBedrock:
                 if let key = credentials.apiKey, !key.isEmpty {
                     urlRequest.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-                } else if let ak = credentials.awsAccessKeyId, !ak.isEmpty {
-                    let region = credentials.awsRegion ?? "us-east-1"
-                    urlRequest.setValue(
-                        "AWS4-HMAC-SHA256 Credential=\(ak)/\(region)/bedrock/aws4_request",
-                        forHTTPHeaderField: "Authorization"
+                } else {
+                    try Self.applyAWSSigV4(
+                        to: &urlRequest,
+                        body: bodyData,
+                        credentials: credentials
                     )
-                }
-                if let token = credentials.awsSessionToken, !token.isEmpty {
-                    urlRequest.setValue(token, forHTTPHeaderField: "X-Amz-Security-Token")
                 }
             case .localMLX:
                 break
             }
-        } else if profile.provider == .anthropic {
-            urlRequest.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         }
 
-        let bodyObject = Self.buildWireBody(
-            wireFormat: profile.wireFormat,
-            request: request,
-            stream: stream
-        )
-        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: bodyObject, options: [])
         return urlRequest
+    }
+
+    /// Sign an AWS Bedrock Runtime request using AWS Signature Version 4
+    /// (`AWS4-HMAC-SHA256`) with `CryptoKit`.
+    static func applyAWSSigV4(
+        to request: inout URLRequest,
+        body: Data,
+        credentials: ProviderCredentials,
+        now: Date = Date()
+    ) throws {
+        guard let accessKey = credentials.awsAccessKeyId, !accessKey.isEmpty,
+              let secretKey = credentials.awsSecretAccessKey, !secretKey.isEmpty,
+              let url = request.url,
+              let host = url.host
+        else {
+            throw GuardError.missingCredentials(.awsBedrock)
+        }
+
+        let region = (credentials.awsRegion?.isEmpty == false)
+            ? credentials.awsRegion!
+            : "us-east-1"
+        let service = "bedrock"
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        let amzDate = formatter.string(from: now)
+        let dateStamp = String(amzDate.prefix(8))
+
+        let payloadHash = sha256Hex(body)
+        let hostHeader = url.port.map { "\(host):\($0)" } ?? host
+
+        request.setValue(hostHeader, forHTTPHeaderField: "Host")
+        request.setValue(amzDate, forHTTPHeaderField: "X-Amz-Date")
+        request.setValue(payloadHash, forHTTPHeaderField: "X-Amz-Content-Sha256")
+        var signedPairs: [(String, String)] = [
+            ("host", hostHeader),
+            ("x-amz-content-sha256", payloadHash),
+            ("x-amz-date", amzDate),
+        ]
+        if let token = credentials.awsSessionToken, !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-Amz-Security-Token")
+            signedPairs.append(("x-amz-security-token", token))
+        }
+        signedPairs.sort { $0.0 < $1.0 }
+
+        let canonicalHeaders = signedPairs
+            .map { "\($0.0):\($0.1.trimmingCharacters(in: .whitespaces))\n" }
+            .joined()
+        let signedHeaders = signedPairs.map(\.0).joined(separator: ";")
+
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        let rawPath = components?.percentEncodedPath ?? "/"
+        let canonicalURI = rawPath.isEmpty ? "/" : rawPath
+        let canonicalQuery = components?.percentEncodedQuery ?? ""
+
+        let canonicalRequest = [
+            request.httpMethod ?? "POST",
+            canonicalURI,
+            canonicalQuery,
+            canonicalHeaders,
+            signedHeaders,
+            payloadHash,
+        ].joined(separator: "\n")
+
+        let credentialScope = "\(dateStamp)/\(region)/\(service)/aws4_request"
+        let stringToSign = [
+            "AWS4-HMAC-SHA256",
+            amzDate,
+            credentialScope,
+            sha256Hex(Data(canonicalRequest.utf8)),
+        ].joined(separator: "\n")
+
+        let kDate = hmacSHA256(key: Data("AWS4\(secretKey)".utf8), message: Data(dateStamp.utf8))
+        let kRegion = hmacSHA256(key: kDate, message: Data(region.utf8))
+        let kService = hmacSHA256(key: kRegion, message: Data(service.utf8))
+        let kSigning = hmacSHA256(key: kService, message: Data("aws4_request".utf8))
+        let signature = hmacSHA256(key: kSigning, message: Data(stringToSign.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+
+        let authHeader = "AWS4-HMAC-SHA256 Credential=\(accessKey)/\(credentialScope), "
+            + "SignedHeaders=\(signedHeaders), Signature=\(signature)"
+        request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hmacSHA256(key: Data, message: Data) -> Data {
+        let code = HMAC<SHA256>.authenticationCode(
+            for: message,
+            using: SymmetricKey(data: key)
+        )
+        return Data(code)
     }
 
     static func buildWireBody(
@@ -581,6 +768,7 @@ public actor ProviderHarmonizer {
         let delta: String?
         let finishReason: GuardFinishReason?
         let usage: GuardTokenUsage?
+        let isStopFrame: Bool
     }
 
     private struct BridgeInvocation: Sendable {
@@ -591,13 +779,34 @@ public actor ProviderHarmonizer {
         let summary: GuardRedactionSummary
     }
 
+    private static func extractStreamError(from json: [String: Any]) -> String? {
+        if let type = json["type"] as? String, type == "error" {
+            if let err = json["error"] as? [String: Any],
+               let msg = err["message"] as? String {
+                return msg
+            }
+            if let msg = json["message"] as? String {
+                return msg
+            }
+            return "Upstream reported SSE error event"
+        }
+        if let err = json["error"] as? [String: Any] {
+            return err["message"] as? String ?? "Upstream reported error payload"
+        }
+        if let errStr = json["error"] as? String, !errStr.isEmpty {
+            return errStr
+        }
+        return nil
+    }
+
     private static func parseNonStreamingResponse(
         data: Data,
-        wireFormat: ProviderWireFormat
+        wireFormat: ProviderWireFormat,
+        provider: GuardProviderID
     ) throws -> ParsedResponse {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw GuardError.upstreamFailed(
-                provider: .openai,
+                provider: provider,
                 statusCode: nil,
                 message: "Expected JSON object response"
             )
@@ -682,7 +891,7 @@ public actor ProviderHarmonizer {
             if type == "content_block_delta",
                let deltaObj = json["delta"] as? [String: Any],
                let text = deltaObj["text"] as? String {
-                return ParsedStreamChunk(delta: text, finishReason: nil, usage: nil)
+                return ParsedStreamChunk(delta: text, finishReason: nil, usage: nil, isStopFrame: false)
             }
             if type == "message_delta" {
                 let reason = (json["delta"] as? [String: Any])?["stop_reason"] as? String
@@ -699,20 +908,29 @@ public actor ProviderHarmonizer {
                 return ParsedStreamChunk(
                     delta: nil,
                     finishReason: reason.map(mapFinishReason),
-                    usage: usage
+                    usage: usage,
+                    isStopFrame: reason != nil
                 )
             }
-            return ParsedStreamChunk(delta: nil, finishReason: nil, usage: nil)
+            if type == "message_stop" {
+                return ParsedStreamChunk(delta: nil, finishReason: nil, usage: nil, isStopFrame: true)
+            }
+            return ParsedStreamChunk(delta: nil, finishReason: nil, usage: nil, isStopFrame: false)
 
         case .bedrockConverse:
             if let deltaObj = json["contentBlockDelta"] as? [String: Any],
                let delta = deltaObj["delta"] as? [String: Any],
                let text = delta["text"] as? String {
-                return ParsedStreamChunk(delta: text, finishReason: nil, usage: nil)
+                return ParsedStreamChunk(delta: text, finishReason: nil, usage: nil, isStopFrame: false)
             }
             if let stopObj = json["messageStop"] as? [String: Any],
                let reason = stopObj["stopReason"] as? String {
-                return ParsedStreamChunk(delta: nil, finishReason: mapFinishReason(reason), usage: nil)
+                return ParsedStreamChunk(
+                    delta: nil,
+                    finishReason: mapFinishReason(reason),
+                    usage: nil,
+                    isStopFrame: true
+                )
             }
             if let meta = json["metadata"] as? [String: Any],
                let u = meta["usage"] as? [String: Any] {
@@ -726,10 +944,11 @@ public actor ProviderHarmonizer {
                         promptTokens: prompt,
                         completionTokens: completion,
                         totalTokens: total
-                    )
+                    ),
+                    isStopFrame: false
                 )
             }
-            return ParsedStreamChunk(delta: nil, finishReason: nil, usage: nil)
+            return ParsedStreamChunk(delta: nil, finishReason: nil, usage: nil, isStopFrame: false)
 
         case .openAIChat, .localMLX:
             var deltaText: String?
@@ -753,7 +972,12 @@ public actor ProviderHarmonizer {
                     totalTokens: total
                 )
             }
-            return ParsedStreamChunk(delta: deltaText, finishReason: reason, usage: usage)
+            return ParsedStreamChunk(
+                delta: deltaText,
+                finishReason: reason,
+                usage: usage,
+                isStopFrame: reason != nil
+            )
         }
     }
 
@@ -774,8 +998,9 @@ public actor ProviderHarmonizer {
         _ messages: [GuardChatMessage]
     ) -> (systemPrompt: String, prompt: String) {
         let systemParts = messages.filter { $0.role == .system }.map(\.content)
-        let conversationParts = messages.filter { $0.role != .system }.map { msg in
-            if messages.filter({ $0.role != .system }).count == 1 && msg.role == .user {
+        let nonSystem = messages.filter { $0.role != .system }
+        let conversationParts = nonSystem.map { msg in
+            if nonSystem.count == 1 && msg.role == .user {
                 return msg.content
             }
             return "\(msg.role.rawValue): \(msg.content)"
@@ -843,6 +1068,14 @@ public actor ProviderHarmonizer {
         let request = invocation.request
         let credentials = invocation.credentials
         let summary = invocation.summary
+
+        // Isolated ephemeral HOME/TMPDIR prevents the Python worker from
+        // reading user-level dot-config files or ambient credential stores.
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yooz-guard-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
         let process = Process()
         process.executableURL = config.pythonExecutable
         var args = ["-I", "-S", config.bridgeScriptURL.path]
@@ -850,9 +1083,12 @@ public actor ProviderHarmonizer {
             args += ["--site-packages", sitePackages.path]
         }
         process.arguments = args
-        // Scrubbed minimal environment: zero ambient credentials or Keychain hints.
+        // Minimal scrubbed environment: zero ambient provider keys, proxy vars,
+        // or Keychain hints; Python runs with `-I -S` (no site.py / no .pth).
         process.environment = [
             "PATH": "/usr/bin:/bin",
+            "HOME": tempHome.path,
+            "TMPDIR": tempHome.path,
             "LC_ALL": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         ]
@@ -864,6 +1100,14 @@ public actor ProviderHarmonizer {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let stdinWriter = LockedStdinWriter(handle: stdinPipe.fileHandleForWriting)
+
+        // Drain stderr asynchronously so the child never deadlocks on a full pipe.
+        let stderrTask = Task.detached(priority: .utility) { () -> String in
+            let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data.prefix(8192), encoding: .utf8) ?? ""
+        }
+
         try process.run()
 
         let requestId = request.requestId ?? UUID().uuidString
@@ -874,7 +1118,9 @@ public actor ProviderHarmonizer {
             "wire_format": profile.wireFormat.rawValue,
             "model": request.model,
             "litellm_model": profile.litellmModelName(for: request.model),
+            "api_base": profile.baseURL.absoluteString,
             "endpoint_url": try profile.endpointURL(for: request.model, stream: true).absoluteString,
+            "use_litellm": config.sitePackagesURL != nil,
             "stream": true,
             "messages": request.messages.map { msg in
                 var entry: [String: Any] = [
@@ -899,10 +1145,14 @@ public actor ProviderHarmonizer {
         }
 
         let requestLine = try JSONSerialization.data(withJSONObject: payload) + Data("\n".utf8)
-        stdinPipe.fileHandleForWriting.write(requestLine)
+        try stdinWriter.write(requestLine)
 
+        let cancelPayload = (try? JSONSerialization.data(
+            withJSONObject: ["type": "cancel", "request_id": requestId]
+        )).map { $0 + Data("\n".utf8) }
+
+        var sawDone = false
         try await withTaskCancellationHandler {
-            var sawDone = false
             for try await line in stdoutPipe.fileHandleForReading.bytes.lines {
                 try Task.checkCancellation()
                 guard let lineData = line.data(using: .utf8),
@@ -936,34 +1186,48 @@ public actor ProviderHarmonizer {
                         redaction: summary
                     ))
                     let shutdown = Data("{\"type\":\"shutdown\"}\n".utf8)
-                    try? stdinPipe.fileHandleForWriting.write(contentsOf: shutdown)
-                    try? stdinPipe.fileHandleForWriting.close()
+                    stdinWriter.writeBestEffort(shutdown)
+                    stdinWriter.close()
                 case "error":
                     let msg = obj["message"] as? String ?? "Unknown bridge error"
+                    stdinWriter.close()
                     throw GuardError.bridgeFailed(msg)
                 default:
                     continue
                 }
             }
-            if !sawDone {
-                continuation.yield(GuardStreamEvent(
-                    kind: .done,
-                    finishReason: .stop,
-                    redaction: summary
-                ))
-            }
-            continuation.finish()
         } onCancel: {
-            let cancelFrame = "{\"type\":\"cancel\",\"request_id\":\"\(requestId)\"}\n"
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: Data(cancelFrame.utf8))
-            try? stdinPipe.fileHandleForWriting.close()
+            if let cancelPayload {
+                stdinWriter.writeBestEffort(cancelPayload)
+            }
+            stdinWriter.close()
             if process.isRunning {
                 process.terminate()
             }
         }
 
-        if process.isRunning {
-            process.terminate()
+        stdinWriter.close()
+        let exitCode = await Self.awaitExitStatus(of: process)
+        let stderrText = await stderrTask.value.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if Task.isCancelled {
+            throw CancellationError()
         }
+        guard sawDone else {
+            let detail = stderrText.isEmpty ? "exit \(exitCode)" : "exit \(exitCode): \(stderrText)"
+            throw GuardError.bridgeFailed("Bridge ended prematurely before done (\(detail))")
+        }
+        if exitCode != 0 {
+            let detail = stderrText.isEmpty ? "exit \(exitCode)" : "exit \(exitCode): \(stderrText)"
+            throw GuardError.bridgeFailed("Bridge exited non-zero (\(detail))")
+        }
+        continuation.finish()
+    }
+
+    private static func awaitExitStatus(of process: Process) async -> Int32 {
+        await Task.detached(priority: .utility) {
+            process.waitUntilExit()
+            return process.terminationStatus
+        }.value
     }
 }
