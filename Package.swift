@@ -257,6 +257,18 @@ let package = Package(
             dependencies: ["VADModule"],
             path: "Sources/VADReceipt"
         ),
+        // Developer tool: measures `ParakeetANEStreamSession` across a fixed
+        // speech corpus and writes accuracy, latency, stability, and compute
+        // plan metrics as JSON.
+        .executableTarget(
+            name: "stream-receipt",
+            dependencies: [
+                "STTModule",
+                "VADModule",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Sources/StreamReceipt"
+        ),
         // Decode-compat fixture tests (#225): proves the post-refactor
         // `YoozEngineWire` types still decode the committed
         // `Tests/Fixtures/wire-v0.7.5/*.json` captured from the pre-refactor
@@ -306,6 +318,16 @@ let package = Package(
             name: "VADStreamTests",
             dependencies: ["VADModule"],
             path: "Tests/VADStreamTests"
+        ),
+        // Tests for the live ANE Parakeet streaming transcriber.
+        .testTarget(
+            name: "ParakeetANEStreamTests",
+            dependencies: [
+                "STTModule",
+                "VADModule",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/ParakeetANEStreamTests"
         ),
         .testTarget(
             name: "XPCHarnessSupportTests",
