@@ -580,4 +580,28 @@ final class ParakeetANEStreamSessionTests: XCTestCase {
         XCTAssertTrue(freshTerminal.finalText.lowercased().contains("morning"))
         XCTAssertFalse(freshTerminal.finalText.lowercased().contains("fifteen"))
     }
+
+    func testFinishRacingMultiHopProcessThenResetDoesNotDeadlock() async throws {
+        let modelDir = try requireParakeetDir()
+        let session = try await ParakeetANEStreamSession(modelDirectory: modelDir)
+        let multiHopSamples = try Self.synthesize(
+            "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen."
+        )
+
+        // Race finish() against a multi-hop process() so process() throws .finished while holding
+        // the ingest lock; verify the lock is released and reset() + fresh process()/finish() complete.
+        let processTask = Task {
+            try? await session.process(multiHopSamples)
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        _ = try? await session.finish()
+        _ = await processTask.value
+
+        await session.reset()
+        let freshSamples = try Self.synthesize("Fresh stream after race.")
+        _ = try await session.process(freshSamples)
+        let terminal = try await session.finish()
+        XCTAssertTrue(terminal.isStreamFinal)
+        XCTAssertTrue(terminal.finalText.lowercased().contains("fresh"))
+    }
 }
