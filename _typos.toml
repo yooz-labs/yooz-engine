@@ -34,3 +34,25 @@ extend-glob = ["ParakeetTDTBiasingTests.swift"]
 
 [type.biasing-tests.extend-words]
 ba = "ba"
+
+# Synthetic credentials contain intentionally opaque tokens.
+[type.guard-secret-corpus]
+extend-glob = ["SecretCorpus.swift"]
+
+[type.guard-secret-corpus.extend-words]
+EXAMPL = "EXAMPL"
+Iz = "Iz"
+
+# Issuer identification number.
+[type.guard-secret-rules]
+extend-glob = ["SecretRules.swift"]
+
+[type.guard-secret-rules.extend-words]
+IIN = "IIN"
+
+# Python dependency name in the bridge file manifest.
+[type.guard-bridge-manifest]
+extend-glob = ["allowed_files.json"]
+
+[type.guard-bridge-manifest.extend-words]
+certifi = "certifi"
