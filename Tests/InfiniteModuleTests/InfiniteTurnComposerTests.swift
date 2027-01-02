@@ -7,8 +7,7 @@ import XCTest
 @testable import InfiniteModule
 
 /// Unit coverage (no model) for the turn-commit composers (engine#267):
-/// `splitThinking`'s text-shape contract, mirrored exactly from
-/// `d1_cache/turns.py`'s `split_thinking` (infinite repo), plus the
+/// `splitThinking`'s text-shape contract, plus the
 /// fragment-shape guarantees both composers must hold for
 /// `MLXInfiniteBackend.generateTurn` to compose correctly.
 final class InfiniteTurnComposerTests: XCTestCase {
@@ -64,9 +63,9 @@ final class InfiniteTurnComposerTests: XCTestCase {
         XCTAssertEqual(answer, "")
     }
 
-    // MARK: - Gemma4Composer.splitThinking — identity
+    // MARK: - Gemma4Composer.splitThinking
 
-    func testGemma4SplitThinkingIsIdentity() {
+    func testGemma4PreservesLiteralQwenTags() {
         let composer = Gemma4Composer()
         let (reasoning, answer) = composer.splitThinking("<think>looks like reasoning but isn't</think>done")
         XCTAssertEqual(reasoning, "")
@@ -112,17 +111,6 @@ final class InfiniteTurnComposerTests: XCTestCase {
         )
     }
 
-    /// Gemma4's generation prompt ignores the `thinking` argument entirely —
-    /// the template has no per-turn think toggle (see `Gemma4Composer`'s doc).
-    func testGemma4GenerationPromptIgnoresThinkingArgument() {
-        let composer = Gemma4Composer()
-        XCTAssertEqual(composer.generationPrompt(thinking: true), composer.generationPrompt(thinking: false))
-    }
-
-    /// Qwen's generation prompt DOES vary with `thinking` — this is what lets
-    /// `MLXInfiniteBackend.generateTurn` detect "does this composer support
-    /// thinking at all" generically (`generationPrompt(thinking: true) !=
-    /// generationPrompt(thinking: false)`).
     func testQwenGenerationPromptVariesWithThinkingArgument() {
         let composer = Qwen35ChatMLComposer()
         XCTAssertNotEqual(composer.generationPrompt(thinking: true), composer.generationPrompt(thinking: false))

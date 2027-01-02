@@ -406,12 +406,22 @@ public actor MLXInfiniteBackend {
         #endif
     }
 
-    /// Drops a live session's durable KV cache. A no-op (not an error) if
-    /// `id` has no open session — mirrors `InfiniteSessionStore.deleteSession`'s
-    /// own no-op-on-missing convention.
+    /// Drops a live session's durable KV cache. When the last live session
+    /// closes, the process-wide allocator may still hold multi-GB KV buffers
+    /// for reuse. Clear its free buffers so parking or deleting that session
+    /// returns the memory. This can also evict free scratch buffers from
+    /// other modules. EngineCore's MLXResidency tracks model load/unload
+    /// and sets the shared cache budget. Session release keeps that budget
+    /// and the model's live weights available for checkpoint resume.
     public func releaseSession(id: String) async {
         #if canImport(MLXLMCommon) && canImport(MLXHuggingFace)
+        guard sessions[id] != nil else { return }
         sessions[id] = nil
+        if sessions.isEmpty {
+            // Let in-flight Metal work return its buffers before draining the pool.
+            Stream().synchronize()
+            Memory.clearCache()
+        }
         #endif
     }
 
@@ -616,7 +626,7 @@ public actor MLXInfiniteBackend {
     /// it," not "make it think" — a plain chat turn under the template's own
     /// default (absent an explicit override) is thinking off. `.turnCommit`
     /// forces thinking ON regardless of the template default specifically
-    /// because it needs a `<think>` block to quarantine.
+    /// so any reasoning the model emits can be quarantined.
     private func generateTurnThinkingInSession(
         id: String,
         session: LiveSessionState,
@@ -707,20 +717,11 @@ public actor MLXInfiniteBackend {
             throw CancellationError()
         }
 
-        let rawText = branchOutcome.text
-        // Generic "does this composer support thinking at all" probe: a
-        // composer whose generationPrompt ignores `thinking` (Gemma4) never
-        // opens a think block to begin with, so "unclosed think" cannot
-        // apply to it.
-        let opensThinking = composer.generationPrompt(thinking: true) != composer.generationPrompt(thinking: false)
-        let unclosedThink = opensThinking && !rawText.contains("</think>")
-        let (splitReasoning, splitAnswer) = composer.splitThinking(rawText)
         // When thinking never closed, the ENTIRE branch output was reasoning
-        // that never reached a trustworthy conclusion — count all of it as
-        // quarantined, not the empty string `splitThinking`'s "no </think>"
-        // contract would otherwise report.
-        let reasoningForStats = unclosedThink ? rawText : splitReasoning
-        let answer = unclosedThink ? "" : splitAnswer
+        // that never reached a trustworthy conclusion.
+        let rawText = branchOutcome.text
+        let unclosedThink = composer.hasUnclosedThinking(rawText)
+        let (reasoning, answer) = unclosedThink ? (rawText, "") : composer.splitThinking(rawText)
         // The empty-answer commit above is cause-agnostic (any unclosed
         // think block is untrustworthy as prose), but the LABEL names the
         // actual cause: "length_in_think" only when the budget genuinely ran
@@ -768,7 +769,7 @@ public actor MLXInfiniteBackend {
         session.pendingToken = toCommit.last
         sessions[id] = session
 
-        let thinkingTokenCount = tokenizer.encode(text: reasoningForStats, addSpecialTokens: false).count
+        let thinkingTokenCount = tokenizer.encode(text: reasoning, addSpecialTokens: false).count
 
         return SessionTurnOutcome(
             text: answer,

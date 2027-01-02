@@ -20,9 +20,8 @@ public protocol InfiniteTurnComposer: Sendable {
     var userOpen: String { get }
     /// Closes a user turn, after the user's own text.
     var userClose: String { get }
-    /// Opens the assistant's turn for a fresh generation. `thinking` selects
-    /// whether the model is invited to reason (Qwen3.5's `<think>` opener);
-    /// a composer with no per-turn think toggle ignores it.
+    /// Opens the assistant's turn for a fresh generation, with the model's
+    /// framing for the requested thinking mode.
     func generationPrompt(thinking: Bool) -> String
     /// The stable historical rendering of a completed assistant turn: no
     /// reasoning markers, matching how the chat template renders a turn
@@ -31,6 +30,12 @@ public protocol InfiniteTurnComposer: Sendable {
     func stableAssistantWrap(answer: String) -> String
     /// Splits a branch's raw decoded text into `(reasoning, answer)`.
     func splitThinking(_ text: String) -> (reasoning: String, answer: String)
+    /// Whether a thinking-enabled decode stopped inside a reasoning block.
+    func hasUnclosedThinking(_ text: String) -> Bool
+}
+
+public extension InfiniteTurnComposer {
+    func hasUnclosedThinking(_ text: String) -> Bool { false }
 }
 
 /// Qwen3.5 ChatML framing — verified byte-exact against the pinned
@@ -58,8 +63,12 @@ public struct Qwen35ChatMLComposer: InfiniteTurnComposer {
         return "<|im_start|>assistant\n" + trimmed + "<|im_end|>\n"
     }
 
-    /// Mirrors `d1_cache/turns.py`'s `split_thinking` exactly (infinite repo,
-    /// `approaches/d1-infinite-cache/d1_cache/turns.py`):
+    public func hasUnclosedThinking(_ text: String) -> Bool {
+        // The generation prompt already opened the block.
+        !text.contains("</think>")
+    }
+
+    /// Qwen's turn-commit split follows these rules:
     /// `reasoning = text.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")`,
     /// `answer = text.split("</think>")[-1].lstrip("\n")`. Reasoning splits
     /// on the FIRST `</think>`; answer splits on the LAST — with more than
@@ -102,29 +111,31 @@ public struct Qwen35ChatMLComposer: InfiniteTurnComposer {
     }
 }
 
-/// Gemma4 framing — verified byte-exact against the pinned
-/// `mlx-community/gemma-4-e4b-it-qat-OptiQ-4bit`'s `chat_template.jinja`
-/// (revision `b4966f32e71f9f4976a78f74bc8944b1d064bcbf`).
-///
-/// DEVIATION from the classic Gemma2/3 `<start_of_turn>`/`<end_of_turn>`
-/// scheme: Gemma4's `tokenizer_config.json` special tokens are
-/// `sot_token: "<|turn>"` / `eot_token: "<turn|>"`, and a turn renders
-/// `<|turn>{role}\n{content}<turn|>\n` where `role` is `"model"` for an
-/// assistant message, not `"assistant"`. There is also no per-turn
-/// `<think>` opener: `enable_thinking` only ever injects a `<|think|>`
-/// marker once, in the very first system turn — the template has no
-/// mechanism to reopen a think channel on a later generation prompt. So
-/// `generationPrompt(thinking:)` ignores its argument, and `splitThinking`
-/// is the identity split: Gemma4 sessions in this phase never quarantine
-/// reasoning, they only ever commit the raw decoded text as the answer.
+/// Gemma4 `chat_template.jinja` framing. With thinking disabled, the 12B
+/// and 26B-A4B templates append an empty thought channel to the model
+/// turn opener. The pinned E4B template (revision `b4966f32`) and all three
+/// thinking-enabled prompts end at the model turn opener. All three models
+/// use the same thought-channel markers in decoded output. The template's
+/// `<|think|>` belongs to the initial system turn.
 public struct Gemma4Composer: InfiniteTurnComposer {
-    public init() {}
+    private static let thoughtOpen = "<|channel>thought\n"
+    private static let channelClose = "<channel|>"
+
+    private let emitEmptyThoughtWhenDisabled: Bool
+
+    public init(emitEmptyThoughtWhenDisabled: Bool = true) {
+        self.emitEmptyThoughtWhenDisabled = emitEmptyThoughtWhenDisabled
+    }
 
     public var userOpen: String { "<|turn>user\n" }
     public var userClose: String { "<turn|>\n" }
 
     public func generationPrompt(thinking: Bool) -> String {
-        "<|turn>model\n"
+        let modelOpen = "<|turn>model\n"
+        if !thinking && emitEmptyThoughtWhenDisabled {
+            return modelOpen + Self.thoughtOpen + Self.channelClose
+        }
+        return modelOpen
     }
 
     public func stableAssistantWrap(answer: String) -> String {
@@ -133,6 +144,24 @@ public struct Gemma4Composer: InfiniteTurnComposer {
     }
 
     public func splitThinking(_ text: String) -> (reasoning: String, answer: String) {
-        ("", text)
+        var remaining = text[...]
+        var reasoning: [String] = []
+        var answer = ""
+        while let open = remaining.range(of: Self.thoughtOpen) {
+            answer += remaining[..<open.lowerBound]
+            remaining = remaining[open.upperBound...]
+            let close = remaining.range(of: Self.channelClose)
+            let thought = remaining[..<(close?.lowerBound ?? remaining.endIndex)]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !thought.isEmpty { reasoning.append(thought) }
+            remaining = remaining[(close?.upperBound ?? remaining.endIndex)...]
+        }
+        answer += remaining
+        return (reasoning.joined(separator: "\n"), answer)
+    }
+
+    public func hasUnclosedThinking(_ text: String) -> Bool {
+        guard let open = text.range(of: Self.thoughtOpen, options: .backwards) else { return false }
+        return !text[open.upperBound...].contains(Self.channelClose)
     }
 }
