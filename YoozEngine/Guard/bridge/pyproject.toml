@@ -1,0 +1,14 @@
+[project]
+name = "yooz-guard-bridge"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["litellm-core==1.108.33"]
+
+[tool.uv]
+no-build = true
+required-version = ">=0.14.0"
+exclude-newer = "2026-12-18T02:45:04Z"
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]

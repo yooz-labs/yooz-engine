@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import os.log
+import YoozGuard
 
 #if canImport(MLXLMCommon)
 import MLX
@@ -542,6 +543,16 @@ actor MLXLLMBackend: LLMBackend {
         postProcess: Bool = true,
         adapterId: String
     ) async throws -> String {
+        // Unconditional zero-trust Yooz Guard scrubbing BEFORE model load
+        // checks, GPU admission gate, tokenization, or KV cache mutations.
+        // Zero bypass flags exist in any build configuration.
+        let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+            prompt: prompt,
+            systemPrompt: systemPrompt
+        )
+        let safePrompt = scrubbed.prompt
+        let safeSystemPrompt = scrubbed.systemPrompt
+
         guard isLoaded else {
             throw LLMError.notLoaded
         }
@@ -573,12 +584,12 @@ actor MLXLLMBackend: LLMBackend {
                 )
             }
 
-            let promptSHA256 = EngineConfig.sha256Hex(systemPrompt)
+            let promptSHA256 = EngineConfig.sha256Hex(safeSystemPrompt)
             let modelId = modelType.rawValue
 
             let messages: [Chat.Message] = [
-                .system(systemPrompt),
-                .user(prompt)
+                .system(safeSystemPrompt),
+                .user(safePrompt)
             ]
             // `enable_thinking` is a CHAT-TEMPLATE variable, not a prompt
             // convention: Qwen3.5 templates read it to decide whether to append a
@@ -598,12 +609,12 @@ actor MLXLLMBackend: LLMBackend {
                 modelId: modelId,
                 adapterId: adapterId,
                 promptSHA256: promptSHA256,
-                systemPrompt: systemPrompt,
+                systemPrompt: safeSystemPrompt,
                 fullTokenIDs: fullTokenIDs
             ) {
                 matchedSnapshot = existing
                 coldPrefix = nil
-            } else if let computed = try await prepareSystemPrefix(systemPrompt: systemPrompt, using: container),
+            } else if let computed = try await prepareSystemPrefix(systemPrompt: safeSystemPrompt, using: container),
                       fullTokenIDs.count > computed.tokenCount,
                       Array(fullTokenIDs[..<computed.tokenCount]) == computed.prefixTokenIDs {
                 matchedSnapshot = nil
@@ -663,7 +674,7 @@ actor MLXLLMBackend: LLMBackend {
                             prefix: prefix,
                             modelId: modelId,
                             adapterId: adapterId,
-                            systemPrompt: systemPrompt,
+                            systemPrompt: safeSystemPrompt,
                             systemPromptSHA256: promptSHA256,
                             parameters: params
                         )
@@ -808,7 +819,9 @@ actor MLXLLMBackend: LLMBackend {
             // Raw `/v1/llm/generate` therefore opts out and receives what the
             // model actually produced, including nothing at all.
             guard postProcess else { return result.text }
-            return postProcessResponse(result.text, originalInput: prompt)
+            return postProcessResponse(result.text, originalInput: safePrompt)
+        } catch let error as GuardError {
+            throw error
         } catch is CancellationError {
             // Task cancellation (client disconnect, caller teardown) is not a
             // model fault: rethrow it typed instead of wrapping it into

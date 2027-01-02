@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import os.log
+import YoozGuard
 
 extension TouchUpEngine {
     // MARK: - Stage-0/1/2A/3 Structure Pipeline Orchestration
@@ -39,7 +40,7 @@ extension TouchUpEngine {
 
     func executeMLXTouchUp(
         _ request: MLXTouchUpExecutionRequest
-    ) async -> TouchUpProcessor.ProcessResult {
+    ) async throws -> TouchUpProcessor.ProcessResult {
         let text = request.text
         let replacements = request.replacements
         let lightModel = request.lightModel
@@ -71,7 +72,7 @@ extension TouchUpEngine {
         )
 
         guard isStructureOptedIn, let activeStructureMode = parsedMode else {
-            let singlePass = await TouchUpProcessor.process(
+            let singlePass = try await TouchUpProcessor.process(
                 text: text,
                 replacements: replacements,
                 lightModel: lightModel,
@@ -160,6 +161,8 @@ extension TouchUpEngine {
                             verifiedPlan = nil
                             stage1Used = false
                         }
+                    } catch let error as GuardError {
+                        throw error
                     } catch is CancellationError {
                         touchUpEngineLogger.debug("Stage-1 structure generation cancelled; failing open to skip")
                         verifiedPlan = nil
@@ -253,6 +256,8 @@ extension TouchUpEngine {
                     structureItemCount: renderedItemCount > 0 ? renderedItemCount : nil,
                     stage1Used: stage1Used
                 )
+            } catch let error as GuardError {
+                throw error
             } catch is CancellationError {
                 let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
                 return TouchUpProcessor.ProcessResult(
@@ -271,7 +276,7 @@ extension TouchUpEngine {
         }
 
         // Plain prose, `.skip`, or fail-open fallback: run exact single-pass Touch-Up path.
-        let singlePass = await TouchUpProcessor.process(
+        let singlePass = try await TouchUpProcessor.process(
             text: workingText,
             replacements: replacements,
             lightModel: lightModel,

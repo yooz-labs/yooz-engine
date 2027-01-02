@@ -6,6 +6,7 @@
 import EngineCore
 import Foundation
 import YoozEngineWire
+import YoozGuard
 
 /// `POST /v1/llm/generate` decode-only shim accepting both canonical camelCase
 /// `systemPrompt` and legacy snake_case `system_prompt` spellings for older
@@ -33,14 +34,42 @@ public struct LegacyLLMGenerateRequest: Decodable, Sendable {
     }
 }
 
-/// Table endpoints for the `/v1/llm/*` family (engine#225 Phase B).
+/// Default `LocalMLXExecutor` routing local guard chat requests to
+/// `TouchUpEngine.shared`.
+public struct TouchUpLocalMLXExecutor: LocalMLXExecutor {
+    public init() {}
+
+    public func generate(
+        prompt: String,
+        systemPrompt: String,
+        model: String,
+        workloadClass: GPUWorkloadClass?
+    ) async throws -> String {
+        let resolvedModel = try LLMEndpoints.resolveModel(model)
+        return try await TouchUpEngine.shared.generate(
+            prompt: prompt,
+            systemPrompt: systemPrompt,
+            modelType: resolvedModel,
+            workloadClass: workloadClass ?? .background
+        )
+    }
+}
+
+/// Table endpoints for the `/v1/llm/*` and `/v1/guard/*` families.
 ///
 /// Unifies `POST /v1/llm/generate`, `GET /v1/llm/models`, `GET /v1/llm/status`,
-/// `POST /v1/llm/model`, `POST /v1/llm/preload`, `POST /v1/llm/unload`, and
-/// `POST /v1/llm/clear-cache` across `APIServer` and `InProcessTransport`,
-/// eliminating behavioral drifts (`processingTimeMs`, `1.0` progress filter,
-/// `?wait=` preload handling, and `ModuleRegistry.isBundled("llm")`).
+/// `POST /v1/llm/model`, `POST /v1/llm/preload`, `POST /v1/llm/unload`,
+/// `POST /v1/llm/clear-cache`, and `/v1/guard/*` across `APIServer` and
+/// `InProcessTransport`. Every local MLX and cloud LLM call passes through
+/// `YoozGuardMiddleware` before inference.
 public enum LLMEndpoints {
+    /// Default process-wide `ProviderHarmonizer` (cloud egress OFF by default,
+    /// zero-trust scrubbing unconditionally ON for local MLX and cloud calls).
+    public static let sharedHarmonizer = ProviderHarmonizer(
+        policy: .default,
+        localMLXExecutor: TouchUpLocalMLXExecutor()
+    )
+
     public static func endpoints() -> [Endpoint] {
         [
             generateEndpoint(),
@@ -51,6 +80,90 @@ public enum LLMEndpoints {
             unloadEndpoint(),
             clearCacheEndpoint(),
         ]
+    }
+
+    public static func guardEndpoints(
+        harmonizer: ProviderHarmonizer = sharedHarmonizer
+    ) -> [Endpoint] {
+        [
+            guardChatEndpoint(harmonizer: harmonizer),
+            guardScrubEndpoint(),
+            guardStatusEndpoint(harmonizer: harmonizer),
+        ]
+    }
+
+    /// Translate `GuardError` to a canonical `WireError`.
+    public static func mapGuardError(_ error: GuardError) -> WireError {
+        WireError(
+            status: error.httpStatus,
+            code: error.wireCode,
+            message: error.localizedDescription
+        )
+    }
+
+    private static func guardChatEndpoint(harmonizer: ProviderHarmonizer) -> Endpoint {
+        Endpoint(EndpointSpecs.guardChat) { request in
+            let body: GuardChatRequest
+            do {
+                body = try JSONDecoder().decode(GuardChatRequest.self, from: request.body)
+            } catch {
+                throw WireError.invalidRequest(error)
+            }
+
+            let hasCustomEndpoint = !(body.endpointURL?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ?? true)
+            if body.provider == .localMLX && !hasCustomEndpoint {
+                guard await ModuleRegistry.shared.isBundled("llm") else {
+                    return try WireResponse.moduleNotBundled("llm")
+                }
+            }
+
+            do {
+                let response = try await harmonizer.complete(body)
+                return try WireResponse.json(response)
+            } catch let error as GuardError {
+                throw mapGuardError(error)
+            } catch let error as WireError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw WireError(
+                    status: 500,
+                    code: "guard_chat_failed",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private static func guardScrubEndpoint() -> Endpoint {
+        Endpoint(EndpointSpecs.guardScrub) { request in
+            let body: GuardScrubRequest
+            do {
+                body = try JSONDecoder().decode(GuardScrubRequest.self, from: request.body)
+            } catch {
+                throw WireError.invalidRequest(error)
+            }
+
+            do {
+                let outcome = try YoozGuardMiddleware.scrubText(body.text)
+                return try WireResponse.json(GuardScrubResponse(
+                    scrubbedText: outcome.scrubbedText,
+                    redaction: outcome.summary
+                ))
+            } catch let error as GuardError {
+                throw mapGuardError(error)
+            }
+        }
+    }
+
+    private static func guardStatusEndpoint(harmonizer: ProviderHarmonizer) -> Endpoint {
+        Endpoint(EndpointSpecs.guardStatus) { _ in
+            let status = await harmonizer.status()
+            return try WireResponse.json(status)
+        }
     }
 
     private static func generateEndpoint() -> Endpoint {
@@ -72,11 +185,25 @@ public enum LLMEndpoints {
                 modelType = .yoozLight
             }
 
+            // Unconditional zero-trust Yooz Guard scrubbing before local MLX inference.
+            let scrubbedPrompt: String
+            let scrubbedSystemPrompt: String
+            do {
+                let scrubbed = try YoozGuardMiddleware.scrubLocalLLM(
+                    prompt: body.prompt,
+                    systemPrompt: body.systemPrompt ?? ""
+                )
+                scrubbedPrompt = scrubbed.prompt
+                scrubbedSystemPrompt = scrubbed.systemPrompt
+            } catch let error as GuardError {
+                throw mapGuardError(error)
+            }
+
             let start = ContinuousClock.now
             do {
                 let result = try await TouchUpEngine.shared.generate(
-                    prompt: body.prompt,
-                    systemPrompt: body.systemPrompt ?? "",
+                    prompt: scrubbedPrompt,
+                    systemPrompt: scrubbedSystemPrompt,
                     modelType: modelType,
                     workloadClass: body.workloadClass ?? .background
                 )
@@ -87,6 +214,8 @@ public enum LLMEndpoints {
                     tokensGenerated: nil,
                     processingTimeMs: timeMs
                 ))
+            } catch let error as GuardError {
+                throw mapGuardError(error)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -255,7 +384,7 @@ public enum LLMEndpoints {
 
     // MARK: - Helpers
 
-    private static func resolveModel(_ id: String) throws -> LLMModelType {
+    static func resolveModel(_ id: String) throws -> LLMModelType {
         guard let modelType = LLMModelType(rawValue: id) else {
             let available = LLMModelType.allCases.map(\.rawValue).joined(separator: ", ")
             throw WireError(

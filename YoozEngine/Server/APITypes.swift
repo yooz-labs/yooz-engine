@@ -95,6 +95,9 @@ extension TouchUpModelsResponse: ResponseEncodable {}
 extension TouchUpPrewarmResponse: ResponseEncodable {}
 extension GrammarCheckResponse: ResponseEncodable {}
 extension VADResponse: ResponseEncodable {}
+extension GuardChatResponse: ResponseEncodable {}
+extension GuardScrubResponse: ResponseEncodable {}
+extension GuardStatusResponse: ResponseEncodable {}
 
 // Legacy request shims (`LegacySTTSetBackendRequest` in `EngineCore`,
 // `LegacyLLMGenerateRequest` in `LLMModule`) are shared across both

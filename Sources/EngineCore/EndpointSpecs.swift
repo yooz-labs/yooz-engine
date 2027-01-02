@@ -81,6 +81,11 @@ public enum EndpointSpecs {
     // `/v1/stt/stream`.
     public static let engineState = EndpointSpec(.get, "/v1/state")
 
+    // Yooz Guard family — zero-trust secret scrubber + harmonized provider chat.
+    public static let guardChat = EndpointSpec(.post, "/v1/guard/chat")
+    public static let guardScrub = EndpointSpec(.post, "/v1/guard/scrub")
+    public static let guardStatus = EndpointSpec(.get, "/v1/guard/status")
+
     /// Every converted spec. Transport bindings (`APIServer.buildRouter`,
     /// `InProcessTransport`'s table) must cover exactly this set —
     /// `EndpointTableTests` pins the table side.
@@ -96,6 +101,7 @@ public enum EndpointSpecs {
         sttDownload, sttCancelDownload,
         modelsInventory, modelsDelete, modelsCleanup,
         engineState,
+        guardChat, guardScrub, guardStatus,
     ]
 
     // MARK: - Legacy (loopback-only Infinite routes)

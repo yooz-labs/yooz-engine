@@ -31,6 +31,7 @@ import VADModule
 // `#if canImport(...)`) because `YoozEngineWire` has no build-variant
 // exclusions, unlike `LLMModule`/`STTModule`.
 import YoozEngineWire
+import YoozGuard
 
 /// Request context used by the HTTP router. The only material difference
 /// from `BasicRequestContext` is the body-size limit: Hummingbird 2's
@@ -214,6 +215,12 @@ final class APIServer: ObservableObject {
                         message: error.message,
                         code: error.code
                     )
+                } catch let error as GuardError {
+                    return errorResponse(
+                        status: .init(code: error.httpStatus),
+                        message: error.localizedDescription,
+                        code: error.wireCode
+                    )
                 }
             }
             let path = RouterPath(spec.path)
@@ -249,6 +256,7 @@ final class APIServer: ObservableObject {
     private func llmTableEndpoints() -> [Endpoint] {
         #if canImport(LLMModule)
         var endpoints: [Endpoint] = LLMEndpoints.endpoints()
+        endpoints += LLMEndpoints.guardEndpoints()
         endpoints += TouchUpEndpoints.pickerEndpoints()
         endpoints += ModelManagementEndpoints.endpoints(
             activeSTTRepoDirName: { Self.activeSTTRepoDirName() }
@@ -274,6 +282,9 @@ final class APIServer: ObservableObject {
             EndpointSpecs.modelsDelete,
             EndpointSpecs.modelsCleanup,
             EndpointSpecs.engineState,
+            EndpointSpecs.guardChat,
+            EndpointSpecs.guardScrub,
+            EndpointSpecs.guardStatus,
         ], module: "llm")
         #endif
     }

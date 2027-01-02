@@ -10,6 +10,7 @@ import Qwen3ASR
 import STTModule
 import VADModule
 import YoozEngineClient
+import YoozGuard
 
 /// `EngineTransport` that serves the `YoozEngineClient` SDK surface by calling
 /// the engine module actors directly — no loopback socket (epic #192 Phase 2).
@@ -76,6 +77,7 @@ public final class InProcessTransport: EngineTransport {
         ]
         endpoints += SessionEndpoints.endpoints()
         endpoints += LLMEndpoints.endpoints()
+        endpoints += LLMEndpoints.guardEndpoints()
         endpoints += TouchUpEndpoints.pickerEndpoints()
         endpoints += GrammarEndpoints.endpoints()
         endpoints += VADEndpoints.endpoints()
@@ -139,6 +141,12 @@ public final class InProcessTransport: EngineTransport {
         } catch let error as WireError {
             throw YoozEngineError.serverError(
                 statusCode: error.status, code: error.code, message: error.message
+            )
+        } catch let error as GuardError {
+            throw YoozEngineError.serverError(
+                statusCode: error.httpStatus,
+                code: error.wireCode,
+                message: error.localizedDescription
             )
         }
     }
@@ -316,6 +324,12 @@ public final class InProcessTransport: EngineTransport {
             throw YoozEngineError.serverError(
                 statusCode: error.status, code: error.code, message: error.message
             )
+        } catch let error as GuardError {
+            throw YoozEngineError.serverError(
+                statusCode: error.httpStatus,
+                code: error.wireCode,
+                message: error.localizedDescription
+            )
         }
     }
 
@@ -325,6 +339,12 @@ public final class InProcessTransport: EngineTransport {
         } catch let error as WireError {
             throw YoozEngineError.serverError(
                 statusCode: error.status, code: error.code, message: error.message
+            )
+        } catch let error as GuardError {
+            throw YoozEngineError.serverError(
+                statusCode: error.httpStatus,
+                code: error.wireCode,
+                message: error.localizedDescription
             )
         }
     }

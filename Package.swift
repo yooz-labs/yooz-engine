@@ -57,6 +57,10 @@ let package = Package(
         // pulling anything else in.
         .library(name: "YoozEngineWire", targets: ["YoozEngineWire"]),
 
+        // Zero-external-dependency zero-trust secret scrubber and unified
+        // provider harmonizer enforced before both cloud and local LLM calls.
+        .library(name: "YoozGuard", targets: ["YoozGuard"]),
+
         // Engine modules exposed for in-process linking by standalone App Store
         // apps (epic #192). Same source dirs the xcodegen module-framework targets
         // (STTModule, LLMModule, …) ingest via project.yml — the app targets
@@ -124,6 +128,11 @@ let package = Package(
             path: "Sources/YoozEngineWire"
         ),
         .target(
+            name: "YoozGuard",
+            dependencies: ["YoozEngineWire"],
+            path: "Sources/YoozGuard"
+        ),
+        .target(
             name: "YoozEngineClient",
             dependencies: ["YoozEngineWire"],
             path: "Sources/YoozEngineClient"
@@ -157,6 +166,7 @@ let package = Package(
             name: "LLMModule",
             dependencies: [
                 "EngineCore",
+                "YoozGuard",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
@@ -237,6 +247,7 @@ let package = Package(
             name: "YoozEngineInProcess",
             dependencies: [
                 "YoozEngineClient",
+                "YoozGuard",
                 "EngineCore",
                 "STTModule",
                 "LLMModule",
@@ -265,6 +276,18 @@ let package = Package(
             name: "YoozEngineWireTests",
             dependencies: ["YoozEngineWire"],
             path: "Tests/YoozEngineWireTests"
+        ),
+        .testTarget(
+            name: "YoozGuardTests",
+            dependencies: [
+                "YoozGuard",
+                "YoozEngineWire",
+                "YoozEngineClient",
+                "YoozEngineInProcess",
+                "LLMModule",
+                "EngineCore",
+            ],
+            path: "Tests/YoozGuardTests"
         ),
         // Pure-logic EngineCore unit tests. Mirrors the xcodegen
         // `EngineCoreTests` bundle (project.yml) so this suite also runs under

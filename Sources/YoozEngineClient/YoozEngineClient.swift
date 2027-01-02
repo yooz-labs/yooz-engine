@@ -98,6 +98,9 @@ public final class YoozEngineClient: Sendable {
     /// picker-wiring built on both.
     public var engineState: EngineStateClient { EngineStateClient(engine: self) }
 
+    /// Zero-trust secret scrubber and harmonized provider client (`/v1/guard/*`).
+    public var yoozGuard: GuardClient { GuardClient(engine: self) }
+
     // MARK: - Transport delegation (used by the service clients)
 
     func get(_ path: String) async throws -> Data {
