@@ -250,6 +250,13 @@ let package = Package(
             name: "XPCHarnessSupport",
             path: "Sources/XPCHarnessSupport"
         ),
+        // Developer tool: measures `VADStreamSession` on a recording and writes
+        // time per frame and the Core ML compute plan as JSON.
+        .executableTarget(
+            name: "vad-receipt",
+            dependencies: ["VADModule"],
+            path: "Sources/VADReceipt"
+        ),
         // Decode-compat fixture tests (#225): proves the post-refactor
         // `YoozEngineWire` types still decode the committed
         // `Tests/Fixtures/wire-v0.7.5/*.json` captured from the pre-refactor
@@ -293,6 +300,12 @@ let package = Package(
                 .product(name: "HuggingFace", package: "swift-huggingface"),
             ],
             path: "Tests/LLMModuleTests"
+        ),
+        // Runs the real Silero model (gitignored; the tests skip without it).
+        .testTarget(
+            name: "VADStreamTests",
+            dependencies: ["VADModule"],
+            path: "Tests/VADStreamTests"
         ),
         .testTarget(
             name: "XPCHarnessSupportTests",
